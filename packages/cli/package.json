@@ -1,0 +1,21 @@
+{
+  "name": "@dsh-server/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "dsh-server": "./dist/bin.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh": "0.4.0-rc.2",
+    "@dsh-server/quota": "workspace:*",
+    "@dsh-server/sandbox": "workspace:*",
+    "@dsh-server/server-plugin": "workspace:*",
+    "@dsh-server/storage-pg": "workspace:*"
+  }
+}

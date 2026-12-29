@@ -1,0 +1,132 @@
+# Hardened Multi-User Server Profile for DeepSeek Harness (DSH) 0.4.0-rc.2
+#
+# Applied on top of the official `web` profile via:
+#   dsh web --no-open --patch ./profiles/dsh-server/cordis.patch.yml
+#
+# Guarantees:
+# 1. Single shared DSH 0.4.0 Cordis runtime with zero core source forks.
+# 2. Desktop/local-host-only plugins disabled (open-in-app, shared-texture,
+#    unrestricted plugin-manager mutations & plugin install recommendations).
+# 3. Session persistence switched from local JSONL to PostgreSQL 16 MVCC.
+# 4. FileSystem switched from write-only fs-sandbox to Strict-Read + Strict-Write.
+# 5. Sandbox runner switched to per-user Linux `bwrap` isolation (masks sibling
+#    users, DSH_HOME, and host secrets; enforces prlimit CPU/nproc/fsize caps).
+# 6. Permission presets redefine "Full Access" as `workspace-auto` (sandboxed
+#    full access: `workspace-write` + `approval: never`), eliminating host-level
+#    `danger-full-access`.
+
+# ── 1. Disable desktop / single-host / unrestricted Cordis mutation rows ─────
+
+- id: open-in-app
+  disabled: true
+
+- id: ui-open-in-app
+  disabled: true
+
+- id: ui-deliverables
+  disabled: true
+
+- id: shared-texture
+  disabled: true
+
+- id: plugin-manager
+  disabled: true
+
+- id: tool-plugin-manager
+  disabled: true
+
+- id: ui-plugin-manager
+  disabled: true
+
+- id: plugin-recommendations
+  disabled: true
+
+- id: creation-recommendations
+  disabled: true
+
+- id: authentication-token
+  disabled: true
+
+# ── 2. Replace local JSONL persistence & write-only fs-sandbox ───────────────
+
+- id: session-persistence-jsonl
+  disabled: true
+
+- id: fs-sandbox
+  disabled: true
+
+# ── 3. Harden Linux bwrap sandbox runner (read + write + env + rlimit) ───────
+
+- id: sandbox-policy
+  config:
+    mode: workspace-write
+    workspaceRoot: !!js process.env.DSH_USERS_ROOT || process.cwd()
+
+- id: sandbox
+  name: '@deepseek-ai/dsh-sandbox-local'
+  config:
+    runnerCommand: !!js "process.env.DSH_SANDBOX_RUNNER ? (process.env.DSH_SANDBOX_RUNNER.endsWith('.js') ? [process.execPath, process.env.DSH_SANDBOX_RUNNER] : [process.env.DSH_SANDBOX_RUNNER]) : []"
+    runnerFailureSignatures:
+      - 'bwrap: '
+      - 'dsh-sandbox: '
+
+# ── 4. Redefine permission presets (NO danger-full-access!) ──────────────────
+
+- id: permission
+  name: '@deepseek-ai/dsh-permission-presets'
+  config:
+    presets:
+      read-only:
+        sandbox: read-only
+        approval: ask
+        name: 仅可查看
+        description: 仅可读取当前用户专属工作区，禁止修改或执行写入命令
+      workspace-write:
+        sandbox: workspace-write
+        approval: ask
+        name: 工作区内修改
+        description: 在用户独立沙箱与专属工作区内修改与运行代码，高危操作需确认
+      workspace-auto:
+        sandbox: workspace-write
+        approval: never
+        name: 沙箱内完全授权
+        description: 在用户独立沙箱与专属工作区内免审批自动写代码与运行（严格禁止越界访问宿主机或其他用户）
+    defaultPreset: workspace-write
+
+# ── 5. Cap per-tree in-process subagents (global cap enforced by quota plugin)
+
+- id: subagent
+  name: '@deepseek-ai/dsh-subagent'
+  config:
+    maxActiveSubagents: !!js Number(process.env.DSH_DEFAULT_MAX_SUBAGENTS_PER_TREE || 3)
+
+# ── 6. Mount dsh-server PostgreSQL persistence, Strict-Read fs, Auth & Admin ─
+# Note: relative paths resolve from this patch file (`profiles/dsh-server/`)
+# so DSH's Cordis plugin loader imports them cleanly regardless of $DSH_HOME.
+
+- insert:
+    - id: dsh-server-persistence-pg
+      name: '../../packages/server-plugin/dist/session-persistence-plugin.js'
+      config:
+        connectionString: !!js process.env.DATABASE_URL
+        poolMax: !!js Number(process.env.PG_POOL_MAX || 40)
+
+    - id: dsh-server-strict-fs
+      name: '../../packages/server-plugin/dist/strict-fs-plugin.js'
+      config:
+        cwd: !!js process.env.DSH_USERS_ROOT || process.cwd()
+        usersRoot: !!js process.env.DSH_USERS_ROOT
+
+    - id: dsh-server-core
+      name: '../../packages/server-plugin/dist/index.js'
+      config:
+        databaseUrl: !!js process.env.DATABASE_URL
+        dshHome: !!js process.env.DSH_HOME
+        usersRoot: !!js process.env.DSH_USERS_ROOT
+        sessionTtlSec: !!js Number(process.env.DSH_SERVER_SESSION_TTL_SEC || 604800)
+        allowOpenSignup: !!js process.env.DSH_SERVER_ALLOW_OPEN_SIGNUP === 'true'
+        poolMax: !!js Number(process.env.PG_POOL_MAX || 40)
+        quietDenials: true
+
+    - id: dsh-server-permission-guard
+      name: '../../packages/server-plugin/dist/permission-guard-plugin.js'
