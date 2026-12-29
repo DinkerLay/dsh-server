@@ -1,0 +1,1445 @@
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { Duplex } from 'node:stream'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import type { Context } from '@deepseek-ai/cordis'
+import type { IndexInjection, WebRoute, WebServer } from '@deepseek-ai/dsh-host-webserver'
+import type {} from '@deepseek-ai/dsh-client-connection'
+import { QuotaConcurrencyManager } from '@dsh-server/quota'
+import {
+  assertPathInsideRoot,
+  isBwrapAvailable,
+  runInUserSandbox,
+  SandboxContainmentError,
+} from '@dsh-server/sandbox'
+import {
+  createPgPool,
+  DshServerStore,
+  runMigrations,
+  SUPPORTED_LLM_PROVIDERS,
+  type UserRole,
+  type VerifiedAuthSession,
+} from '@dsh-server/storage-pg'
+import {
+  buildClearSessionCookie,
+  buildSessionCookie,
+  extractSessionToken,
+  getClientIp,
+  isRequestSecure,
+  readBodyBuffer,
+  readHeader,
+  readJsonBody,
+  sendHtml,
+  sendJson,
+  sendRedirect,
+} from './http-utils.js'
+import {
+  deriveUserCapabilities,
+  evaluateMethodPolicy,
+  extractResourceIds,
+  normalizeEndpointMethod,
+  OWNERSHIP_FILTER_METHODS,
+  OWNERSHIP_RECORD_METHODS,
+  SESSION_SCOPED_METHODS,
+  WORKSPACE_SCOPED_METHODS,
+} from './rbac.js'
+import {
+  renderAdminPage,
+  renderLoginPage,
+  renderSetupPage,
+  renderUserKeysPage,
+  renderUserOverlayScript,
+} from './web-ui.js'
+
+export const name = 'dsh-server'
+export const inject = ['webServer', 'connection', 'connection:authentication']
+
+export interface DshServerPluginConfig {
+  databaseUrl?: string
+  usersRoot?: string
+  dshHome?: string
+  sessionTtlSec?: number
+  allowOpenSignup?: boolean
+  poolMax?: number
+  migrationsDir?: string
+  quietDenials?: boolean
+}
+
+interface PeerScopeLike {
+  readonly id: string
+  readonly principal: unknown
+  dispose(): Promise<void>
+}
+
+interface ConnectionLike {
+  createPeer?(options: {
+    readonly principal: { readonly kind: 'owner' }
+    readonly interactions?: 'answer' | 'none'
+  }): PeerScopeLike
+  authentication?: {
+    register(provider: {
+      authenticate(request: { readonly headers: Headers | Readonly<Record<string, string | readonly string[] | undefined>> }): PeerScopeLike | undefined
+    }): () => Promise<void>
+  }
+}
+
+export interface DshServerRuntimeService {
+  readonly store: DshServerStore
+  readonly quota: QuotaConcurrencyManager
+  readonly usersRoot: string
+  readonly dshHome: string
+}
+
+const PEER_CACHE_MAX = 512
+
+/**
+ * Filter `session.list` / `workspace.list` JSON-RPC responses so ordinary users
+ * ONLY ever see their own sessions/workspaces.
+ */
+function filterListPayload(
+  endpoint: string,
+  payload: unknown,
+  ownedIds: ReadonlySet<string>,
+): unknown {
+  if (!payload || typeof payload !== 'object') return payload
+  const filterItems = (items: unknown[]): unknown[] =>
+    items.filter((item) => {
+      if (!item || typeof item !== 'object') return false
+      const rec = item as Record<string, unknown>
+      const id = String(rec.id ?? rec.sessionId ?? rec.workspaceId ?? '')
+      return id.length > 0 && ownedIds.has(id)
+    })
+
+  const walk = (node: unknown): unknown => {
+    if (Array.isArray(node)) return filterItems(node)
+    if (!node || typeof node !== 'object') return node
+    const copy = { ...(node as Record<string, unknown>) }
+    if (Array.isArray(copy.items)) copy.items = filterItems(copy.items)
+    if (Array.isArray(copy.sessions) && endpoint === 'session.list') copy.sessions = filterItems(copy.sessions)
+    if (Array.isArray(copy.workspaces) && endpoint === 'workspace.list') copy.workspaces = filterItems(copy.workspaces)
+    if (copy.result && typeof copy.result === 'object') copy.result = walk(copy.result)
+    if (copy.value && typeof copy.value === 'object') copy.value = walk(copy.value)
+    return copy
+  }
+
+  return walk(payload)
+}
+
+/** Extract created session/workspace ID from a JSON-RPC response envelope. */
+function extractCreatedId(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== 'object') return undefined
+  const rec = payload as Record<string, unknown>
+  if (typeof rec.id === 'string' && rec.id.length > 0) return rec.id
+  if (typeof rec.sessionId === 'string' && rec.sessionId.length > 0) return rec.sessionId
+  if (typeof rec.workspaceId === 'string' && rec.workspaceId.length > 0) return rec.workspaceId
+  if (rec.result && typeof rec.result === 'object') return extractCreatedId(rec.result)
+  if (rec.value && typeof rec.value === 'object') return extractCreatedId(rec.value)
+  return undefined
+}
+
+/**
+ * Main Cordis Host plugin for `dsh-server`:
+ * Layers PostgreSQL multi-user auth, Cordis RBAC lockdown, per-user ownership,
+ * concurrency quotas, sandbox execution verification, and Admin Console UI
+ * directly onto official DSH 0.4.0 without forking DSH core.
+ */
+export async function apply(ctx: Context, config: DshServerPluginConfig = {}): Promise<void> {
+  const databaseUrl =
+    config.databaseUrl ??
+    process.env.DATABASE_URL ??
+    'postgres://dsh:dsh_dev_password@127.0.0.1:5432/dsh_server'
+
+  const dshHome = path.resolve(
+    config.dshHome ?? process.env.DSH_HOME ?? path.resolve(process.cwd(), '.dsh-data'),
+  )
+  const usersRoot = path.resolve(
+    config.usersRoot ?? process.env.DSH_USERS_ROOT ?? path.join(dshHome, 'users'),
+  )
+  const sessionTtlSec = config.sessionTtlSec ?? Number(process.env.DSH_SERVER_SESSION_TTL_SEC ?? 604800)
+  const quietDenials = config.quietDenials ?? true
+
+  const pool = createPgPool({
+    connectionString: databaseUrl,
+    max: config.poolMax ?? Number(process.env.PG_POOL_MAX ?? 40),
+  })
+
+  const __dirname = path.dirname(fileURLToPath(import.meta.url))
+  const migrationsDir = config.migrationsDir ?? path.resolve(__dirname, '../../../sql/migrations')
+  await runMigrations(pool, migrationsDir)
+
+  const store = new DshServerStore(pool, usersRoot)
+  const quota = new QuotaConcurrencyManager(store)
+
+  // Restore saved global limits & open signup flag from PostgreSQL if set
+  const savedLimits = await store.getSetting<{
+    maxActiveAgents?: number
+    maxWsConnections?: number
+    maxWsPerUser?: number
+  }>('global_limits', {})
+  quota.updateGlobalLimits(savedLimits)
+
+  let allowOpenSignup = await store.getSetting<boolean>(
+    'allow_open_signup',
+    config.allowOpenSignup ?? process.env.DSH_SERVER_ALLOW_OPEN_SIGNUP === 'true',
+  )
+
+  // Optional zero-touch admin bootstrap from environment variables
+  const bootstrapAdminUser = process.env.DSH_ADMIN_USERNAME?.trim()
+  const bootstrapAdminPass = process.env.DSH_ADMIN_PASSWORD
+  if (bootstrapAdminUser && bootstrapAdminPass && (await store.countUsers()) === 0) {
+    await store.createUser({
+      username: bootstrapAdminUser,
+      displayName: 'Administrator',
+      password: bootstrapAdminPass,
+      role: 'admin',
+    })
+  }
+
+  // Provide `ctx.dshServer` for sibling plugins (permission-guard, etc.)
+  const service: DshServerRuntimeService = { store, quota, usersRoot, dshHome }
+  try {
+    if ((ctx as unknown as { get?: (k: string) => unknown }).get?.('dshServer') === undefined) {
+      ;(ctx as unknown as { provide: (k: string, v: unknown) => void }).provide('dshServer', service)
+    }
+  } catch {
+    // ignore if already provided
+  }
+
+  // Peer cache: maps live session token -> { peer, auth }
+  const peerByToken = new Map<string, { peer: PeerScopeLike; auth: VerifiedAuthSession }>()
+  const authByPeerId = new Map<string, VerifiedAuthSession>()
+
+  const evictTokenPeer = (token: string): void => {
+    const entry = peerByToken.get(token)
+    if (!entry) return
+    peerByToken.delete(token)
+    authByPeerId.delete(entry.peer.id)
+    void entry.peer.dispose().catch(() => {})
+  }
+
+  const clearAllPeers = (): void => {
+    for (const [token] of peerByToken) evictTokenPeer(token)
+  }
+
+  const getConnection = (): ConnectionLike | undefined =>
+    (ctx as unknown as { connection?: ConnectionLike }).connection
+
+  const getOrCreatePeerForAuth = (token: string, auth: VerifiedAuthSession): PeerScopeLike | undefined => {
+    const existing = peerByToken.get(token)
+    if (existing) {
+      existing.auth = auth
+      authByPeerId.set(existing.peer.id, auth)
+      return existing.peer
+    }
+    const conn = getConnection()
+    if (!conn?.createPeer) return undefined
+    const peer = conn.createPeer({ principal: { kind: 'owner' }, interactions: 'answer' })
+    while (peerByToken.size >= PEER_CACHE_MAX) {
+      const oldest = peerByToken.keys().next().value
+      if (!oldest) break
+      evictTokenPeer(oldest)
+    }
+    peerByToken.set(token, { peer, auth })
+    authByPeerId.set(peer.id, auth)
+    return peer
+  }
+
+  // Register multi-user session authentication provider with DSH 0.4.0's ConnectionAuthentication
+  const conn = getConnection()
+  if (conn?.authentication?.register) {
+    const dispose = conn.authentication.register({
+      authenticate(request) {
+        const token = extractSessionToken(request.headers)
+        if (!token) return undefined
+        const entry = peerByToken.get(token)
+        if (!entry) return undefined
+        if (entry.auth.expiresAt.getTime() <= Date.now()) {
+          evictTokenPeer(token)
+          return undefined
+        }
+        return entry.peer
+      },
+    })
+    ctx.effect(() => () => {
+      void dispose().catch(() => {})
+    })
+  }
+
+  const resolveRequestAuth = async (req: IncomingMessage): Promise<{ token: string; auth: VerifiedAuthSession } | undefined> => {
+    const token = extractSessionToken(req.headers)
+    if (!token) return undefined
+    const auth = await store.verifyAuthToken(token)
+    if (!auth) {
+      evictTokenPeer(token)
+      return undefined
+    }
+    getOrCreatePeerForAuth(token, auth)
+    return { token, auth }
+  }
+
+  const webServer = (ctx as unknown as { webServer: WebServer }).webServer
+  const addRoute = (route: WebRoute): void => {
+    webServer.register(route)
+  }
+
+  // ── Public / Auth Routes ────────────────────────────────────────────────────
+
+  addRoute({
+    kind: 'exact',
+    path: '/api/dsh-server/health',
+    auth: 'anonymous',
+    async handler(_req, res) {
+      try {
+        await pool.query('SELECT 1')
+        sendJson(res, 200, {
+          ok: true,
+          version: '0.1.0',
+          dshVersion: '0.4.0-rc.2',
+          database: 'postgresql',
+          bwrapAvailable: isBwrapAvailable(),
+          live: quota.getLiveSnapshot(),
+        })
+      } catch (err) {
+        sendJson(res, 503, { ok: false, error: String(err) })
+      }
+    },
+  })
+
+  addRoute({
+    kind: 'exact',
+    path: '/setup',
+    auth: 'anonymous',
+    async handler(_req, res) {
+      const count = await store.countUsers()
+      if (count > 0) {
+        sendRedirect(res, '/login')
+        return
+      }
+      sendHtml(res, 200, renderSetupPage())
+    },
+  })
+
+  addRoute({
+    kind: 'exact',
+    path: '/login',
+    auth: 'anonymous',
+    async handler(_req, res) {
+      const count = await store.countUsers()
+      if (count === 0) {
+        sendRedirect(res, '/setup')
+        return
+      }
+      sendHtml(res, 200, renderLoginPage({ allowOpenSignup, defaultTab: 'login' }))
+    },
+  })
+
+  addRoute({
+    kind: 'exact',
+    path: '/register',
+    auth: 'anonymous',
+    async handler(req, res) {
+      const count = await store.countUsers()
+      if (count === 0) {
+        sendRedirect(res, '/setup')
+        return
+      }
+      const url = new URL(req.url ?? '/register', 'http://localhost')
+      const code = url.searchParams.get('code') ?? ''
+      sendHtml(res, 200, renderLoginPage({ allowOpenSignup, defaultTab: 'register', inviteCode: code }))
+    },
+  })
+
+  addRoute({
+    kind: 'exact',
+    path: '/logout',
+    auth: 'anonymous',
+    async handler(req, res) {
+      const token = extractSessionToken(req.headers)
+      if (token) {
+        evictTokenPeer(token)
+        await store.revokeAuthToken(token)
+      }
+      sendRedirect(res, '/login', {
+        'set-cookie': buildClearSessionCookie(isRequestSecure(req)),
+      })
+    },
+  })
+
+  addRoute({
+    kind: 'exact',
+    path: '/dsh-server/overlay.js',
+    auth: 'anonymous',
+    handler(_req, res) {
+      res.writeHead(200, {
+        'content-type': 'application/javascript; charset=utf-8',
+        'cache-control': 'no-store',
+      })
+      res.end(renderUserOverlayScript())
+    },
+  })
+
+  addRoute({
+    kind: 'exact',
+    path: '/api/dsh-server/auth/status',
+    auth: 'anonymous',
+    async handler(req, res) {
+      const count = await store.countUsers()
+      const resolved = await resolveRequestAuth(req)
+      sendJson(res, 200, {
+        needsSetup: count === 0,
+        allowOpenSignup,
+        authenticated: Boolean(resolved),
+        capabilities: resolved ? deriveUserCapabilities(resolved.auth.user, resolved.auth.quota) : null,
+      })
+    },
+  })
+
+  addRoute({
+    kind: 'exact',
+    path: '/api/dsh-server/auth/setup',
+    auth: 'anonymous',
+    async handler(req, res) {
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { error: 'Method not allowed' })
+        return
+      }
+      try {
+        if ((await store.countUsers()) > 0) {
+          sendJson(res, 409, { error: 'Server is already initialized' })
+          return
+        }
+        const body = await readJsonBody<{ username?: string; displayName?: string; password?: string }>(req)
+        const user = await store.createUser({
+          username: String(body.username ?? ''),
+          displayName: body.displayName,
+          password: String(body.password ?? ''),
+          role: 'admin',
+        })
+        const session = await store.createAuthSession({
+          userId: user.id,
+          ttlSec: sessionTtlSec,
+          ip: getClientIp(req),
+          userAgent: readHeader(req.headers, 'user-agent'),
+        })
+        await store.recordAudit({
+          actorUserId: user.id,
+          action: 'server.setup',
+          targetType: 'user',
+          targetId: user.id,
+          details: { username: user.username },
+        })
+        const verified = await store.verifyAuthToken(session.token)
+        if (verified) getOrCreatePeerForAuth(session.token, verified)
+        sendJson(
+          res,
+          201,
+          { ok: true, user: deriveUserCapabilities(user, user.quota) },
+          { 'set-cookie': buildSessionCookie(session.token, sessionTtlSec, isRequestSecure(req)) },
+        )
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) })
+      }
+    },
+  })
+
+  addRoute({
+    kind: 'exact',
+    path: '/api/dsh-server/auth/login',
+    auth: 'anonymous',
+    async handler(req, res) {
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { error: 'Method not allowed' })
+        return
+      }
+      try {
+        const body = await readJsonBody<{ username?: string; password?: string }>(req)
+        const user = await store.authenticate(String(body.username ?? ''), String(body.password ?? ''))
+        if (!user) {
+          sendJson(res, 401, { error: '用户名或密码错误，或账号已被禁用' })
+          return
+        }
+        const session = await store.createAuthSession({
+          userId: user.id,
+          ttlSec: sessionTtlSec,
+          ip: getClientIp(req),
+          userAgent: readHeader(req.headers, 'user-agent'),
+        })
+        await store.recordAudit({
+          actorUserId: user.id,
+          action: 'auth.login',
+          targetType: 'user',
+          targetId: user.id,
+          details: { ip: getClientIp(req) },
+        })
+        const verified = await store.verifyAuthToken(session.token)
+        if (verified) getOrCreatePeerForAuth(session.token, verified)
+        sendJson(
+          res,
+          200,
+          { ok: true, capabilities: deriveUserCapabilities(user, user.quota) },
+          { 'set-cookie': buildSessionCookie(session.token, sessionTtlSec, isRequestSecure(req)) },
+        )
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) })
+      }
+    },
+  })
+
+  addRoute({
+    kind: 'exact',
+    path: '/api/dsh-server/auth/register',
+    auth: 'anonymous',
+    async handler(req, res) {
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { error: 'Method not allowed' })
+        return
+      }
+      try {
+        const body = await readJsonBody<{
+          inviteCode?: string
+          username?: string
+          email?: string
+          displayName?: string
+          password?: string
+        }>(req)
+        const code = String(body.inviteCode ?? '').trim()
+        let user
+        if (code) {
+          user = await store.redeemInviteAndCreateUser({
+            code,
+            username: String(body.username ?? ''),
+            email: body.email,
+            displayName: body.displayName,
+            password: String(body.password ?? ''),
+          })
+        } else if (allowOpenSignup) {
+          user = await store.createUser({
+            username: String(body.username ?? ''),
+            email: body.email,
+            displayName: body.displayName,
+            password: String(body.password ?? ''),
+            role: 'user',
+          })
+        } else {
+          sendJson(res, 403, { error: '当前仅支持邀请码注册，请联系管理员获取邀请码' })
+          return
+        }
+
+        const session = await store.createAuthSession({
+          userId: user.id,
+          ttlSec: sessionTtlSec,
+          ip: getClientIp(req),
+          userAgent: readHeader(req.headers, 'user-agent'),
+        })
+        await store.recordAudit({
+          actorUserId: user.id,
+          action: 'auth.register',
+          targetType: 'user',
+          targetId: user.id,
+          details: { inviteCode: code || null },
+        })
+        const verified = await store.verifyAuthToken(session.token)
+        if (verified) getOrCreatePeerForAuth(session.token, verified)
+        sendJson(
+          res,
+          201,
+          { ok: true, capabilities: deriveUserCapabilities(user, user.quota) },
+          { 'set-cookie': buildSessionCookie(session.token, sessionTtlSec, isRequestSecure(req)) },
+        )
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        const status = msg.includes('duplicate key') ? 409 : 400
+        sendJson(res, status, { error: status === 409 ? '用户名或邮箱已被使用' : msg })
+      }
+    },
+  })
+
+  addRoute({
+    kind: 'exact',
+    path: '/api/dsh-server/auth/logout',
+    auth: 'anonymous',
+    async handler(req, res) {
+      const token = extractSessionToken(req.headers)
+      if (token) {
+        evictTokenPeer(token)
+        await store.revokeAuthToken(token)
+      }
+      sendJson(
+        res,
+        200,
+        { ok: true },
+        { 'set-cookie': buildClearSessionCookie(isRequestSecure(req)) },
+      )
+    },
+  })
+
+  // ── Authenticated User Endpoints ────────────────────────────────────────────
+
+  addRoute({
+    kind: 'exact',
+    path: '/api/dsh-server/me',
+    auth: 'anonymous',
+    async handler(req, res) {
+      const resolved = await resolveRequestAuth(req)
+      if (!resolved) {
+        sendJson(res, 401, { error: 'Unauthorized' })
+        return
+      }
+      const daily = await quota.getDailyUsageCached(resolved.auth.user.id)
+      const active = quota.getUserActiveCounts(resolved.auth.user.id)
+      sendJson(res, 200, {
+        ...deriveUserCapabilities(resolved.auth.user, resolved.auth.quota),
+        dailyUsage: daily,
+        activeCounts: active,
+      })
+    },
+  })
+
+  addRoute({
+    kind: 'exact',
+    path: '/api/dsh-server/sandbox/exec',
+    auth: 'anonymous',
+    async handler(req, res) {
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { error: 'Method not allowed' })
+        return
+      }
+      const resolved = await resolveRequestAuth(req)
+      if (!resolved) {
+        sendJson(res, 401, { error: 'Unauthorized' })
+        return
+      }
+      try {
+        const { user, quota: userQuota } = resolved.auth
+        const budget = await quota.checkDailyBudget(user.id, userQuota)
+        if (!budget.allowed && user.role !== 'admin') {
+          sendJson(res, 429, { error: budget.message, code: budget.code })
+          return
+        }
+        const body = await readJsonBody<{ command?: string[]; mode?: 'read-only' | 'workspace-write'; timeoutMs?: number }>(req)
+        if (!Array.isArray(body.command) || body.command.length === 0) {
+          sendJson(res, 400, { error: 'command must be a non-empty string array' })
+          return
+        }
+        const mode = body.mode === 'read-only' ? 'read-only' : 'workspace-write'
+        await store.ensureUserSandboxDir(user.sandboxRoot)
+        const result = await runInUserSandbox({
+          userWorkspace: user.sandboxRoot,
+          usersRoot,
+          dshHome,
+          mode,
+          allowNetwork: userQuota.allowSandboxNetwork,
+          timeoutMs: Math.min(60_000, Math.max(1000, Number(body.timeoutMs ?? 15_000))),
+          command: body.command.map(String),
+        })
+        await store.recordUsage({
+          userId: user.id,
+          action: 'sandbox_exec',
+          latencyMs: result.durationMs,
+        })
+        quota.bumpCachedUsage(user.id, 1, 0)
+        sendJson(res, 200, { ok: true, mode, result })
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) })
+      }
+    },
+  })
+
+  // ── Per-User BYOK Model API Keys (/keys & /api/dsh-server/keys) ─────────────
+
+  addRoute({
+    kind: 'exact',
+    path: '/keys',
+    auth: 'anonymous',
+    async handler(req, res) {
+      const resolved = await resolveRequestAuth(req)
+      if (!resolved) {
+        sendRedirect(res, '/login')
+        return
+      }
+      sendHtml(res, 200, renderUserKeysPage())
+    },
+  })
+
+  addRoute({
+    kind: 'prefix',
+    path: '/api/dsh-server/keys',
+    auth: 'anonymous',
+    async handler(req, res) {
+      const resolved = await resolveRequestAuth(req)
+      if (!resolved) {
+        sendJson(res, 401, { error: 'Unauthorized' })
+        return
+      }
+      const { user, quota: userQuota } = resolved.auth
+      const url = new URL(req.url ?? '/', 'http://localhost')
+      const sub = url.pathname.replace(/^\/api\/dsh-server\/keys\/?/, '')
+      const method = req.method ?? 'GET'
+
+      try {
+        if (sub === '' && method === 'GET') {
+          const [userKeys, platformProviders] = await Promise.all([
+            store.listUserProviderKeys(user.id),
+            userQuota.allowPlatformKeys || user.role === 'admin'
+              ? store.listAvailablePlatformProviders()
+              : Promise.resolve([]),
+          ])
+          sendJson(res, 200, {
+            allowByok: userQuota.allowByok || user.role === 'admin',
+            allowPlatformKeys: userQuota.allowPlatformKeys || user.role === 'admin',
+            supportedProviders: SUPPORTED_LLM_PROVIDERS,
+            userKeys,
+            platformProviders,
+          })
+          return
+        }
+
+        if (sub === '' && method === 'POST') {
+          if (!userQuota.allowByok && user.role !== 'admin') {
+            sendJson(res, 403, { error: '管理员未开启当前账号的自带模型密钥 (BYOK) 权限' })
+            return
+          }
+          const body = await readJsonBody<{
+            provider?: string
+            label?: string
+            apiKey?: string
+            baseUrl?: string
+            defaultModel?: string
+            isDefault?: boolean
+          }>(req)
+          const created = await store.createProviderKey({
+            scope: 'user',
+            userId: user.id,
+            provider: String(body.provider ?? ''),
+            label: String(body.label ?? ''),
+            apiKey: String(body.apiKey ?? ''),
+            baseUrl: body.baseUrl,
+            defaultModel: body.defaultModel,
+            isDefault: Boolean(body.isDefault ?? true),
+          })
+          await store.recordAudit({
+            actorUserId: user.id,
+            action: 'user_key.create',
+            targetType: 'provider_key',
+            targetId: created.id,
+            details: { provider: created.provider, label: created.label, hint: created.keyHint },
+          })
+          sendJson(res, 201, { key: created })
+          return
+        }
+
+        const keyId = decodeURIComponent(sub)
+        if (keyId && !keyId.includes('/')) {
+          if (method === 'PATCH') {
+            const body = await readJsonBody<{
+              label?: string
+              apiKey?: string
+              baseUrl?: string
+              defaultModel?: string
+              isDefault?: boolean
+              enabled?: boolean
+            }>(req)
+            const updated = await store.updateProviderKey(keyId, user.id, user.role === 'admin', body)
+            if (!updated) {
+              sendJson(res, 404, { error: 'Key not found' })
+              return
+            }
+            sendJson(res, 200, { key: updated })
+            return
+          }
+
+          if (method === 'DELETE') {
+            const ok = await store.deleteProviderKey(keyId, user.id, user.role === 'admin')
+            if (!ok) {
+              sendJson(res, 404, { error: 'Key not found' })
+              return
+            }
+            await store.recordAudit({
+              actorUserId: user.id,
+              action: 'user_key.delete',
+              targetType: 'provider_key',
+              targetId: keyId,
+            })
+            sendJson(res, 200, { ok: true })
+            return
+          }
+        }
+
+        sendJson(res, 404, { error: 'Unknown keys endpoint' })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        const status = msg.includes('Access denied') || msg.includes('Only administrators') ? 403 : 400
+        sendJson(res, status, { error: msg })
+      }
+    },
+  })
+
+  // ── Admin Console & Admin REST APIs ─────────────────────────────────────────
+
+  const requireAdmin = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<VerifiedAuthSession | undefined> => {
+    const resolved = await resolveRequestAuth(req)
+    if (!resolved) {
+      sendJson(res, 401, { error: 'Unauthorized' })
+      return undefined
+    }
+    if (resolved.auth.user.role !== 'admin') {
+      await store.recordAudit({
+        actorUserId: resolved.auth.user.id,
+        action: 'admin.denied',
+        targetType: 'route',
+        targetId: req.url ?? '',
+      })
+      sendJson(res, 403, { error: 'Administrator privileges required' })
+      return undefined
+    }
+    return resolved.auth
+  }
+
+  addRoute({
+    kind: 'exact',
+    path: '/admin',
+    auth: 'anonymous',
+    async handler(req, res) {
+      const resolved = await resolveRequestAuth(req)
+      if (!resolved) {
+        sendRedirect(res, '/login')
+        return
+      }
+      if (resolved.auth.user.role !== 'admin') {
+        sendHtml(res, 403, '<h1>403 Forbidden</h1><p>仅管理员可访问管理后台。<a href="/">返回工作台</a></p>')
+        return
+      }
+      sendHtml(res, 200, renderAdminPage())
+    },
+  })
+
+  addRoute({
+    kind: 'prefix',
+    path: '/api/dsh-server/admin',
+    auth: 'anonymous',
+    async handler(req, res) {
+      const admin = await requireAdmin(req, res)
+      if (!admin) return
+
+      const url = new URL(req.url ?? '/', 'http://localhost')
+      const sub = url.pathname.replace(/^\/api\/dsh-server\/admin\/?/, '')
+      const method = req.method ?? 'GET'
+
+      try {
+        if (sub === 'overview' && method === 'GET') {
+          const stats = await store.getOverviewStats()
+          sendJson(res, 200, {
+            stats,
+            live: quota.getLiveSnapshot(),
+            allowOpenSignup,
+            bwrapAvailable: isBwrapAvailable(),
+          })
+          return
+        }
+
+        if (sub === 'users' && method === 'GET') {
+          const users = await store.listUsers()
+          sendJson(res, 200, { users })
+          return
+        }
+
+        if (sub === 'users' && method === 'POST') {
+          const body = await readJsonBody<{
+            username?: string
+            email?: string
+            displayName?: string
+            password?: string
+            role?: UserRole
+          }>(req)
+          const created = await store.createUser({
+            username: String(body.username ?? ''),
+            email: body.email,
+            displayName: body.displayName,
+            password: String(body.password ?? ''),
+            role: body.role === 'admin' ? 'admin' : 'user',
+          })
+          await store.recordAudit({
+            actorUserId: admin.user.id,
+            action: 'user.create',
+            targetType: 'user',
+            targetId: created.id,
+            details: { username: created.username, role: created.role },
+          })
+          sendJson(res, 201, { user: created })
+          return
+        }
+
+        const userQuotaMatch = /^users\/([^/]+)\/quota$/.exec(sub)
+        if (userQuotaMatch && method === 'PATCH') {
+          const targetId = decodeURIComponent(userQuotaMatch[1]!)
+          const body = await readJsonBody<Record<string, unknown>>(req)
+          const updated = await store.updateQuota(targetId, {
+            maxActiveSessions: body.maxActiveSessions != null ? Number(body.maxActiveSessions) : undefined,
+            maxSubagentsPerTree: body.maxSubagentsPerTree != null ? Number(body.maxSubagentsPerTree) : undefined,
+            maxTotalActiveAgents: body.maxTotalActiveAgents != null ? Number(body.maxTotalActiveAgents) : undefined,
+            dailyRequestLimit: body.dailyRequestLimit != null ? Number(body.dailyRequestLimit) : undefined,
+            dailyTokenLimit: body.dailyTokenLimit != null ? Number(body.dailyTokenLimit) : undefined,
+            workspaceQuotaMb: body.workspaceQuotaMb != null ? Number(body.workspaceQuotaMb) : undefined,
+            allowSandboxAuto: body.allowSandboxAuto != null ? Boolean(body.allowSandboxAuto) : undefined,
+            allowSandboxNetwork: body.allowSandboxNetwork != null ? Boolean(body.allowSandboxNetwork) : undefined,
+            allowByok: body.allowByok != null ? Boolean(body.allowByok) : undefined,
+            allowPlatformKeys: body.allowPlatformKeys != null ? Boolean(body.allowPlatformKeys) : undefined,
+          })
+          if (!updated) {
+            sendJson(res, 404, { error: 'User not found' })
+            return
+          }
+          await store.recordAudit({
+            actorUserId: admin.user.id,
+            action: 'quota.update',
+            targetType: 'user',
+            targetId,
+            details: body,
+          })
+          sendJson(res, 200, { quota: updated })
+          return
+        }
+
+        const userMatch = /^users\/([^/]+)$/.exec(sub)
+        if (userMatch && method === 'PATCH') {
+          const targetId = decodeURIComponent(userMatch[1]!)
+          const body = await readJsonBody<{
+            role?: UserRole
+            status?: 'active' | 'disabled'
+            displayName?: string
+            password?: string
+          }>(req)
+          if (targetId === admin.user.id && body.status === 'disabled') {
+            sendJson(res, 400, { error: 'Cannot disable your own admin account' })
+            return
+          }
+          const updated = await store.updateUser(targetId, body)
+          if (!updated) {
+            sendJson(res, 404, { error: 'User not found' })
+            return
+          }
+          if (body.status === 'disabled' || body.password) {
+            for (const [tok, entry] of peerByToken) {
+              if (entry.auth.user.id === targetId) evictTokenPeer(tok)
+            }
+          }
+          await store.recordAudit({
+            actorUserId: admin.user.id,
+            action: 'user.update',
+            targetType: 'user',
+            targetId,
+            details: { role: body.role, status: body.status, passwordChanged: Boolean(body.password) },
+          })
+          sendJson(res, 200, { user: updated })
+          return
+        }
+
+        if (userMatch && method === 'DELETE') {
+          const targetId = decodeURIComponent(userMatch[1]!)
+          if (targetId === admin.user.id) {
+            sendJson(res, 400, { error: 'Cannot delete your own admin account' })
+            return
+          }
+          const ok = await store.deleteUser(targetId)
+          for (const [tok, entry] of peerByToken) {
+            if (entry.auth.user.id === targetId) evictTokenPeer(tok)
+          }
+          await store.recordAudit({
+            actorUserId: admin.user.id,
+            action: 'user.delete',
+            targetType: 'user',
+            targetId,
+          })
+          sendJson(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'User not found' })
+          return
+        }
+
+        if (sub === 'invites' && method === 'GET') {
+          sendJson(res, 200, { invites: await store.listInvites() })
+          return
+        }
+
+        if (sub === 'invites' && method === 'POST') {
+          const body = await readJsonBody<{
+            role?: UserRole
+            maxUses?: number
+            expiresHours?: number
+            note?: string
+            quotaPreset?: Record<string, unknown>
+          }>(req)
+          const expiresAt =
+            body.expiresHours && Number(body.expiresHours) > 0
+              ? new Date(Date.now() + Number(body.expiresHours) * 3600_000)
+              : null
+          const invite = await store.createInvite({
+            role: body.role === 'admin' ? 'admin' : 'user',
+            maxUses: Number(body.maxUses ?? 1),
+            expiresAt,
+            note: body.note,
+            quotaPreset: body.quotaPreset,
+            createdBy: admin.user.id,
+          })
+          await store.recordAudit({
+            actorUserId: admin.user.id,
+            action: 'invite.create',
+            targetType: 'invite',
+            targetId: invite.code,
+            details: { role: invite.role, maxUses: invite.maxUses },
+          })
+          sendJson(res, 201, { invite })
+          return
+        }
+
+        const invMatch = /^invites\/([^/]+)$/.exec(sub)
+        if (invMatch && method === 'DELETE') {
+          const code = decodeURIComponent(invMatch[1]!)
+          const ok = await store.deleteInvite(code)
+          await store.recordAudit({
+            actorUserId: admin.user.id,
+            action: 'invite.delete',
+            targetType: 'invite',
+            targetId: code,
+          })
+          sendJson(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'Invite not found' })
+          return
+        }
+
+        if (sub === 'limits' && method === 'PATCH') {
+          const body = await readJsonBody<{
+            maxActiveAgents?: number
+            maxWsConnections?: number
+            maxWsPerUser?: number
+            allowOpenSignup?: boolean
+          }>(req)
+          const next = quota.updateGlobalLimits(body)
+          await store.setSetting('global_limits', next, admin.user.id)
+          if (typeof body.allowOpenSignup === 'boolean') {
+            allowOpenSignup = body.allowOpenSignup
+            await store.setSetting('allow_open_signup', allowOpenSignup, admin.user.id)
+          }
+          await store.recordAudit({
+            actorUserId: admin.user.id,
+            action: 'limits.update',
+            targetType: 'server',
+            targetId: 'global',
+            details: { ...next, allowOpenSignup },
+          })
+          sendJson(res, 200, { globalLimits: next, allowOpenSignup })
+          return
+        }
+
+        if (sub === 'platform-keys' && method === 'GET') {
+          sendJson(res, 200, {
+            keys: await store.listPlatformProviderKeys(),
+            supportedProviders: SUPPORTED_LLM_PROVIDERS,
+          })
+          return
+        }
+
+        if (sub === 'platform-keys' && method === 'POST') {
+          const body = await readJsonBody<{
+            provider?: string
+            label?: string
+            apiKey?: string
+            baseUrl?: string
+            defaultModel?: string
+            isDefault?: boolean
+          }>(req)
+          const created = await store.createProviderKey({
+            scope: 'platform',
+            userId: null,
+            provider: String(body.provider ?? ''),
+            label: String(body.label ?? ''),
+            apiKey: String(body.apiKey ?? ''),
+            baseUrl: body.baseUrl,
+            defaultModel: body.defaultModel,
+            isDefault: Boolean(body.isDefault ?? true),
+          })
+          await store.recordAudit({
+            actorUserId: admin.user.id,
+            action: 'platform_key.create',
+            targetType: 'provider_key',
+            targetId: created.id,
+            details: { provider: created.provider, label: created.label, hint: created.keyHint },
+          })
+          sendJson(res, 201, { key: created })
+          return
+        }
+
+        const pkeyMatch = /^platform-keys\/([^/]+)$/.exec(sub)
+        if (pkeyMatch) {
+          const keyId = decodeURIComponent(pkeyMatch[1]!)
+          if (method === 'PATCH') {
+            const body = await readJsonBody<{
+              label?: string
+              apiKey?: string
+              baseUrl?: string
+              defaultModel?: string
+              isDefault?: boolean
+              enabled?: boolean
+            }>(req)
+            const updated = await store.updateProviderKey(keyId, admin.user.id, true, body)
+            if (!updated) {
+              sendJson(res, 404, { error: 'Platform key not found' })
+              return
+            }
+            sendJson(res, 200, { key: updated })
+            return
+          }
+          if (method === 'DELETE') {
+            const ok = await store.deleteProviderKey(keyId, admin.user.id, true)
+            await store.recordAudit({
+              actorUserId: admin.user.id,
+              action: 'platform_key.delete',
+              targetType: 'provider_key',
+              targetId: keyId,
+            })
+            sendJson(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'Platform key not found' })
+            return
+          }
+        }
+
+        if (sub === 'audit' && method === 'GET') {
+          const limit = Number(url.searchParams.get('limit') ?? 100)
+          sendJson(res, 200, { logs: await store.listAuditLogs(limit) })
+          return
+        }
+
+        sendJson(res, 404, { error: 'Unknown admin endpoint' })
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) })
+      }
+    },
+  })
+
+  // ── 1. Page Gate (`webserver/request`) ──────────────────────────────────────
+  // Ensures unauthenticated browser navigations are redirected to `/setup` or `/login`
+  // and pre-hydrates the Peer cache for authenticated browsers before DSH runs route dispatch.
+  const PUBLIC_EXACT = new Set([
+    '/login',
+    '/register',
+    '/setup',
+    '/logout',
+    '/dsh-server/overlay.js',
+    '/api/dsh-server/health',
+  ])
+
+  const on = (ctx as unknown as { on: (event: string, listener: (...args: any[]) => any) => () => void }).on
+
+  on.call(ctx, 'webserver/request', async (req: IncomingMessage, res: ServerResponse, next: () => Promise<void>) => {
+    const url = new URL(req.url ?? '/', 'http://localhost')
+    const pathname = url.pathname
+
+    if (
+      PUBLIC_EXACT.has(pathname) ||
+      pathname.startsWith('/api/dsh-server/') ||
+      pathname === '/admin' ||
+      pathname === '/keys'
+    ) {
+      await next()
+      return
+    }
+
+    // Hydrate auth & Peer cache for every authenticated request
+    const resolved = await resolveRequestAuth(req)
+    if (resolved) {
+      await next()
+      return
+    }
+
+    // Static assets (JS/CSS/fonts/images) should only load for pages or pass when unauthenticated
+    // ONLY redirect top-level HTML page navigations; return 401 for unauthenticated `/api/*` calls
+    if (pathname.startsWith('/api/')) {
+      sendJson(res, 401, { error: 'Authentication required', code: 'unauthenticated' })
+      return
+    }
+
+    const accept = readHeader(req.headers, 'accept') ?? ''
+    if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/' || accept.includes('text/html'))) {
+      const count = await store.countUsers()
+      sendRedirect(res, count === 0 ? '/setup' : '/login')
+      return
+    }
+
+    await next()
+  })
+
+  // ── 2. Index Inject (`webserver/index-inject`) ──────────────────────────────
+  // Injects user capabilities & the lightweight Admin/Quota overlay script into DSH's SPA HTML.
+  on.call(ctx, 'webserver/index-inject', (table: IndexInjection[], peer: PeerScopeLike) => {
+    const auth = authByPeerId.get(peer.id)
+    if (!auth) return
+    table.push({
+      kind: 'global',
+      name: '__DSH_SERVER__',
+      value: deriveUserCapabilities(auth.user, auth.quota),
+    })
+    table.push({
+      kind: 'script-src',
+      placement: 'body',
+      src: '/dsh-server/overlay.js',
+    })
+  })
+
+  // ── 3. WebSocket Upgrade Guard (`webserver/upgrade`) ────────────────────────
+  // Validates live session token AND enforces global + per-user WebSocket concurrency limits.
+  on.call(
+    ctx,
+    'webserver/upgrade',
+    async (
+      req: IncomingMessage,
+      socket: Duplex,
+      _head: Buffer,
+      _peer: PeerScopeLike | undefined,
+      next: () => Promise<void>,
+    ) => {
+      const resolved = await resolveRequestAuth(req)
+      if (!resolved) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
+        socket.destroy()
+        return
+      }
+      const wsAdmit = quota.admitWebSocket(resolved.auth.user.id, resolved.auth.user.role === 'admin')
+      if (!wsAdmit.allowed) {
+        socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n')
+        socket.destroy()
+        return
+      }
+      const release = 'release' in wsAdmit ? wsAdmit.release : () => {}
+      socket.once('close', release)
+      socket.once('error', release)
+      await next()
+    },
+  )
+
+  // ── 4. API Bridge RBAC, Ownership & Quota Wall (`connection/request`) ───────
+  on.call(ctx, 'connection/request', async (req: IncomingMessage, res: ServerResponse, next: () => Promise<void>) => {
+    const resolved = await resolveRequestAuth(req)
+    if (!resolved) {
+      sendJson(res, 401, { error: 'Authentication required', code: 'unauthenticated' })
+      return
+    }
+
+    const { user, quota: userQuota } = resolved.auth
+    const url = new URL(req.url ?? '/', 'http://localhost')
+    const pathname = url.pathname
+    const endpoint = normalizeEndpointMethod(pathname)
+
+    const denyBridge = (reason: string, rpcId?: unknown, status = 403): void => {
+      void store.recordAudit({
+        actorUserId: user.id,
+        action: 'rbac.denied',
+        targetType: 'rpc',
+        targetId: endpoint,
+        details: { reason },
+      })
+      if (quietDenials && rpcId !== undefined) {
+        sendJson(res, 200, {
+          rpcId,
+          ok: false,
+          result: { ok: false, error: { code: 'forbidden', message: reason } },
+          error: { code: 'forbidden', message: reason },
+        })
+        return
+      }
+      sendJson(res, status, { ok: false, error: { code: 'forbidden', message: reason } })
+    }
+
+    // Raw GET/POST routes (e.g. /api/file, /api/session.export, /api/uploadFileBinary)
+    if (user.role !== 'admin' && req.method !== 'POST') {
+      const qSessionId = url.searchParams.get('sessionId')
+      const qPath = url.searchParams.get('path')
+      if (qSessionId) {
+        const owns = await store.isResourceOwner('session', qSessionId, user.id)
+        if (!owns) {
+          denyBridge(`Session "${qSessionId}" does not belong to current user`)
+          return
+        }
+      }
+      if (qPath) {
+        try {
+          assertPathInsideRoot(qPath, user.sandboxRoot)
+        } catch (err) {
+          denyBridge(err instanceof SandboxContainmentError ? err.message : 'Path outside user sandbox')
+          return
+        }
+      }
+      await next()
+      return
+    }
+
+    // Buffer POST JSON payload for policy & ownership inspection (small RPC envelopes)
+    if (req.method === 'POST' && (readHeader(req.headers, 'content-type') ?? '').includes('application/json')) {
+      const rawBody = await readBodyBuffer(req, 32 * 1024 * 1024)
+      let parsed: Record<string, unknown> | undefined
+      try {
+        parsed = rawBody.length > 0 ? (JSON.parse(rawBody.toString('utf8')) as Record<string, unknown>) : {}
+      } catch {
+        parsed = undefined
+      }
+
+      const rpcId = parsed?.rpcId ?? parsed?.id
+      const policy = evaluateMethodPolicy(user, userQuota, endpoint, parsed)
+      if (!policy.allowed) {
+        denyBridge(policy.reason ?? 'Forbidden', rpcId)
+        return
+      }
+
+      const ids = extractResourceIds(parsed)
+
+      if (user.role !== 'admin') {
+        // Ownership check on session-scoped methods (including `session.attachment`!)
+        if (SESSION_SCOPED_METHODS.has(endpoint)) {
+          for (const sid of ids.sessionIds) {
+            const owns = await store.isResourceOwner('session', sid, user.id)
+            if (!owns) {
+              denyBridge(`Session "${sid}" is owned by another user`, rpcId)
+              return
+            }
+          }
+          // Extra closure for DSH 0.4.0's documented global attachment read leak
+          if (endpoint === 'session.attachment' && ids.attachmentIds.length > 0) {
+            for (const aid of ids.attachmentIds) {
+              const owner = await store.getResourceOwner('attachment', aid)
+              if (owner && owner !== user.id) {
+                denyBridge(`Attachment "${aid}" belongs to another user`, rpcId)
+                return
+              }
+            }
+          }
+        }
+
+        // Ownership check on workspace-scoped methods
+        if (WORKSPACE_SCOPED_METHODS.has(endpoint)) {
+          for (const wid of ids.workspaceIds) {
+            const owns = await store.isResourceOwner('workspace', wid, user.id)
+            if (!owns) {
+              denyBridge(`Workspace "${wid}" is owned by another user`, rpcId)
+              return
+            }
+          }
+        }
+
+        // Quota & concurrency admission on session creation & prompts
+        if (endpoint === 'session.create' || endpoint === 'session.prompt') {
+          const targetSession = ids.sessionIds[0] ?? `pending_${Date.now()}`
+          const admitted = await quota.admitRootSession(user, userQuota, targetSession)
+          if (!admitted.allowed) {
+            denyBridge(admitted.message ?? 'Quota exceeded', rpcId, 429)
+            return
+          }
+          if (endpoint === 'session.prompt') {
+            void store.recordUsage({ userId: user.id, sessionId: ids.sessionIds[0], action: 'prompt' })
+            quota.bumpCachedUsage(user.id, 1, 0)
+          }
+        }
+
+        // Clamp workspace / session cwd strictly inside user's sandbox root
+        if (endpoint === 'session.create' || endpoint === 'workspace.create') {
+          await store.ensureUserSandboxDir(user.sandboxRoot)
+          if (parsed && Array.isArray(parsed.args)) {
+            for (const arg of parsed.args) {
+              if (arg && typeof arg === 'object') {
+                const rec = arg as Record<string, unknown>
+                if (typeof rec.cwd === 'string') {
+                  try {
+                    rec.cwd = assertPathInsideRoot(rec.cwd, user.sandboxRoot)
+                  } catch {
+                    rec.cwd = user.sandboxRoot
+                  }
+                }
+                if (typeof rec.path === 'string') {
+                  try {
+                    rec.path = assertPathInsideRoot(rec.path, user.sandboxRoot)
+                  } catch {
+                    rec.path = user.sandboxRoot
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Replay buffered body to downstream DSH API bridge
+      const replayBuf = Buffer.from(parsed ? JSON.stringify(parsed) : rawBody)
+      let pushed = false
+      const origOn = req.on.bind(req)
+      ;(req as unknown as { [Symbol.asyncIterator]: () => AsyncIterator<Buffer> })[Symbol.asyncIterator] =
+        async function* () {
+          if (!pushed) {
+            pushed = true
+            yield replayBuf
+          }
+        }
+      req.on = ((event: string, listener: (...args: any[]) => void) => {
+        if (event === 'data' && !pushed) {
+          pushed = true
+          queueMicrotask(() => {
+            listener(replayBuf)
+            req.emit('end')
+          })
+          return req
+        }
+        return origOn(event, listener)
+      }) as typeof req.on
+
+      // Intercept response for ownership recording & list filtering
+      const shouldRecord = OWNERSHIP_RECORD_METHODS.has(endpoint)
+      const shouldFilter = user.role !== 'admin' && OWNERSHIP_FILTER_METHODS.has(endpoint)
+
+      if (shouldRecord || shouldFilter) {
+        const chunks: Buffer[] = []
+        const origWrite = res.write.bind(res)
+        const origEnd = res.end.bind(res)
+        res.write = ((chunk: unknown) => {
+          if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)))
+          return true
+        }) as typeof res.write
+        res.end = ((chunk?: unknown) => {
+          if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)))
+          const full = Buffer.concat(chunks)
+          void (async () => {
+            try {
+              const json = JSON.parse(full.toString('utf8')) as unknown
+              if (shouldRecord) {
+                const createdId = extractCreatedId(json)
+                if (createdId) {
+                  const kind = endpoint.startsWith('workspace.') ? 'workspace' : 'session'
+                  await store.claimResource(kind, createdId, user.id)
+                }
+              }
+              if (shouldFilter) {
+                const kind = endpoint === 'workspace.list' ? 'workspace' : 'session'
+                const owned = await store.listOwnedResourceIds(kind, user.id)
+                const filtered = Buffer.from(JSON.stringify(filterListPayload(endpoint, json, owned)))
+                res.setHeader('content-length', filtered.length)
+                origEnd(filtered)
+                return
+              }
+            } catch {
+              // Non-JSON or streaming payload: pass through untouched
+            }
+            origEnd(full)
+          })()
+          return res
+        }) as typeof res.end
+        void origWrite
+      }
+    }
+
+    await next()
+  })
+
+  ctx.effect(() => () => {
+    clearAllPeers()
+    void pool.end()
+  })
+}
+
+export default { name, inject, apply }
+export { deriveUserCapabilities, evaluateMethodPolicy, ADMIN_ONLY_NAMESPACES, USER_ALLOWED_METHODS } from './rbac.js'
+export { renderAdminPage, renderLoginPage, renderSetupPage, renderUserOverlayScript } from './web-ui.js'

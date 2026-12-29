@@ -1,0 +1,1200 @@
+import crypto from 'node:crypto'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import type pg from 'pg'
+import {
+  assertValidProvider,
+  decryptApiKey,
+  encryptApiKey,
+  maskApiKey,
+  SUPPORTED_LLM_PROVIDERS,
+  type LlmProviderId,
+} from './key-vault.js'
+import { generateInviteCode, generateToken, hashPassword, sha256Hex, verifyPassword } from './password.js'
+
+export type UserRole = 'admin' | 'user'
+export type UserStatus = 'active' | 'disabled'
+export type ResourceKind = 'session' | 'workspace' | 'attachment'
+
+export interface ProviderKeyRecord {
+  id: string
+  scope: 'user' | 'platform'
+  userId: string | null
+  provider: LlmProviderId
+  label: string
+  baseUrl: string
+  defaultModel: string
+  keyHint: string
+  isDefault: boolean
+  enabled: boolean
+  lastUsedAt: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ResolvedProviderKey {
+  id: string
+  scope: 'user' | 'platform'
+  provider: LlmProviderId
+  label: string
+  apiKey: string
+  baseUrl: string
+  defaultModel: string
+}
+
+export interface UserQuota {
+  userId: string
+  maxActiveSessions: number
+  maxSubagentsPerTree: number
+  maxTotalActiveAgents: number
+  dailyRequestLimit: number
+  dailyTokenLimit: number
+  workspaceQuotaMb: number
+  allowSandboxAuto: boolean
+  allowSandboxNetwork: boolean
+  allowByok: boolean
+  allowPlatformKeys: boolean
+  updatedAt: string
+}
+
+export interface UserRecord {
+  id: string
+  username: string
+  email: string | null
+  displayName: string
+  role: UserRole
+  status: UserStatus
+  sandboxRoot: string
+  createdAt: string
+  updatedAt: string
+  lastLoginAt: string | null
+}
+
+export interface UserWithQuota extends UserRecord {
+  quota: UserQuota
+  activeAuthSessions?: number
+  ownedSessions?: number
+  todayRequests?: number
+  todayTokens?: number
+}
+
+export interface InviteRecord {
+  code: string
+  role: UserRole
+  maxUses: number
+  usedCount: number
+  expiresAt: string | null
+  disabled: boolean
+  note: string
+  quotaPreset: Partial<Omit<UserQuota, 'userId' | 'updatedAt'>>
+  createdBy: string | null
+  createdAt: string
+}
+
+export interface VerifiedAuthSession {
+  sessionId: string
+  user: UserRecord
+  quota: UserQuota
+  expiresAt: Date
+}
+
+export interface DefaultQuotaConfig {
+  maxActiveSessions: number
+  maxSubagentsPerTree: number
+  maxTotalActiveAgents: number
+  dailyRequestLimit: number
+  dailyTokenLimit: number
+  workspaceQuotaMb: number
+  allowSandboxAuto: boolean
+  allowSandboxNetwork: boolean
+  allowByok: boolean
+  allowPlatformKeys: boolean
+}
+
+export const DEFAULT_QUOTAS: DefaultQuotaConfig = {
+  maxActiveSessions: Number(process.env.DSH_DEFAULT_MAX_ACTIVE_SESSIONS ?? 2),
+  maxSubagentsPerTree: Number(process.env.DSH_DEFAULT_MAX_SUBAGENTS_PER_TREE ?? 3),
+  maxTotalActiveAgents: Number(process.env.DSH_DEFAULT_MAX_TOTAL_AGENTS_PER_USER ?? 4),
+  dailyRequestLimit: Number(process.env.DSH_DEFAULT_DAILY_REQUEST_LIMIT ?? 500),
+  dailyTokenLimit: Number(process.env.DSH_DEFAULT_DAILY_TOKEN_LIMIT ?? 2_000_000),
+  workspaceQuotaMb: Number(process.env.DSH_DEFAULT_WORKSPACE_QUOTA_MB ?? 1024),
+  allowSandboxAuto: (process.env.DSH_DEFAULT_ALLOW_SANDBOX_AUTO ?? 'true') !== 'false',
+  allowSandboxNetwork: (process.env.DSH_SANDBOX_ALLOW_NETWORK ?? 'false') === 'true',
+  allowByok: (process.env.DSH_DEFAULT_ALLOW_BYOK ?? 'true') !== 'false',
+  allowPlatformKeys: (process.env.DSH_DEFAULT_ALLOW_PLATFORM_KEYS ?? 'true') !== 'false',
+}
+
+interface CacheEntry<T> {
+  value: T
+  expiresAt: number
+}
+
+class TimedLruCache<T> {
+  private readonly map = new Map<string, CacheEntry<T>>()
+  constructor(
+    private readonly maxSize: number,
+    private readonly ttlMs: number,
+  ) {}
+
+  get(key: string): T | undefined {
+    const entry = this.map.get(key)
+    if (!entry) return undefined
+    if (Date.now() > entry.expiresAt) {
+      this.map.delete(key)
+      return undefined
+    }
+    // Refresh recency
+    this.map.delete(key)
+    this.map.set(key, entry)
+    return entry.value
+  }
+
+  set(key: string, value: T, customTtlMs?: number): void {
+    if (this.map.has(key)) this.map.delete(key)
+    while (this.map.size >= this.maxSize) {
+      const oldest = this.map.keys().next().value
+      if (oldest === undefined) break
+      this.map.delete(oldest)
+    }
+    this.map.set(key, { value, expiresAt: Date.now() + (customTtlMs ?? this.ttlMs) })
+  }
+
+  delete(key: string): void {
+    this.map.delete(key)
+  }
+
+  clear(): void {
+    this.map.clear()
+  }
+}
+
+function mapUserRow(row: Record<string, unknown>): UserRecord {
+  return {
+    id: String(row.id),
+    username: String(row.username),
+    email: row.email == null ? null : String(row.email),
+    displayName: String(row.display_name),
+    role: row.role as UserRole,
+    status: row.status as UserStatus,
+    sandboxRoot: String(row.sandbox_root),
+    createdAt: new Date(row.created_at as string | Date).toISOString(),
+    updatedAt: new Date(row.updated_at as string | Date).toISOString(),
+    lastLoginAt: row.last_login_at == null ? null : new Date(row.last_login_at as string | Date).toISOString(),
+  }
+}
+
+function mapQuotaRow(row: Record<string, unknown>, userId: string): UserQuota {
+  return {
+    userId,
+    maxActiveSessions: Number(row.max_active_sessions ?? DEFAULT_QUOTAS.maxActiveSessions),
+    maxSubagentsPerTree: Number(row.max_subagents_per_tree ?? DEFAULT_QUOTAS.maxSubagentsPerTree),
+    maxTotalActiveAgents: Number(row.max_total_active_agents ?? DEFAULT_QUOTAS.maxTotalActiveAgents),
+    dailyRequestLimit: Number(row.daily_request_limit ?? DEFAULT_QUOTAS.dailyRequestLimit),
+    dailyTokenLimit: Number(row.daily_token_limit ?? DEFAULT_QUOTAS.dailyTokenLimit),
+    workspaceQuotaMb: Number(row.workspace_quota_mb ?? DEFAULT_QUOTAS.workspaceQuotaMb),
+    allowSandboxAuto: Boolean(row.allow_sandbox_auto ?? DEFAULT_QUOTAS.allowSandboxAuto),
+    allowSandboxNetwork: Boolean(row.allow_sandbox_network ?? DEFAULT_QUOTAS.allowSandboxNetwork),
+    allowByok: Boolean(row.allow_byok ?? DEFAULT_QUOTAS.allowByok),
+    allowPlatformKeys: Boolean(row.allow_platform_keys ?? DEFAULT_QUOTAS.allowPlatformKeys),
+    updatedAt: row.quota_updated_at
+      ? new Date(row.quota_updated_at as string | Date).toISOString()
+      : new Date().toISOString(),
+  }
+}
+
+export function sanitizeUsername(raw: string): string {
+  const trimmed = raw.trim().toLowerCase()
+  if (!/^[a-z0-9][a-z0-9._-]{1,31}$/.test(trimmed)) {
+    throw new Error('Username must be 2-32 chars (lowercase letters, digits, ., _, -)')
+  }
+  return trimmed
+}
+
+export class DshServerStore {
+  private readonly authCache = new TimedLruCache<VerifiedAuthSession>(1024, 15_000)
+  private readonly ownerCache = new TimedLruCache<string | null>(4096, 60_000)
+
+  constructor(
+    public readonly pool: pg.Pool,
+    public readonly usersRoot: string,
+    private readonly defaultQuotas: DefaultQuotaConfig = DEFAULT_QUOTAS,
+  ) {}
+
+  invalidateAuthCache(): void {
+    this.authCache.clear()
+  }
+
+  userSandboxPath(userId: string): string {
+    return path.resolve(this.usersRoot, userId, 'workspace')
+  }
+
+  async ensureUserSandboxDir(sandboxRoot: string): Promise<string> {
+    const resolved = path.resolve(sandboxRoot)
+    const base = path.resolve(this.usersRoot)
+    if (!resolved.startsWith(base + path.sep)) {
+      throw new Error(`Invalid sandbox root outside usersRoot: ${resolved}`)
+    }
+    await fs.mkdir(resolved, { recursive: true, mode: 0o750 })
+    const tmpDir = path.resolve(path.dirname(resolved), 'tmp')
+    await fs.mkdir(tmpDir, { recursive: true, mode: 0o750 })
+    return resolved
+  }
+
+  async countUsers(): Promise<number> {
+    const { rows } = await this.pool.query<{ count: string }>('SELECT COUNT(*)::text AS count FROM users')
+    return Number(rows[0]?.count ?? 0)
+  }
+
+  async createUser(input: {
+    username: string
+    email?: string | null
+    displayName?: string
+    password: string
+    role?: UserRole
+    quotaOverride?: Partial<DefaultQuotaConfig>
+  }): Promise<UserWithQuota> {
+    const username = sanitizeUsername(input.username)
+    const id = `u_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`
+    const displayName = (input.displayName?.trim() || username).slice(0, 64)
+    const email = input.email?.trim() ? input.email.trim().toLowerCase() : null
+    const role: UserRole = input.role ?? 'user'
+    const passwordHash = await hashPassword(input.password)
+    const sandboxRoot = this.userSandboxPath(id)
+    const q: DefaultQuotaConfig = { ...this.defaultQuotas, ...(input.quotaOverride ?? {}) }
+
+    await this.ensureUserSandboxDir(sandboxRoot)
+
+    const client = await this.pool.connect()
+    try {
+      await client.query('BEGIN')
+      const { rows: uRows } = await client.query(
+        `INSERT INTO users (id, username, email, display_name, password_hash, role, status, sandbox_root)
+         VALUES ($1, $2, $3, $4, $5, $6, 'active', $7)
+         RETURNING *`,
+        [id, username, email, displayName, passwordHash, role, sandboxRoot],
+      )
+      const { rows: qRows } = await client.query(
+        `INSERT INTO user_quotas (
+           user_id, max_active_sessions, max_subagents_per_tree, max_total_active_agents,
+           daily_request_limit, daily_token_limit, workspace_quota_mb,
+           allow_sandbox_auto, allow_sandbox_network, allow_byok, allow_platform_keys
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+         RETURNING *, updated_at AS quota_updated_at`,
+        [
+          id,
+          q.maxActiveSessions,
+          q.maxSubagentsPerTree,
+          q.maxTotalActiveAgents,
+          q.dailyRequestLimit,
+          q.dailyTokenLimit,
+          q.workspaceQuotaMb,
+          q.allowSandboxAuto,
+          q.allowSandboxNetwork,
+          q.allowByok,
+          q.allowPlatformKeys,
+        ],
+      )
+      await client.query('COMMIT')
+      return {
+        ...mapUserRow(uRows[0]!),
+        quota: mapQuotaRow(qRows[0]!, id),
+      }
+    } catch (err) {
+      await client.query('ROLLBACK')
+      throw err
+    } finally {
+      client.release()
+    }
+  }
+
+  async findUserById(userId: string): Promise<UserWithQuota | undefined> {
+    const { rows } = await this.pool.query(
+      `SELECT u.*, q.max_active_sessions, q.max_subagents_per_tree, q.max_total_active_agents,
+              q.daily_request_limit, q.daily_token_limit, q.workspace_quota_mb,
+              q.allow_sandbox_auto, q.allow_sandbox_network, q.allow_byok, q.allow_platform_keys,
+              q.updated_at AS quota_updated_at
+       FROM users u
+       LEFT JOIN user_quotas q ON q.user_id = u.id
+       WHERE u.id = $1`,
+      [userId],
+    )
+    if (!rows[0]) return undefined
+    const user = mapUserRow(rows[0])
+    return { ...user, quota: mapQuotaRow(rows[0], user.id) }
+  }
+
+  async findUserByUsername(username: string): Promise<UserWithQuota | undefined> {
+    const { rows } = await this.pool.query(
+      `SELECT u.*, q.max_active_sessions, q.max_subagents_per_tree, q.max_total_active_agents,
+              q.daily_request_limit, q.daily_token_limit, q.workspace_quota_mb,
+              q.allow_sandbox_auto, q.allow_sandbox_network, q.allow_byok, q.allow_platform_keys,
+              q.updated_at AS quota_updated_at
+       FROM users u
+       LEFT JOIN user_quotas q ON q.user_id = u.id
+       WHERE u.username = $1`,
+      [username.trim().toLowerCase()],
+    )
+    if (!rows[0]) return undefined
+    const user = mapUserRow(rows[0])
+    return { ...user, quota: mapQuotaRow(rows[0], user.id) }
+  }
+
+  async authenticate(username: string, password: string): Promise<UserWithQuota | undefined> {
+    const { rows } = await this.pool.query(
+      `SELECT u.*, q.max_active_sessions, q.max_subagents_per_tree, q.max_total_active_agents,
+              q.daily_request_limit, q.daily_token_limit, q.workspace_quota_mb,
+              q.allow_sandbox_auto, q.allow_sandbox_network, q.allow_byok, q.allow_platform_keys,
+              q.updated_at AS quota_updated_at
+       FROM users u
+       LEFT JOIN user_quotas q ON q.user_id = u.id
+       WHERE u.username = $1`,
+      [username.trim().toLowerCase()],
+    )
+    const row = rows[0]
+    if (!row) return undefined
+    if (row.status !== 'active') return undefined
+    const ok = await verifyPassword(password, String(row.password_hash))
+    if (!ok) return undefined
+    await this.pool.query('UPDATE users SET last_login_at = NOW(), updated_at = NOW() WHERE id = $1', [row.id])
+    const user = mapUserRow({ ...row, last_login_at: new Date() })
+    await this.ensureUserSandboxDir(user.sandboxRoot)
+    return { ...user, quota: mapQuotaRow(row, user.id) }
+  }
+
+  async listUsers(): Promise<UserWithQuota[]> {
+    const { rows } = await this.pool.query(`
+      SELECT u.*,
+             q.max_active_sessions, q.max_subagents_per_tree, q.max_total_active_agents,
+             q.daily_request_limit, q.daily_token_limit, q.workspace_quota_mb,
+             q.allow_sandbox_auto, q.allow_sandbox_network, q.allow_byok, q.allow_platform_keys,
+             q.updated_at AS quota_updated_at,
+             COALESCE(a.active_auth_sessions, 0)::int AS active_auth_sessions,
+             COALESCE(o.owned_sessions, 0)::int AS owned_sessions,
+             COALESCE(us.today_requests, 0)::int AS today_requests,
+             COALESCE(us.today_tokens, 0)::bigint AS today_tokens
+      FROM users u
+      LEFT JOIN user_quotas q ON q.user_id = u.id
+      LEFT JOIN (
+        SELECT user_id, COUNT(*) AS active_auth_sessions
+        FROM auth_sessions
+        WHERE revoked_at IS NULL AND expires_at > NOW()
+        GROUP BY user_id
+      ) a ON a.user_id = u.id
+      LEFT JOIN (
+        SELECT user_id, COUNT(*) AS owned_sessions
+        FROM resource_ownership
+        WHERE resource_kind = 'session'
+        GROUP BY user_id
+      ) o ON o.user_id = u.id
+      LEFT JOIN (
+        SELECT user_id,
+               COUNT(*) AS today_requests,
+               COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS today_tokens
+        FROM usage_logs
+        WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+        GROUP BY user_id
+      ) us ON us.user_id = u.id
+      ORDER BY u.created_at ASC
+    `)
+    return rows.map((row) => {
+      const user = mapUserRow(row)
+      return {
+        ...user,
+        quota: mapQuotaRow(row, user.id),
+        activeAuthSessions: Number(row.active_auth_sessions ?? 0),
+        ownedSessions: Number(row.owned_sessions ?? 0),
+        todayRequests: Number(row.today_requests ?? 0),
+        todayTokens: Number(row.today_tokens ?? 0),
+      }
+    })
+  }
+
+  async updateUser(
+    userId: string,
+    patch: {
+      role?: UserRole
+      status?: UserStatus
+      displayName?: string
+      password?: string
+    },
+  ): Promise<UserWithQuota | undefined> {
+    const sets: string[] = ['updated_at = NOW()']
+    const values: unknown[] = []
+    let idx = 1
+
+    if (patch.role !== undefined) {
+      sets.push(`role = $${idx++}`)
+      values.push(patch.role)
+    }
+    if (patch.status !== undefined) {
+      sets.push(`status = $${idx++}`)
+      values.push(patch.status)
+    }
+    if (patch.displayName !== undefined) {
+      sets.push(`display_name = $${idx++}`)
+      values.push(patch.displayName.trim().slice(0, 64))
+    }
+    if (patch.password !== undefined) {
+      sets.push(`password_hash = $${idx++}`)
+      values.push(await hashPassword(patch.password))
+    }
+    values.push(userId)
+
+    const { rowCount } = await this.pool.query(
+      `UPDATE users SET ${sets.join(', ')} WHERE id = $${idx}`,
+      values,
+    )
+    if (!rowCount) return undefined
+
+    if (patch.status === 'disabled' || patch.password !== undefined) {
+      await this.revokeAllAuthSessionsForUser(userId)
+    }
+    this.authCache.clear()
+    return this.findUserById(userId)
+  }
+
+  async deleteUser(userId: string): Promise<boolean> {
+    const { rowCount } = await this.pool.query('DELETE FROM users WHERE id = $1', [userId])
+    this.authCache.clear()
+    this.ownerCache.clear()
+    return Boolean(rowCount && rowCount > 0)
+  }
+
+  async updateQuota(
+    userId: string,
+    patch: Partial<Omit<UserQuota, 'userId' | 'updatedAt'>>,
+  ): Promise<UserQuota | undefined> {
+    const current = await this.findUserById(userId)
+    if (!current) return undefined
+    const next = { ...current.quota, ...patch }
+    const { rows } = await this.pool.query(
+      `INSERT INTO user_quotas (
+         user_id, max_active_sessions, max_subagents_per_tree, max_total_active_agents,
+         daily_request_limit, daily_token_limit, workspace_quota_mb,
+         allow_sandbox_auto, allow_sandbox_network, allow_byok, allow_platform_keys, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW())
+       ON CONFLICT (user_id) DO UPDATE SET
+         max_active_sessions = EXCLUDED.max_active_sessions,
+         max_subagents_per_tree = EXCLUDED.max_subagents_per_tree,
+         max_total_active_agents = EXCLUDED.max_total_active_agents,
+         daily_request_limit = EXCLUDED.daily_request_limit,
+         daily_token_limit = EXCLUDED.daily_token_limit,
+         workspace_quota_mb = EXCLUDED.workspace_quota_mb,
+         allow_sandbox_auto = EXCLUDED.allow_sandbox_auto,
+         allow_sandbox_network = EXCLUDED.allow_sandbox_network,
+         allow_byok = EXCLUDED.allow_byok,
+         allow_platform_keys = EXCLUDED.allow_platform_keys,
+         updated_at = NOW()
+       RETURNING *, updated_at AS quota_updated_at`,
+      [
+        userId,
+        next.maxActiveSessions,
+        next.maxSubagentsPerTree,
+        next.maxTotalActiveAgents,
+        next.dailyRequestLimit,
+        next.dailyTokenLimit,
+        next.workspaceQuotaMb,
+        next.allowSandboxAuto,
+        next.allowSandboxNetwork,
+        next.allowByok,
+        next.allowPlatformKeys,
+      ],
+    )
+    this.authCache.clear()
+    return mapQuotaRow(rows[0]!, userId)
+  }
+
+  // ── Invite Codes ────────────────────────────────────────────────────────────
+
+  async createInvite(input: {
+    role?: UserRole
+    maxUses?: number
+    expiresAt?: Date | null
+    note?: string
+    quotaPreset?: Partial<Omit<UserQuota, 'userId' | 'updatedAt'>>
+    createdBy?: string | null
+  }): Promise<InviteRecord> {
+    const code = generateInviteCode()
+    const { rows } = await this.pool.query(
+      `INSERT INTO invite_codes (code, role, max_uses, expires_at, note, quota_preset, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING *`,
+      [
+        code,
+        input.role ?? 'user',
+        Math.max(1, input.maxUses ?? 1),
+        input.expiresAt ?? null,
+        (input.note ?? '').slice(0, 200),
+        JSON.stringify(input.quotaPreset ?? {}),
+        input.createdBy ?? null,
+      ],
+    )
+    return this.mapInviteRow(rows[0]!)
+  }
+
+  async listInvites(): Promise<InviteRecord[]> {
+    const { rows } = await this.pool.query('SELECT * FROM invite_codes ORDER BY created_at DESC LIMIT 200')
+    return rows.map((r) => this.mapInviteRow(r))
+  }
+
+  async setInviteDisabled(code: string, disabled: boolean): Promise<boolean> {
+    const { rowCount } = await this.pool.query(
+      'UPDATE invite_codes SET disabled = $2 WHERE code = $1',
+      [code.trim().toUpperCase(), disabled],
+    )
+    return Boolean(rowCount && rowCount > 0)
+  }
+
+  async deleteInvite(code: string): Promise<boolean> {
+    const { rowCount } = await this.pool.query('DELETE FROM invite_codes WHERE code = $1', [
+      code.trim().toUpperCase(),
+    ])
+    return Boolean(rowCount && rowCount > 0)
+  }
+
+  async redeemInviteAndCreateUser(input: {
+    code: string
+    username: string
+    email?: string | null
+    displayName?: string
+    password: string
+  }): Promise<UserWithQuota> {
+    const code = input.code.trim().toUpperCase()
+    const username = sanitizeUsername(input.username)
+    const id = `u_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`
+    const displayName = (input.displayName?.trim() || username).slice(0, 64)
+    const email = input.email?.trim() ? input.email.trim().toLowerCase() : null
+    const passwordHash = await hashPassword(input.password)
+    const sandboxRoot = this.userSandboxPath(id)
+
+    await this.ensureUserSandboxDir(sandboxRoot)
+
+    const client = await this.pool.connect()
+    try {
+      await client.query('BEGIN')
+      const { rows: invRows } = await client.query(
+        'SELECT * FROM invite_codes WHERE code = $1 FOR UPDATE',
+        [code],
+      )
+      const inv = invRows[0]
+      if (!inv) throw new Error('Invalid invite code')
+      if (inv.disabled) throw new Error('Invite code is disabled')
+      if (inv.expires_at && new Date(inv.expires_at).getTime() <= Date.now()) {
+        throw new Error('Invite code has expired')
+      }
+      if (Number(inv.used_count) >= Number(inv.max_uses)) {
+        throw new Error('Invite code has reached its maximum uses')
+      }
+
+      const preset = (inv.quota_preset ?? {}) as Partial<DefaultQuotaConfig>
+      const q: DefaultQuotaConfig = { ...this.defaultQuotas, ...preset }
+
+      const { rows: uRows } = await client.query(
+        `INSERT INTO users (id, username, email, display_name, password_hash, role, status, sandbox_root)
+         VALUES ($1, $2, $3, $4, $5, $6, 'active', $7)
+         RETURNING *`,
+        [id, username, email, displayName, passwordHash, inv.role, sandboxRoot],
+      )
+      const { rows: qRows } = await client.query(
+        `INSERT INTO user_quotas (
+           user_id, max_active_sessions, max_subagents_per_tree, max_total_active_agents,
+           daily_request_limit, daily_token_limit, workspace_quota_mb,
+           allow_sandbox_auto, allow_sandbox_network, allow_byok, allow_platform_keys
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+         RETURNING *, updated_at AS quota_updated_at`,
+        [
+          id,
+          q.maxActiveSessions,
+          q.maxSubagentsPerTree,
+          q.maxTotalActiveAgents,
+          q.dailyRequestLimit,
+          q.dailyTokenLimit,
+          q.workspaceQuotaMb,
+          q.allowSandboxAuto,
+          q.allowSandboxNetwork,
+          q.allowByok,
+          q.allowPlatformKeys,
+        ],
+      )
+      await client.query('UPDATE invite_codes SET used_count = used_count + 1 WHERE code = $1', [code])
+      await client.query('COMMIT')
+      return {
+        ...mapUserRow(uRows[0]!),
+        quota: mapQuotaRow(qRows[0]!, id),
+      }
+    } catch (err) {
+      await client.query('ROLLBACK')
+      throw err
+    } finally {
+      client.release()
+    }
+  }
+
+  private mapInviteRow(row: Record<string, unknown>): InviteRecord {
+    return {
+      code: String(row.code),
+      role: row.role as UserRole,
+      maxUses: Number(row.max_uses),
+      usedCount: Number(row.used_count),
+      expiresAt: row.expires_at == null ? null : new Date(row.expires_at as string | Date).toISOString(),
+      disabled: Boolean(row.disabled),
+      note: String(row.note ?? ''),
+      quotaPreset: (row.quota_preset ?? {}) as InviteRecord['quotaPreset'],
+      createdBy: row.created_by == null ? null : String(row.created_by),
+      createdAt: new Date(row.created_at as string | Date).toISOString(),
+    }
+  }
+
+  // ── Auth Sessions ───────────────────────────────────────────────────────────
+
+  async createAuthSession(input: {
+    userId: string
+    ttlSec: number
+    ip?: string
+    userAgent?: string
+  }): Promise<{ token: string; sessionId: string; expiresAt: Date }> {
+    const token = generateToken(32)
+    const tokenHash = sha256Hex(token)
+    const sessionId = `as_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`
+    const expiresAt = new Date(Date.now() + input.ttlSec * 1000)
+    await this.pool.query(
+      `INSERT INTO auth_sessions (id, user_id, token_hash, ip, user_agent, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [sessionId, input.userId, tokenHash, (input.ip ?? '').slice(0, 128), (input.userAgent ?? '').slice(0, 300), expiresAt],
+    )
+    return { token, sessionId, expiresAt }
+  }
+
+  async verifyAuthToken(rawToken: string): Promise<VerifiedAuthSession | undefined> {
+    if (!rawToken || rawToken.length < 16) return undefined
+    const tokenHash = sha256Hex(rawToken)
+    const cached = this.authCache.get(tokenHash)
+    if (cached) {
+      if (cached.expiresAt.getTime() > Date.now() && cached.user.status === 'active') {
+        return cached
+      }
+      this.authCache.delete(tokenHash)
+    }
+
+    const { rows } = await this.pool.query(
+      `SELECT s.id AS auth_session_id, s.expires_at,
+              u.*, q.max_active_sessions, q.max_subagents_per_tree, q.max_total_active_agents,
+              q.daily_request_limit, q.daily_token_limit, q.workspace_quota_mb,
+              q.allow_sandbox_auto, q.allow_sandbox_network, q.allow_byok, q.allow_platform_keys,
+              q.updated_at AS quota_updated_at
+       FROM auth_sessions s
+       JOIN users u ON u.id = s.user_id
+       LEFT JOIN user_quotas q ON q.user_id = u.id
+       WHERE s.token_hash = $1
+         AND s.revoked_at IS NULL
+         AND s.expires_at > NOW()
+         AND u.status = 'active'`,
+      [tokenHash],
+    )
+    const row = rows[0]
+    if (!row) return undefined
+
+    const user = mapUserRow(row)
+    const verified: VerifiedAuthSession = {
+      sessionId: String(row.auth_session_id),
+      user,
+      quota: mapQuotaRow(row, user.id),
+      expiresAt: new Date(row.expires_at as string | Date),
+    }
+    const remainingMs = Math.max(1000, verified.expiresAt.getTime() - Date.now())
+    this.authCache.set(tokenHash, verified, Math.min(15_000, remainingMs))
+    return verified
+  }
+
+  async revokeAuthToken(rawToken: string): Promise<void> {
+    const tokenHash = sha256Hex(rawToken)
+    this.authCache.delete(tokenHash)
+    await this.pool.query('UPDATE auth_sessions SET revoked_at = NOW() WHERE token_hash = $1', [tokenHash])
+  }
+
+  async revokeAllAuthSessionsForUser(userId: string): Promise<void> {
+    this.authCache.clear()
+    await this.pool.query(
+      'UPDATE auth_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL',
+      [userId],
+    )
+  }
+
+  // ── Resource Ownership ──────────────────────────────────────────────────────
+
+  async claimResource(
+    kind: ResourceKind,
+    resourceId: string,
+    userId: string,
+    metadata: Record<string, unknown> = {},
+  ): Promise<void> {
+    if (!resourceId) return
+    await this.pool.query(
+      `INSERT INTO resource_ownership (resource_kind, resource_id, user_id, metadata)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (resource_kind, resource_id) DO NOTHING`,
+      [kind, resourceId, userId, JSON.stringify(metadata)],
+    )
+    const key = `${kind}:${resourceId}`
+    if (this.ownerCache.get(key) === undefined || this.ownerCache.get(key) === null) {
+      this.ownerCache.set(key, userId)
+    }
+  }
+
+  async getResourceOwner(kind: ResourceKind, resourceId: string): Promise<string | null> {
+    if (!resourceId) return null
+    const key = `${kind}:${resourceId}`
+    const cached = this.ownerCache.get(key)
+    if (cached !== undefined) return cached
+    const { rows } = await this.pool.query<{ user_id: string }>(
+      'SELECT user_id FROM resource_ownership WHERE resource_kind = $1 AND resource_id = $2',
+      [kind, resourceId],
+    )
+    const owner = rows[0]?.user_id ?? null
+    this.ownerCache.set(key, owner)
+    return owner
+  }
+
+  async isResourceOwner(kind: ResourceKind, resourceId: string, userId: string): Promise<boolean> {
+    const owner = await this.getResourceOwner(kind, resourceId)
+    return owner === userId
+  }
+
+  async listOwnedResourceIds(kind: ResourceKind, userId: string): Promise<Set<string>> {
+    const { rows } = await this.pool.query<{ resource_id: string }>(
+      'SELECT resource_id FROM resource_ownership WHERE resource_kind = $1 AND user_id = $2',
+      [kind, userId],
+    )
+    return new Set(rows.map((r) => r.resource_id))
+  }
+
+  async deleteResourceOwnership(kind: ResourceKind, resourceId: string): Promise<void> {
+    this.ownerCache.delete(`${kind}:${resourceId}`)
+    await this.pool.query(
+      'DELETE FROM resource_ownership WHERE resource_kind = $1 AND resource_id = $2',
+      [kind, resourceId],
+    )
+  }
+
+  // ── Usage & Audit ───────────────────────────────────────────────────────────
+
+  async recordUsage(input: {
+    userId: string
+    sessionId?: string | null
+    action: string
+    model?: string
+    promptTokens?: number
+    completionTokens?: number
+    latencyMs?: number
+  }): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO usage_logs (user_id, session_id, action, model, prompt_tokens, completion_tokens, latency_ms)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [
+        input.userId,
+        input.sessionId ?? null,
+        input.action,
+        input.model ?? '',
+        input.promptTokens ?? 0,
+        input.completionTokens ?? 0,
+        input.latencyMs ?? 0,
+      ],
+    )
+  }
+
+  async getDailyUsage(userId: string): Promise<{ requestCount: number; totalTokens: number }> {
+    const { rows } = await this.pool.query<{ reqs: string; tokens: string }>(
+      `SELECT COUNT(*)::text AS reqs,
+              COALESCE(SUM(prompt_tokens + completion_tokens), 0)::text AS tokens
+       FROM usage_logs
+       WHERE user_id = $1
+         AND created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'`,
+      [userId],
+    )
+    return {
+      requestCount: Number(rows[0]?.reqs ?? 0),
+      totalTokens: Number(rows[0]?.tokens ?? 0),
+    }
+  }
+
+  async recordAudit(input: {
+    actorUserId?: string | null
+    action: string
+    targetType?: string
+    targetId?: string
+    details?: Record<string, unknown>
+  }): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO audit_logs (actor_user_id, action, target_type, target_id, details)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [
+        input.actorUserId ?? null,
+        input.action,
+        input.targetType ?? '',
+        input.targetId ?? '',
+        JSON.stringify(input.details ?? {}),
+      ],
+    )
+  }
+
+  async listAuditLogs(limit = 100): Promise<
+    Array<{
+      id: number
+      actorUserId: string | null
+      actorUsername: string | null
+      action: string
+      targetType: string
+      targetId: string
+      details: Record<string, unknown>
+      createdAt: string
+    }>
+  > {
+    const { rows } = await this.pool.query(
+      `SELECT a.*, u.username AS actor_username
+       FROM audit_logs a
+       LEFT JOIN users u ON u.id = a.actor_user_id
+       ORDER BY a.created_at DESC
+       LIMIT $1`,
+      [Math.min(500, Math.max(1, limit))],
+    )
+    return rows.map((r) => ({
+      id: Number(r.id),
+      actorUserId: r.actor_user_id == null ? null : String(r.actor_user_id),
+      actorUsername: r.actor_username == null ? null : String(r.actor_username),
+      action: String(r.action),
+      targetType: String(r.target_type ?? ''),
+      targetId: String(r.target_id ?? ''),
+      details: (r.details ?? {}) as Record<string, unknown>,
+      createdAt: new Date(r.created_at as string | Date).toISOString(),
+    }))
+  }
+
+  async getSetting<T>(key: string, fallback: T): Promise<T> {
+    const { rows } = await this.pool.query<{ value: T }>(
+      'SELECT value FROM server_settings WHERE key = $1',
+      [key],
+    )
+    return rows[0] ? rows[0].value : fallback
+  }
+
+  async setSetting(key: string, value: unknown, updatedBy?: string | null): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO server_settings (key, value, updated_by, updated_at)
+       VALUES ($1, $2, $3, NOW())
+       ON CONFLICT (key) DO UPDATE SET
+         value = EXCLUDED.value,
+         updated_by = EXCLUDED.updated_by,
+         updated_at = NOW()`,
+      [key, JSON.stringify(value), updatedBy ?? null],
+    )
+  }
+
+  async getOverviewStats(): Promise<{
+    totalUsers: number
+    activeUsers: number
+    totalSessions: number
+    totalEvents: number
+    todayRequests: number
+    todayTokens: number
+    activeAuthSessions: number
+  }> {
+    const { rows } = await this.pool.query(`
+      SELECT
+        (SELECT COUNT(*)::int FROM users) AS total_users,
+        (SELECT COUNT(*)::int FROM users WHERE status = 'active') AS active_users,
+        (SELECT COUNT(*)::int FROM session_meta) AS total_sessions,
+        (SELECT COUNT(*)::bigint FROM session_events) AS total_events,
+        (SELECT COUNT(*)::int FROM auth_sessions WHERE revoked_at IS NULL AND expires_at > NOW()) AS active_auth_sessions,
+        (SELECT COUNT(*)::int FROM usage_logs WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS today_requests,
+        (SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0)::bigint FROM usage_logs WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS today_tokens
+    `)
+    const r = rows[0] ?? {}
+    return {
+      totalUsers: Number(r.total_users ?? 0),
+      activeUsers: Number(r.active_users ?? 0),
+      totalSessions: Number(r.total_sessions ?? 0),
+      totalEvents: Number(r.total_events ?? 0),
+      activeAuthSessions: Number(r.active_auth_sessions ?? 0),
+      todayRequests: Number(r.today_requests ?? 0),
+      todayTokens: Number(r.today_tokens ?? 0),
+    }
+  }
+
+  // ── Provider API Keys (Per-User BYOK & Platform Shared Keys) ────────────────
+
+  private mapProviderKeyRow(row: Record<string, unknown>): ProviderKeyRecord {
+    return {
+      id: String(row.id),
+      scope: row.scope as 'user' | 'platform',
+      userId: row.user_id == null ? null : String(row.user_id),
+      provider: row.provider as LlmProviderId,
+      label: String(row.label),
+      baseUrl: String(row.base_url ?? ''),
+      defaultModel: String(row.default_model ?? ''),
+      keyHint: String(row.key_hint),
+      isDefault: Boolean(row.is_default),
+      enabled: Boolean(row.enabled),
+      lastUsedAt: row.last_used_at == null ? null : new Date(row.last_used_at as string | Date).toISOString(),
+      createdAt: new Date(row.created_at as string | Date).toISOString(),
+      updatedAt: new Date(row.updated_at as string | Date).toISOString(),
+    }
+  }
+
+  async createProviderKey(input: {
+    scope: 'user' | 'platform'
+    userId?: string | null
+    provider: string
+    label: string
+    apiKey: string
+    baseUrl?: string
+    defaultModel?: string
+    isDefault?: boolean
+  }): Promise<ProviderKeyRecord> {
+    const provider = assertValidProvider(input.provider)
+    const providerMeta = SUPPORTED_LLM_PROVIDERS.find((p) => p.id === provider)!
+    const id = `pk_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`
+    const label = (input.label.trim() || `${providerMeta.name} Key`).slice(0, 80)
+    const baseUrl = (input.baseUrl?.trim() || providerMeta.defaultBaseUrl).slice(0, 256)
+    const defaultModel = (input.defaultModel?.trim() || providerMeta.suggestedModels[0] || '').slice(0, 128)
+    const ciphertext = encryptApiKey(input.apiKey)
+    const hint = maskApiKey(input.apiKey)
+    const userId = input.scope === 'platform' ? null : (input.userId ?? null)
+    if (input.scope === 'user' && !userId) {
+      throw new Error('userId is required for user-scoped BYOK keys')
+    }
+
+    const client = await this.pool.connect()
+    try {
+      await client.query('BEGIN')
+      if (input.isDefault) {
+        if (input.scope === 'user') {
+          await client.query(
+            `UPDATE provider_keys SET is_default = FALSE, updated_at = NOW()
+             WHERE scope = 'user' AND user_id = $1 AND provider = $2`,
+            [userId, provider],
+          )
+        } else {
+          await client.query(
+            `UPDATE provider_keys SET is_default = FALSE, updated_at = NOW()
+             WHERE scope = 'platform' AND provider = $1`,
+            [provider],
+          )
+        }
+      }
+
+      const { rows } = await client.query(
+        `INSERT INTO provider_keys (
+           id, scope, user_id, provider, label, base_url, default_model,
+           key_ciphertext, key_hint, is_default, enabled
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,TRUE)
+         RETURNING *`,
+        [id, input.scope, userId, provider, label, baseUrl, defaultModel, ciphertext, hint, Boolean(input.isDefault)],
+      )
+      await client.query('COMMIT')
+      return this.mapProviderKeyRow(rows[0]!)
+    } catch (err) {
+      await client.query('ROLLBACK')
+      throw err
+    } finally {
+      client.release()
+    }
+  }
+
+  async listUserProviderKeys(userId: string): Promise<ProviderKeyRecord[]> {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM provider_keys
+       WHERE scope = 'user' AND user_id = $1
+       ORDER BY provider ASC, is_default DESC, created_at DESC`,
+      [userId],
+    )
+    return rows.map((r) => this.mapProviderKeyRow(r))
+  }
+
+  async listPlatformProviderKeys(): Promise<ProviderKeyRecord[]> {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM provider_keys
+       WHERE scope = 'platform'
+       ORDER BY provider ASC, is_default DESC, created_at DESC`,
+    )
+    return rows.map((r) => this.mapProviderKeyRow(r))
+  }
+
+  /** Sanitized summary of enabled platform providers visible to ordinary users (NO key material or hints). */
+  async listAvailablePlatformProviders(): Promise<Array<{ provider: LlmProviderId; label: string; defaultModel: string }>> {
+    const { rows } = await this.pool.query(
+      `SELECT DISTINCT ON (provider) provider, label, default_model
+       FROM provider_keys
+       WHERE scope = 'platform' AND enabled = TRUE
+       ORDER BY provider ASC, is_default DESC, updated_at DESC`,
+    )
+    return rows.map((r) => ({
+      provider: r.provider as LlmProviderId,
+      label: String(r.label),
+      defaultModel: String(r.default_model ?? ''),
+    }))
+  }
+
+  async updateProviderKey(
+    keyId: string,
+    actorUserId: string,
+    isAdmin: boolean,
+    patch: {
+      label?: string
+      apiKey?: string
+      baseUrl?: string
+      defaultModel?: string
+      isDefault?: boolean
+      enabled?: boolean
+    },
+  ): Promise<ProviderKeyRecord | undefined> {
+    const { rows: existingRows } = await this.pool.query('SELECT * FROM provider_keys WHERE id = $1', [keyId])
+    const existing = existingRows[0]
+    if (!existing) return undefined
+
+    // Strict ownership enforcement: standard users may ONLY edit their own user-scoped keys
+    if (existing.scope === 'platform' && !isAdmin) {
+      throw new Error('Only administrators may modify platform API keys')
+    }
+    if (existing.scope === 'user' && existing.user_id !== actorUserId && !isAdmin) {
+      throw new Error('Access denied: key belongs to another user')
+    }
+
+    const sets: string[] = ['updated_at = NOW()']
+    const values: unknown[] = []
+    let idx = 1
+
+    if (patch.label !== undefined) {
+      sets.push(`label = $${idx++}`)
+      values.push(patch.label.trim().slice(0, 80))
+    }
+    if (patch.baseUrl !== undefined) {
+      sets.push(`base_url = $${idx++}`)
+      values.push(patch.baseUrl.trim().slice(0, 256))
+    }
+    if (patch.defaultModel !== undefined) {
+      sets.push(`default_model = $${idx++}`)
+      values.push(patch.defaultModel.trim().slice(0, 128))
+    }
+    if (patch.apiKey !== undefined && patch.apiKey.trim().length > 0) {
+      sets.push(`key_ciphertext = $${idx++}`)
+      values.push(encryptApiKey(patch.apiKey))
+      sets.push(`key_hint = $${idx++}`)
+      values.push(maskApiKey(patch.apiKey))
+    }
+    if (patch.enabled !== undefined) {
+      sets.push(`enabled = $${idx++}`)
+      values.push(Boolean(patch.enabled))
+    }
+    if (patch.isDefault !== undefined) {
+      sets.push(`is_default = $${idx++}`)
+      values.push(Boolean(patch.isDefault))
+    }
+
+    const client = await this.pool.connect()
+    try {
+      await client.query('BEGIN')
+      if (patch.isDefault === true) {
+        if (existing.scope === 'user') {
+          await client.query(
+            `UPDATE provider_keys SET is_default = FALSE WHERE scope = 'user' AND user_id = $1 AND provider = $2 AND id <> $3`,
+            [existing.user_id, existing.provider, keyId],
+          )
+        } else {
+          await client.query(
+            `UPDATE provider_keys SET is_default = FALSE WHERE scope = 'platform' AND provider = $1 AND id <> $2`,
+            [existing.provider, keyId],
+          )
+        }
+      }
+      values.push(keyId)
+      const { rows } = await client.query(
+        `UPDATE provider_keys SET ${sets.join(', ')} WHERE id = $${idx} RETURNING *`,
+        values,
+      )
+      await client.query('COMMIT')
+      return rows[0] ? this.mapProviderKeyRow(rows[0]) : undefined
+    } catch (err) {
+      await client.query('ROLLBACK')
+      throw err
+    } finally {
+      client.release()
+    }
+  }
+
+  async deleteProviderKey(keyId: string, actorUserId: string, isAdmin: boolean): Promise<boolean> {
+    const { rows } = await this.pool.query('SELECT scope, user_id FROM provider_keys WHERE id = $1', [keyId])
+    const existing = rows[0]
+    if (!existing) return false
+    if (existing.scope === 'platform' && !isAdmin) {
+      throw new Error('Only administrators may delete platform API keys')
+    }
+    if (existing.scope === 'user' && existing.user_id !== actorUserId && !isAdmin) {
+      throw new Error('Access denied: key belongs to another user')
+    }
+    const { rowCount } = await this.pool.query('DELETE FROM provider_keys WHERE id = $1', [keyId])
+    return Boolean(rowCount && rowCount > 0)
+  }
+
+  /**
+   * Resolve the effective decrypted API key for `userId` and `provider` at runtime:
+   *   1. User's own active BYOK key (if `quota.allowByok` is true)
+   *   2. Fallback to Admin's active Platform key (if `quota.allowPlatformKeys` is true)
+   * Plaintext is decrypted ONLY in memory and never exposed to other users or sandboxes.
+   */
+  async resolveEffectiveProviderKey(
+    userId: string,
+    rawProvider: string,
+  ): Promise<ResolvedProviderKey | undefined> {
+    const provider = assertValidProvider(rawProvider)
+    const user = await this.findUserById(userId)
+    if (!user || user.status !== 'active') return undefined
+
+    if (user.quota.allowByok || user.role === 'admin') {
+      const { rows } = await this.pool.query(
+        `SELECT * FROM provider_keys
+         WHERE scope = 'user' AND user_id = $1 AND provider = $2 AND enabled = TRUE
+         ORDER BY is_default DESC, updated_at DESC
+         LIMIT 1`,
+        [userId, provider],
+      )
+      if (rows[0]) {
+        const r = rows[0]
+        void this.pool.query('UPDATE provider_keys SET last_used_at = NOW() WHERE id = $1', [r.id]).catch(() => {})
+        return {
+          id: String(r.id),
+          scope: 'user',
+          provider,
+          label: String(r.label),
+          apiKey: decryptApiKey(String(r.key_ciphertext)),
+          baseUrl: String(r.base_url ?? ''),
+          defaultModel: String(r.default_model ?? ''),
+        }
+      }
+    }
+
+    if (user.quota.allowPlatformKeys || user.role === 'admin') {
+      const { rows } = await this.pool.query(
+        `SELECT * FROM provider_keys
+         WHERE scope = 'platform' AND provider = $1 AND enabled = TRUE
+         ORDER BY is_default DESC, updated_at DESC
+         LIMIT 1`,
+        [provider],
+      )
+      if (rows[0]) {
+        const r = rows[0]
+        void this.pool.query('UPDATE provider_keys SET last_used_at = NOW() WHERE id = $1', [r.id]).catch(() => {})
+        return {
+          id: String(r.id),
+          scope: 'platform',
+          provider,
+          label: String(r.label),
+          apiKey: decryptApiKey(String(r.key_ciphertext)),
+          baseUrl: String(r.base_url ?? ''),
+          defaultModel: String(r.default_model ?? ''),
+        }
+      }
+    }
+
+    return undefined
+  }
+}

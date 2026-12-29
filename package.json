@@ -1,0 +1,37 @@
+{
+  "name": "dsh-server-root",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Multi-user & Admin Web Server based on DeepSeek Harness (DSH) 0.4.0",
+  "engines": {
+    "node": ">=24.22.3"
+  },
+  "packageManager": "pnpm@12.21.0",
+  "scripts": {
+    "build": "pnpm -r --if-present run build",
+    "typecheck": "pnpm -r --if-present run typecheck",
+    "test": "vitest run",
+    "test:e2e": "tsx tests/e2e-live.ts",
+    "start": "node packages/cli/dist/bin.js",
+    "dev": "tsx packages/cli/src/bin.ts",
+    "db:migrate": "tsx packages/storage-pg/src/migrate-cli.ts",
+    "bench": "tsx benchmarks/load-test.ts"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh": "0.4.0-rc.2",
+    "@dsh-server/cli": "workspace:*",
+    "@dsh-server/quota": "workspace:*",
+    "@dsh-server/sandbox": "workspace:*",
+    "@dsh-server/server-plugin": "workspace:*",
+    "@dsh-server/storage-pg": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/pg": "^8.11.10",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}
