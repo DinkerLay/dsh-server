@@ -44,6 +44,9 @@
 - id: creation-recommendations
   disabled: true
 
+- id: authentication-token
+  disabled: true
+
 # ── 2. Replace local JSONL persistence & write-only fs-sandbox ───────────────
 
 - id: session-persistence-jsonl
@@ -62,7 +65,7 @@
 - id: sandbox
   name: '@deepseek-ai/dsh-sandbox-local'
   config:
-    runnerCommand: !!js "process.env.DSH_SANDBOX_RUNNER ? [process.execPath, process.env.DSH_SANDBOX_RUNNER] : []"
+    runnerCommand: !!js "process.env.DSH_SANDBOX_RUNNER ? (process.env.DSH_SANDBOX_RUNNER.endsWith('.js') ? [process.execPath, process.env.DSH_SANDBOX_RUNNER] : [process.env.DSH_SANDBOX_RUNNER]) : []"
     runnerFailureSignatures:
       - 'bwrap: '
       - 'dsh-sandbox: '

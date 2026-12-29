@@ -161,18 +161,63 @@ async function main(): Promise<void> {
       headers: { cookie: aliceCookie, 'content-type': 'application/json', origin: BASE },
       body: JSON.stringify({ rpcId: 'r1', args: [{ spec: 'evil-pkg' }] }),
     })
-    const pluginDenyJson = (await rPluginDeny.json()) as { ok?: boolean; error?: { code?: string } }
-    assert.equal(pluginDenyJson.ok, false)
-    assert.equal(pluginDenyJson.error?.code, 'forbidden')
+    const pluginDenyJson = (await rPluginDeny.json()) as {
+      type?: string
+      rpcId?: string
+      result?: { ok?: boolean; error?: { code?: string; details?: Record<string, unknown> } }
+    }
+    assert.equal(pluginDenyJson.type, 'server-response')
+    assert.equal(pluginDenyJson.rpcId, 'r1')
+    assert.equal(pluginDenyJson.result?.ok, false)
+    assert.equal(pluginDenyJson.result?.error?.code, 'forbidden')
 
     const rFullAccessDeny = await fetch(`${BASE}/api/permissionPresets.set`, {
       method: 'POST',
       headers: { cookie: aliceCookie, 'content-type': 'application/json', origin: BASE },
       body: JSON.stringify({ rpcId: 'r2', args: [{ sessionId: 's1', preset: 'danger-full-access' }] }),
     })
-    const fullAccessJson = (await rFullAccessDeny.json()) as { ok?: boolean; error?: { code?: string } }
-    assert.equal(fullAccessJson.ok, false)
-    assert.equal(fullAccessJson.error?.code, 'forbidden')
+    const fullAccessJson = (await rFullAccessDeny.json()) as {
+      type?: string
+      rpcId?: string
+      result?: { ok?: boolean; error?: { code?: string } }
+    }
+    assert.equal(fullAccessJson.type, 'server-response')
+    assert.equal(fullAccessJson.result?.ok, false)
+    assert.equal(fullAccessJson.result?.error?.code, 'forbidden')
+
+    // 8b. Cross-site iframe / HTTPS reverse-proxy login + CHIPS Partitioned cookie + fallback token
+    const rProxyLoginPage = await fetch(`${BASE}/login`, {
+      headers: { 'sec-fetch-site': 'cross-site', 'x-forwarded-proto': 'https', 'x-forwarded-host': '3080-preview.example.com' },
+    })
+    assert.equal(rProxyLoginPage.status, 200, 'Cross-site preview /login must not return 403')
+
+    const rProxyLogin = await fetch(`${BASE}/api/dsh-server/auth/login`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'sec-fetch-site': 'cross-site',
+        'x-forwarded-proto': 'https',
+        origin: 'https://3080-preview.example.com',
+      },
+      body: JSON.stringify({ username: 'alice', password: 'alice-password-123' }),
+    })
+    assert.equal(rProxyLogin.status, 200)
+    const proxySetCookie = rProxyLogin.headers.get('set-cookie') ?? ''
+    assert.ok(proxySetCookie.includes('SameSite=None'), `Expected SameSite=None on HTTPS, got: ${proxySetCookie}`)
+    assert.ok(proxySetCookie.includes('Secure'), `Expected Secure on HTTPS, got: ${proxySetCookie}`)
+    assert.ok(proxySetCookie.includes('Partitioned'), `Expected CHIPS Partitioned on HTTPS, got: ${proxySetCookie}`)
+    const proxyLoginJson = (await rProxyLogin.json()) as { sessionToken?: string }
+    assert.ok(proxyLoginJson.sessionToken, 'Expected sessionToken fallback in login response')
+
+    // Verify `?dsh_session=` + `Authorization: Bearer` fallback works when iframe drops cookies
+    const rFallbackIndex = await fetch(`${BASE}/?dsh_session=${encodeURIComponent(proxyLoginJson.sessionToken!)}`, {
+      headers: { accept: 'text/html', 'sec-fetch-site': 'cross-site' },
+    })
+    assert.equal(rFallbackIndex.status, 200)
+    const rBearerMe = await fetch(`${BASE}/api/dsh-server/me`, {
+      headers: { authorization: `Bearer ${proxyLoginJson.sessionToken!}`, 'sec-fetch-site': 'cross-site' },
+    })
+    assert.equal(rBearerMe.status, 200)
 
     // 9. Alice executes code inside her real Linux bwrap sandbox & CANNOT read host secrets or env
     const rSandboxOk = await fetch(`${BASE}/api/dsh-server/sandbox/exec`, {

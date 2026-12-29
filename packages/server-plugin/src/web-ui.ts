@@ -85,6 +85,96 @@ button, input, select {
 .ok { color: #86efac; font-size: 13px; margin-top: 10px; }
 `
 
+const POST_AUTH_REDIRECT_JS = `
+async function completeAuthRedirect(data, errEl) {
+  try {
+    const check = await fetch('/api/dsh-server/me', { credentials: 'include' });
+    if (check.ok) {
+      try { sessionStorage.removeItem('dsh_server_fallback_token'); } catch {}
+      location.href = '/';
+      return;
+    }
+  } catch {}
+  if (data && data.sessionToken) {
+    try { sessionStorage.setItem('dsh_server_fallback_token', data.sessionToken); } catch {}
+    location.href = '/?dsh_session=' + encodeURIComponent(data.sessionToken);
+    return;
+  }
+  if (errEl) errEl.textContent = '浏览器阻止了登录 Cookie，请尝试在新窗口打开后重新登录';
+}
+`
+
+/**
+ * Early `<head>` script that stays completely inert when standard HttpOnly session
+ * cookies work, and seamlessly bridges `Authorization: Bearer` + WebSocket `?dsh_session=`
+ * ONLY when a strict cross-site iframe blocks third-party cookies.
+ */
+export function renderAuthFallbackHeadScript(): string {
+  return `(function(){
+  try {
+    var u = new URL(location.href);
+    var q = u.searchParams.get('dsh_session');
+    if (q) {
+      sessionStorage.setItem('dsh_server_fallback_token', q);
+      u.searchParams.delete('dsh_session');
+      history.replaceState(null, '', u.pathname + u.search + u.hash);
+    }
+    var tok = sessionStorage.getItem('dsh_server_fallback_token');
+    if (!tok) return;
+    var origFetch = window.fetch.bind(window);
+    window.fetch = function(input, init) {
+      try {
+        var reqUrl = typeof input === 'string' ? new URL(input, location.href)
+          : (input instanceof URL ? input : new URL(input.url, location.href));
+        if (reqUrl.origin === location.origin) {
+          var nextInit = init ? Object.assign({}, init) : {};
+          var h = new Headers(nextInit.headers || (typeof input !== 'string' && !(input instanceof URL) ? input.headers : undefined));
+          if (!h.has('authorization')) h.set('authorization', 'Bearer ' + tok);
+          nextInit.headers = h;
+          nextInit.credentials = nextInit.credentials || 'include';
+          return origFetch(input, nextInit);
+        }
+      } catch {}
+      return origFetch(input, init);
+    };
+    var OrigWS = window.WebSocket;
+    if (OrigWS) {
+      var WrappedWS = function(url, protocols) {
+        try {
+          var wu = new URL(String(url), location.href);
+          if (wu.host === location.host && !wu.searchParams.has('dsh_session')) {
+            wu.searchParams.set('dsh_session', tok);
+            url = wu.toString();
+          }
+        } catch {}
+        return protocols !== undefined ? new OrigWS(url, protocols) : new OrigWS(url);
+      };
+      WrappedWS.prototype = OrigWS.prototype;
+      WrappedWS.CONNECTING = OrigWS.CONNECTING;
+      WrappedWS.OPEN = OrigWS.OPEN;
+      WrappedWS.CLOSING = OrigWS.CLOSING;
+      WrappedWS.CLOSED = OrigWS.CLOSED;
+      window.WebSocket = WrappedWS;
+    }
+    document.addEventListener('click', function(ev) {
+      var a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
+      if (!a) return;
+      var href = a.getAttribute('href') || '';
+      if (href === '/logout') {
+        try { sessionStorage.removeItem('dsh_server_fallback_token'); } catch {}
+        ev.preventDefault();
+        location.href = '/logout?dsh_session=' + encodeURIComponent(tok);
+        return;
+      }
+      if (href === '/' || href === '/admin' || href === '/keys') {
+        ev.preventDefault();
+        location.href = href + '?dsh_session=' + encodeURIComponent(tok);
+      }
+    }, true);
+  } catch {}
+})();`
+}
+
 export function renderSetupPage(): string {
   return `<!doctype html>
 <html lang="zh-CN">
@@ -115,6 +205,7 @@ export function renderSetupPage(): string {
     </form>
   </div>
   <script>
+    ${POST_AUTH_REDIRECT_JS}
     document.getElementById('f').addEventListener('submit', async (e) => {
       e.preventDefault();
       const err = document.getElementById('err');
@@ -122,6 +213,7 @@ export function renderSetupPage(): string {
       const fd = new FormData(e.target);
       const res = await fetch('/api/dsh-server/auth/setup', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           username: fd.get('username'),
@@ -131,7 +223,7 @@ export function renderSetupPage(): string {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { err.textContent = data.error || '初始化失败'; return; }
-      location.href = '/';
+      await completeAuthRedirect(data, err);
     });
   </script>
 </body>
@@ -187,6 +279,7 @@ export function renderLoginPage(opts: { allowOpenSignup: boolean; defaultTab?: '
     </form>
   </div>
   <script>
+    ${POST_AUTH_REDIRECT_JS}
     const tLogin = document.getElementById('t-login');
     const tReg = document.getElementById('t-reg');
     const fLogin = document.getElementById('f-login');
@@ -207,12 +300,13 @@ export function renderLoginPage(opts: { allowOpenSignup: boolean; defaultTab?: '
       const fd = new FormData(fLogin);
       const res = await fetch('/api/dsh-server/auth/login', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ username: fd.get('username'), password: fd.get('password') }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { err.textContent = data.error || '登录失败'; return; }
-      location.href = '/';
+      await completeAuthRedirect(data, err);
     });
 
     fReg.addEventListener('submit', async (e) => {
@@ -222,6 +316,7 @@ export function renderLoginPage(opts: { allowOpenSignup: boolean; defaultTab?: '
       const fd = new FormData(fReg);
       const res = await fetch('/api/dsh-server/auth/register', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           inviteCode: fd.get('inviteCode'),
@@ -232,7 +327,7 @@ export function renderLoginPage(opts: { allowOpenSignup: boolean; defaultTab?: '
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { err.textContent = data.error || '注册失败'; return; }
-      location.href = '/';
+      await completeAuthRedirect(data, err);
     });
   </script>
 </body>
@@ -246,6 +341,7 @@ export function renderAdminPage(): string {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>DSH Server 管理后台</title>
+  <script>${renderAuthFallbackHeadScript()}</script>
   <style>
     ${SHARED_CSS}
     .topbar {
@@ -683,6 +779,7 @@ export function renderUserKeysPage(): string {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>我的模型密钥 · DSH Server</title>
+  <script>${renderAuthFallbackHeadScript()}</script>
   <style>
     ${SHARED_CSS}
     .topbar { display:flex; align-items:center; justify-content:space-between; padding:14px 24px; border-bottom:1px solid var(--border); background:rgba(11,15,23,.9); }

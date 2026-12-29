@@ -33,13 +33,25 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
   return out
 }
 
-export function extractSessionToken(headers: HeaderSource): string | undefined {
+export function extractSessionToken(
+  headers: HeaderSource,
+  urlInput?: string | URL,
+): string | undefined {
   const cookieToken = parseCookies(readHeader(headers, 'cookie'))[SESSION_COOKIE_NAME]
   if (cookieToken) return cookieToken
   const auth = readHeader(headers, 'authorization')
   if (auth && auth.toLowerCase().startsWith('bearer ')) {
     const token = auth.slice(7).trim()
     if (token) return token
+  }
+  if (urlInput) {
+    try {
+      const url = typeof urlInput === 'string' ? new URL(urlInput, 'http://localhost') : urlInput
+      const qToken = url.searchParams.get('dsh_session')?.trim()
+      if (qToken) return qToken
+    } catch {
+      // ignore malformed URL
+    }
   }
   return undefined
 }
@@ -49,10 +61,14 @@ export function buildSessionCookie(token: string, maxAgeSec: number, secure: boo
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
     `Max-Age=${Math.max(0, Math.floor(maxAgeSec))}`,
   ]
-  if (secure) attrs.push('Secure')
+  if (secure) {
+    attrs.push('Secure')
+    // CHIPS: allows session cookies inside cross-site HTTPS preview iframes while partitioned per top-level site
+    attrs.push('Partitioned')
+  }
   return attrs.join('; ')
 }
 
@@ -61,17 +77,97 @@ export function buildClearSessionCookie(secure: boolean): string {
     `${SESSION_COOKIE_NAME}=`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
     'Max-Age=0',
   ]
-  if (secure) attrs.push('Secure')
+  if (secure) {
+    attrs.push('Secure')
+    attrs.push('Partitioned')
+  }
   return attrs.join('; ')
 }
 
 export function isRequestSecure(req: IncomingMessage): boolean {
   const proto = readHeader(req.headers, 'x-forwarded-proto')
   if (proto && proto.split(',')[0]?.trim().toLowerCase() === 'https') return true
+  const scheme = readHeader(req.headers, 'x-forwarded-scheme')
+  if (scheme && scheme.split(',')[0]?.trim().toLowerCase() === 'https') return true
+  const origin = readHeader(req.headers, 'origin')
+  if (origin && origin.toLowerCase().startsWith('https://')) return true
+  const referer = readHeader(req.headers, 'referer')
+  if (referer && referer.toLowerCase().startsWith('https://')) return true
   return Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted)
+}
+
+function isLoopbackHostHeader(hostHeader: string): boolean {
+  const raw = hostHeader.trim().toLowerCase()
+  if (!raw) return false
+  const hostname = raw.startsWith('[')
+    ? raw.slice(0, raw.indexOf(']') + 1)
+    : raw.split(':')[0] ?? ''
+  if (hostname === 'localhost' || hostname === '[::1]') return true
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname)
+}
+
+function matchesTrustedHost(hostHeader: string, trustedHosts: readonly string[]): boolean {
+  const raw = hostHeader.trim().toLowerCase()
+  const hostname = raw.startsWith('[')
+    ? raw.slice(0, raw.indexOf(']') + 1)
+    : raw.split(':')[0] ?? ''
+  for (const entry of trustedHosts) {
+    const t = entry.trim().toLowerCase()
+    if (!t) continue
+    if (t === '*') return true
+    if (t.startsWith('*.')) {
+      const suffix = t.slice(1)
+      if (hostname.endsWith(suffix) && hostname.length > suffix.length) return true
+    } else if (t === raw || t === hostname) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Request-source trust check that supports:
+ * - Direct loopback access (`localhost` / `127.0.0.1` / `[::1]`)
+ * - Explicitly configured `DSH_SERVER_TRUSTED_HOSTS` (including wildcard subdomains)
+ * - Cloud reverse proxies & cross-site preview iframes when `allowProxyPreview` is enabled
+ */
+export function isTrustedServerRequest(
+  headers: HeaderSource,
+  trustedHosts: readonly string[],
+  allowProxyPreview: boolean,
+): boolean {
+  const host = readHeader(headers, 'host')
+  if (!host) return false
+  const forwardedHost = readHeader(headers, 'x-forwarded-host')?.split(',')[0]?.trim()
+
+  const hostTrusted =
+    allowProxyPreview ||
+    isLoopbackHostHeader(host) ||
+    matchesTrustedHost(host, trustedHosts) ||
+    (forwardedHost ? matchesTrustedHost(forwardedHost, trustedHosts) : false)
+
+  if (!hostTrusted) return false
+
+  if (!allowProxyPreview) {
+    const origin = readHeader(headers, 'origin')
+    if (origin) {
+      try {
+        const originHost = new URL(origin).host.toLowerCase()
+        const validHosts = new Set<string>([host.toLowerCase()])
+        if (forwardedHost) validHosts.add(forwardedHost.toLowerCase())
+        if (!validHosts.has(originHost) && !matchesTrustedHost(originHost, trustedHosts)) {
+          return false
+        }
+      } catch {
+        return false
+      }
+    }
+  }
+
+  return true
 }
 
 export function getClientIp(req: IncomingMessage): string {

@@ -19,7 +19,7 @@ COPY packages/ ./packages/
 COPY profiles/ ./profiles/
 COPY sql/ ./sql/
 
-RUN pnpm install --frozen-lockfile && pnpm run build
+RUN chmod +x packages/sandbox/scripts/bwrap-runner.sh && pnpm install --frozen-lockfile && pnpm run build
 
 ENV NODE_ENV=production \
     DSH_SERVER_HOST=127.0.0.1 \

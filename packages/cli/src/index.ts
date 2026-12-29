@@ -79,14 +79,17 @@ export async function launchDshServer(options: LaunchOptions = {}): Promise<Chil
   }
 
   const patchPath = path.join(repoRoot, 'profiles/dsh-server/cordis.patch.yml')
-  const runnerPath = path.join(repoRoot, 'packages/sandbox/dist/bwrap-runner.js')
+  const shRunnerPath = path.join(repoRoot, 'packages/sandbox/scripts/bwrap-runner.sh')
+  const jsRunnerPath = path.join(repoRoot, 'packages/sandbox/dist/bwrap-runner.js')
+  const runnerPath =
+    process.platform === 'linux' && fs.existsSync(shRunnerPath) ? shRunnerPath : jsRunnerPath
   const dshBin = path.join(repoRoot, 'node_modules/.bin/dsh')
 
   if (!fs.existsSync(dshBin)) {
     throw new Error(`DSH binary not found at ${dshBin}. Run pnpm install first.`)
   }
   if (!fs.existsSync(runnerPath)) {
-    throw new Error(`Sandbox runner not built at ${runnerPath}. Run pnpm run build first.`)
+    throw new Error(`Sandbox runner not found at ${runnerPath}. Run pnpm run build first.`)
   }
 
   const args: string[] = [

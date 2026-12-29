@@ -26,6 +26,7 @@ import {
   extractSessionToken,
   getClientIp,
   isRequestSecure,
+  isTrustedServerRequest,
   readBodyBuffer,
   readHeader,
   readJsonBody,
@@ -45,6 +46,7 @@ import {
 } from './rbac.js'
 import {
   renderAdminPage,
+  renderAuthFallbackHeadScript,
   renderLoginPage,
   renderSetupPage,
   renderUserKeysPage,
@@ -60,6 +62,8 @@ export interface DshServerPluginConfig {
   dshHome?: string
   sessionTtlSec?: number
   allowOpenSignup?: boolean
+  allowProxyPreview?: boolean
+  trustedHosts?: string[]
   poolMax?: number
   migrationsDir?: string
   quietDenials?: boolean
@@ -68,6 +72,7 @@ export interface DshServerPluginConfig {
 interface PeerScopeLike {
   readonly id: string
   readonly principal: unknown
+  readonly signal?: AbortSignal
   dispose(): Promise<void>
 }
 
@@ -78,8 +83,12 @@ interface ConnectionLike {
   }): PeerScopeLike
   authentication?: {
     register(provider: {
-      authenticate(request: { readonly headers: Headers | Readonly<Record<string, string | readonly string[] | undefined>> }): PeerScopeLike | undefined
+      authenticate(request: {
+        readonly headers: Headers | Readonly<Record<string, string | readonly string[] | undefined>>
+        readonly url?: string | URL
+      }): PeerScopeLike | undefined
     }): () => Promise<void>
+    authenticate?(request: unknown): { peer: PeerScopeLike } | { rejection: number }
   }
 }
 
@@ -157,6 +166,14 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
   )
   const sessionTtlSec = config.sessionTtlSec ?? Number(process.env.DSH_SERVER_SESSION_TTL_SEC ?? 604800)
   const quietDenials = config.quietDenials ?? true
+  const trustedHosts =
+    config.trustedHosts ??
+    (process.env.DSH_SERVER_TRUSTED_HOSTS ?? 'localhost,127.0.0.1')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  const allowProxyPreview =
+    config.allowProxyPreview ?? process.env.DSH_SERVER_ALLOW_PROXY_PREVIEW !== 'false'
 
   const pool = createPgPool({
     connectionString: databaseUrl,
@@ -244,20 +261,27 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
     return peer
   }
 
+  const lookupCachedPeer = (
+    headers: Parameters<typeof extractSessionToken>[0],
+    urlInput?: string | URL,
+  ): PeerScopeLike | undefined => {
+    const token = extractSessionToken(headers, urlInput)
+    if (!token) return undefined
+    const entry = peerByToken.get(token)
+    if (!entry) return undefined
+    if (entry.auth.expiresAt.getTime() <= Date.now() || entry.peer.signal?.aborted) {
+      evictTokenPeer(token)
+      return undefined
+    }
+    return entry.peer
+  }
+
   // Register multi-user session authentication provider with DSH 0.4.0's ConnectionAuthentication
   const conn = getConnection()
   if (conn?.authentication?.register) {
     const dispose = conn.authentication.register({
       authenticate(request) {
-        const token = extractSessionToken(request.headers)
-        if (!token) return undefined
-        const entry = peerByToken.get(token)
-        if (!entry) return undefined
-        if (entry.auth.expiresAt.getTime() <= Date.now()) {
-          evictTokenPeer(token)
-          return undefined
-        }
-        return entry.peer
+        return lookupCachedPeer(request.headers, request.url)
       },
     })
     ctx.effect(() => () => {
@@ -265,8 +289,59 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
     })
   }
 
+  const on = (
+    ctx as unknown as {
+      on: (event: string, listener: (...args: any[]) => any, options?: { prepend?: boolean }) => () => void
+    }
+  ).on
+
+  // Prepend `webserver/authorize` BEFORE `@deepseek-ai/dsh-client-connection`'s strict loopback-only
+  // listener so reverse proxies and cross-site preview iframes work seamlessly while enforcing
+  // `dsh-server`'s multi-user session authentication on every protected route.
+  on.call(
+    ctx,
+    'webserver/authorize',
+    (
+      request: {
+        headers: Parameters<typeof extractSessionToken>[0]
+        url?: string | URL
+        method?: string
+        transport?: string
+        signal?: AbortSignal
+        socket?: { destroyed?: boolean }
+      },
+      policy: 'anonymous' | 'required' | 'deny',
+    ) => {
+      if (policy === 'deny') return { kind: 'deny', status: 403 }
+      if (!isTrustedServerRequest(request.headers, trustedHosts, allowProxyPreview)) {
+        return { kind: 'deny', status: 403 }
+      }
+      if (policy === 'anonymous') {
+        return { kind: 'allow' }
+      }
+      const peer = lookupCachedPeer(request.headers, request.url)
+      if (peer) {
+        return { kind: 'allow', peer }
+      }
+      // Fall back to any other registered ConnectionAuthentication providers if present
+      if (conn?.authentication?.authenticate) {
+        const facts = {
+          ...request,
+          url: request.url instanceof URL ? request.url.href : (request.url ?? '/'),
+        }
+        const admission = conn.authentication.authenticate(facts)
+        if ('peer' in admission && admission.peer) {
+          return { kind: 'allow', peer: admission.peer }
+        }
+        return { kind: 'deny', status: 'rejection' in admission ? admission.rejection : 401 }
+      }
+      return { kind: 'deny', status: 401 }
+    },
+    { prepend: true },
+  )
+
   const resolveRequestAuth = async (req: IncomingMessage): Promise<{ token: string; auth: VerifiedAuthSession } | undefined> => {
-    const token = extractSessionToken(req.headers)
+    const token = extractSessionToken(req.headers, req.url)
     if (!token) return undefined
     const auth = await store.verifyAuthToken(token)
     if (!auth) {
@@ -354,7 +429,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
     path: '/logout',
     auth: 'anonymous',
     async handler(req, res) {
-      const token = extractSessionToken(req.headers)
+      const token = extractSessionToken(req.headers, req.url)
       if (token) {
         evictTokenPeer(token)
         await store.revokeAuthToken(token)
@@ -433,7 +508,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
         sendJson(
           res,
           201,
-          { ok: true, user: deriveUserCapabilities(user, user.quota) },
+          { ok: true, sessionToken: session.token, user: deriveUserCapabilities(user, user.quota) },
           { 'set-cookie': buildSessionCookie(session.token, sessionTtlSec, isRequestSecure(req)) },
         )
       } catch (err) {
@@ -476,7 +551,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
         sendJson(
           res,
           200,
-          { ok: true, capabilities: deriveUserCapabilities(user, user.quota) },
+          { ok: true, sessionToken: session.token, capabilities: deriveUserCapabilities(user, user.quota) },
           { 'set-cookie': buildSessionCookie(session.token, sessionTtlSec, isRequestSecure(req)) },
         )
       } catch (err) {
@@ -543,7 +618,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
         sendJson(
           res,
           201,
-          { ok: true, capabilities: deriveUserCapabilities(user, user.quota) },
+          { ok: true, sessionToken: session.token, capabilities: deriveUserCapabilities(user, user.quota) },
           { 'set-cookie': buildSessionCookie(session.token, sessionTtlSec, isRequestSecure(req)) },
         )
       } catch (err) {
@@ -559,7 +634,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
     path: '/api/dsh-server/auth/logout',
     auth: 'anonymous',
     async handler(req, res) {
-      const token = extractSessionToken(req.headers)
+      const token = extractSessionToken(req.headers, req.url)
       if (token) {
         evictTokenPeer(token)
         await store.revokeAuthToken(token)
@@ -1127,8 +1202,6 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
     '/api/dsh-server/health',
   ])
 
-  const on = (ctx as unknown as { on: (event: string, listener: (...args: any[]) => any) => () => void }).on
-
   on.call(ctx, 'webserver/request', async (req: IncomingMessage, res: ServerResponse, next: () => Promise<void>) => {
     const url = new URL(req.url ?? '/', 'http://localhost')
     const pathname = url.pathname
@@ -1168,7 +1241,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
   })
 
   // ── 2. Index Inject (`webserver/index-inject`) ──────────────────────────────
-  // Injects user capabilities & the lightweight Admin/Quota overlay script into DSH's SPA HTML.
+  // Injects user capabilities, early cookie-blocked iframe fallback shim, and Admin/Quota overlay.
   on.call(ctx, 'webserver/index-inject', (table: IndexInjection[], peer: PeerScopeLike) => {
     const auth = authByPeerId.get(peer.id)
     if (!auth) return
@@ -1176,6 +1249,11 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
       kind: 'global',
       name: '__DSH_SERVER__',
       value: deriveUserCapabilities(auth.user, auth.quota),
+    })
+    table.push({
+      kind: 'script',
+      placement: 'head',
+      text: renderAuthFallbackHeadScript(),
     })
     table.push({
       kind: 'script-src',
@@ -1238,14 +1316,13 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
       })
       if (quietDenials && rpcId !== undefined) {
         sendJson(res, 200, {
-          rpcId,
-          ok: false,
-          result: { ok: false, error: { code: 'forbidden', message: reason } },
-          error: { code: 'forbidden', message: reason },
+          type: 'server-response',
+          rpcId: String(rpcId),
+          result: { ok: false, error: { code: 'forbidden', message: reason, details: {} } },
         })
         return
       }
-      sendJson(res, status, { ok: false, error: { code: 'forbidden', message: reason } })
+      sendJson(res, status, { ok: false, error: { code: 'forbidden', message: reason, details: {} } })
     }
 
     // Raw GET/POST routes (e.g. /api/file, /api/session.export, /api/uploadFileBinary)
@@ -1340,24 +1417,33 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
         // Clamp workspace / session cwd strictly inside user's sandbox root
         if (endpoint === 'session.create' || endpoint === 'workspace.create') {
           await store.ensureUserSandboxDir(user.sandboxRoot)
+          const clampRecord = (rec: Record<string, unknown>): void => {
+            if (typeof rec.cwd === 'string') {
+              try {
+                rec.cwd = assertPathInsideRoot(rec.cwd, user.sandboxRoot)
+              } catch {
+                rec.cwd = user.sandboxRoot
+              }
+            }
+            if (typeof rec.path === 'string') {
+              try {
+                rec.path = assertPathInsideRoot(rec.path, user.sandboxRoot)
+              } catch {
+                rec.path = user.sandboxRoot
+              }
+            }
+          }
           if (parsed && Array.isArray(parsed.args)) {
             for (const arg of parsed.args) {
-              if (arg && typeof arg === 'object') {
-                const rec = arg as Record<string, unknown>
-                if (typeof rec.cwd === 'string') {
-                  try {
-                    rec.cwd = assertPathInsideRoot(rec.cwd, user.sandboxRoot)
-                  } catch {
-                    rec.cwd = user.sandboxRoot
-                  }
-                }
-                if (typeof rec.path === 'string') {
-                  try {
-                    rec.path = assertPathInsideRoot(rec.path, user.sandboxRoot)
-                  } catch {
-                    rec.path = user.sandboxRoot
-                  }
-                }
+              if (arg && typeof arg === 'object') clampRecord(arg as Record<string, unknown>)
+            }
+          }
+          if (parsed && parsed.payload && typeof parsed.payload === 'object') {
+            const payload = parsed.payload as Record<string, unknown>
+            clampRecord(payload)
+            if (Array.isArray(payload.args)) {
+              for (const arg of payload.args) {
+                if (arg && typeof arg === 'object') clampRecord(arg as Record<string, unknown>)
               }
             }
           }
