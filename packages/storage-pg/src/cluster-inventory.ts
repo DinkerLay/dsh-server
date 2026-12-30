@@ -154,6 +154,10 @@ export class PgClusterRepository {
     )
   }
 
+  async deleteNode(nodeId: string): Promise<void> {
+    await this.pool.query(`DELETE FROM cluster_nodes WHERE node_id = $1`, [nodeId])
+  }
+
   async listNodes(staleThresholdMs = 30_000): Promise<ClusterNodeRecord[]> {
     const { rows } = await this.pool.query<{
       node_id: string
@@ -325,6 +329,166 @@ export class PgClusterRepository {
       out.push(mapped[Math.min(mapped.length - 1, Math.floor(i * step))]!)
     }
     return out
+  }
+
+  /**
+   * Bucketed cluster-wide (or single-node) time-series aggregation over `server_metrics_samples`.
+   * Aggregates per `(bucket, node_id)` first and then across distinct nodes per bucket so
+   * multi-node dashboards never suffer from interleaved-node sawtooth artifacts.
+   */
+  async queryClusterMetricsSeries(opts: {
+    range?: '1h' | '6h' | '24h' | '7d'
+    nodeId?: string
+    nodeRole?: ClusterNodeRole
+  }): Promise<{
+    bucketSec: number
+    points: Array<{
+      sampledAt: string
+      hostCpuPct: number
+      hostCpuAvgPct: number
+      load1m: number
+      memPct: number
+      nodeRssMb: number
+      workerRssTotalMb: number
+      workerRssMaxMb: number
+      eventLoopP99Ms: number
+      cordisInstances: number
+      activeSessions: number
+      activeWs: number
+      activeAgents: number
+      workerCount: number
+      sandboxRunning: number
+      sandboxQueued: number
+      pgActiveConns: number
+      pgTotalConns: number
+    }>
+  }> {
+    const range = opts.range ?? '1h'
+    const intervalSql =
+      range === '7d' ? '7 days' : range === '24h' ? '24 hours' : range === '6h' ? '6 hours' : '1 hour'
+    const bucketSec = range === '7d' ? 3600 : range === '24h' ? 600 : range === '6h' ? 120 : 30
+    const params: unknown[] = [bucketSec]
+    const conds: string[] = [`sampled_at >= NOW() - INTERVAL '${intervalSql}'`]
+    if (opts.nodeId) {
+      params.push(opts.nodeId)
+      conds.push(`node_id = $${params.length}`)
+    }
+    if (opts.nodeRole) {
+      params.push(opts.nodeRole)
+      conds.push(`node_role = $${params.length}`)
+    }
+
+    const { rows } = await this.pool.query<Record<string, unknown>>(
+      `WITH per_node AS (
+         SELECT
+           to_timestamp(floor(extract(epoch FROM sampled_at) / $1) * $1) AS bucket_ts,
+           node_id,
+           MAX(node_role) AS node_role,
+           AVG(host_cpu_pct) AS cpu_pct,
+           MAX(load_1m) AS load_1m,
+           AVG(mem_pct) AS mem_pct,
+           AVG(node_rss_mb) AS rss_mb,
+           MAX(event_loop_p99_ms) AS el_p99_ms,
+           MAX(active_users) AS active_users,
+           MAX(active_ws) AS active_ws,
+           MAX(active_agents) AS active_agents,
+           MAX(sandbox_running) AS sandbox_running,
+           MAX(sandbox_queued) AS sandbox_queued,
+           MAX(pg_active_conns) AS pg_active_conns,
+           MAX(pg_total_conns) AS pg_total_conns
+         FROM server_metrics_samples
+         WHERE ${conds.join(' AND ')}
+         GROUP BY bucket_ts, node_id
+       )
+       SELECT
+         bucket_ts,
+         ROUND(COALESCE(MAX(cpu_pct), 0)::numeric, 1)::float8 AS host_cpu_pct,
+         ROUND(COALESCE(AVG(cpu_pct), 0)::numeric, 1)::float8 AS host_cpu_avg_pct,
+         ROUND(COALESCE(MAX(load_1m), 0)::numeric, 2)::float8 AS load_1m,
+         ROUND(COALESCE(MAX(mem_pct), 0)::numeric, 1)::float8 AS mem_pct,
+         ROUND(COALESCE(MAX(rss_mb), 0)::numeric, 1)::float8 AS node_rss_mb,
+         ROUND(COALESCE(SUM(CASE WHEN node_role = 'worker' THEN rss_mb ELSE 0 END), 0)::numeric, 1)::float8 AS worker_rss_total_mb,
+         ROUND(COALESCE(MAX(CASE WHEN node_role = 'worker' THEN rss_mb ELSE NULL END), MAX(rss_mb), 0)::numeric, 1)::float8 AS worker_rss_max_mb,
+         ROUND(COALESCE(MAX(CASE WHEN node_role = 'worker' THEN el_p99_ms ELSE NULL END), MAX(el_p99_ms), 0)::numeric, 2)::float8 AS el_p99_ms,
+         COALESCE(SUM(CASE WHEN node_role = 'worker' THEN active_users ELSE 0 END), 0)::int AS cordis_instances,
+         COALESCE(SUM(CASE WHEN node_role = 'worker' THEN active_agents ELSE 0 END), 0)::int AS active_sessions,
+         COALESCE(SUM(CASE WHEN node_role = 'worker' THEN active_ws ELSE 0 END), 0)::int AS active_ws,
+         COALESCE(COUNT(DISTINCT CASE WHEN node_role = 'worker' THEN node_id END), 0)::int AS worker_count,
+         COALESCE(SUM(CASE WHEN node_role = 'sandbox' THEN sandbox_running ELSE 0 END), 0)::int AS sandbox_running,
+         COALESCE(SUM(CASE WHEN node_role = 'sandbox' THEN sandbox_queued ELSE 0 END), 0)::int AS sandbox_queued,
+         COALESCE(MAX(pg_active_conns), 0)::int AS pg_active_conns,
+         COALESCE(MAX(pg_total_conns), 0)::int AS pg_total_conns
+       FROM per_node
+       GROUP BY bucket_ts
+       ORDER BY bucket_ts ASC`,
+      params,
+    )
+
+    return {
+      bucketSec,
+      points: rows.map((r) => ({
+        sampledAt: new Date(r.bucket_ts as string | Date).toISOString(),
+        hostCpuPct: Number(r.host_cpu_pct ?? 0),
+        hostCpuAvgPct: Number(r.host_cpu_avg_pct ?? 0),
+        load1m: Number(r.load_1m ?? 0),
+        memPct: Number(r.mem_pct ?? 0),
+        nodeRssMb: Number(r.node_rss_mb ?? 0),
+        workerRssTotalMb: Number(r.worker_rss_total_mb ?? 0),
+        workerRssMaxMb: Number(r.worker_rss_max_mb ?? 0),
+        eventLoopP99Ms: Number(r.el_p99_ms ?? 0),
+        cordisInstances: Number(r.cordis_instances ?? 0),
+        activeSessions: Number(r.active_sessions ?? 0),
+        activeWs: Number(r.active_ws ?? 0),
+        activeAgents: Number(r.active_sessions ?? 0),
+        workerCount: Number(r.worker_count ?? 0),
+        sandboxRunning: Number(r.sandbox_running ?? 0),
+        sandboxQueued: Number(r.sandbox_queued ?? 0),
+        pgActiveConns: Number(r.pg_active_conns ?? 0),
+        pgTotalConns: Number(r.pg_total_conns ?? 0),
+      })),
+    }
+  }
+
+  async queryLlmThroughputSeries(opts: {
+    range?: '1h' | '6h' | '24h' | '7d'
+  }): Promise<
+    Array<{
+      sampledAt: string
+      requestsPerMin: number
+      kTokensPerMin: number
+      totalRequests: number
+      totalTokens: number
+    }>
+  > {
+    const range = opts.range ?? '1h'
+    const intervalSql =
+      range === '7d' ? '7 days' : range === '24h' ? '24 hours' : range === '6h' ? '6 hours' : '1 hour'
+    const bucketSec = range === '7d' ? 3600 : range === '24h' ? 600 : range === '6h' ? 300 : 60
+    const bucketMins = bucketSec / 60
+
+    const { rows } = await this.pool.query<Record<string, unknown>>(
+      `SELECT
+         to_timestamp(floor(extract(epoch FROM created_at) / $1) * $1) AS bucket_ts,
+         COUNT(*)::int AS reqs,
+         COALESCE(SUM(prompt_tokens + completion_tokens), 0)::bigint AS tokens
+       FROM usage_logs
+       WHERE created_at >= NOW() - INTERVAL '${intervalSql}'
+       GROUP BY bucket_ts
+       ORDER BY bucket_ts ASC`,
+      [bucketSec],
+    )
+
+    return rows.map((r) => {
+      const reqs = Number(r.reqs ?? 0)
+      const tokens = Number(r.tokens ?? 0)
+      return {
+        sampledAt: new Date(r.bucket_ts as string | Date).toISOString(),
+        requestsPerMin: Math.round((reqs / bucketMins) * 10) / 10,
+        kTokensPerMin: Math.round((tokens / 1000 / bucketMins) * 10) / 10,
+        totalRequests: reqs,
+        totalTokens: tokens,
+      }
+    })
   }
 
   /**

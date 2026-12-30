@@ -186,6 +186,7 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
     scaler,
     controlPlaneNodeId: opts.nodeId,
     initialConfig: opts.autoscaleConfig,
+    onNodeRemoved: (nodeId) => clusterRepo.deleteNode(nodeId),
   })
 
   const nodeStatus: ClusterNodeStatus = 'online'
@@ -277,6 +278,7 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
         activeAgents: ln?.activeAgents ?? dn.activeAgents,
         activeSandboxes: ln?.activeSandboxes ?? dn.activeSandboxes,
         sandboxQueued: ln?.sandboxQueued ?? 0,
+        metadata: ln?.metadata ?? dn.metadata,
         lastHeartbeat: ln?.updatedAt ?? dn.lastHeartbeat,
         liveInRedis: Boolean(ln),
       }
@@ -467,6 +469,31 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
               }
             }
 
+            const healthyWorkers = nodes.filter((n) => n.nodeRole === 'worker' && n.healthy)
+            const healthySandboxes = nodes.filter((n) => n.nodeRole === 'sandbox' && n.healthy)
+            const healthyGateways = nodes.filter((n) => n.nodeRole === 'gateway' && n.healthy)
+            const totalCordisInstances = healthyWorkers.reduce((sum, n) => sum + n.activeUsers, 0)
+            const totalWorkerRssMb = Math.round(healthyWorkers.reduce((sum, n) => sum + n.nodeRssMb, 0) * 10) / 10
+            const sandboxTotalSlots = healthySandboxes.reduce((sum, n) => {
+              const meta = n.metadata as { limits?: { maxConcurrentGlobal?: unknown }; maxConcurrentGlobal?: unknown } | undefined
+              const lim = Number(meta?.limits?.maxConcurrentGlobal ?? meta?.maxConcurrentGlobal ?? 6)
+              return sum + (Number.isFinite(lim) && lim > 0 ? lim : 6)
+            }, 0)
+            const sandboxTotalQueued = healthySandboxes.reduce((sum, n) => sum + n.sandboxQueued, 0)
+            const sandboxMaxWaitP95Ms = healthySandboxes.reduce((mx, n) => {
+              const w = Number((n.metadata as { queueWaitP95Ms?: unknown } | undefined)?.queueWaitP95Ms ?? 0)
+              return Math.max(mx, Number.isFinite(w) ? w : 0)
+            }, 0)
+            const totalGatewayLoadShed = healthyGateways.reduce((sum, n) => {
+              const v = Number((n.metadata as { totalLoadShed?: unknown } | undefined)?.totalLoadShed ?? 0)
+              return sum + (Number.isFinite(v) ? v : 0)
+            }, 0)
+            const totalGatewayLoginLimited = healthyGateways.reduce((sum, n) => {
+              const v = Number((n.metadata as { totalLoginRateLimited?: unknown } | undefined)?.totalLoginRateLimited ?? 0)
+              return sum + (Number.isFinite(v) ? v : 0)
+            }, 0)
+            const hostCpuCores = nodes.length > 0 ? Math.max(...nodes.map((n) => Number(n.cpuCores) || 1)) : os.cpus().length
+
             sendJson(res, 200, {
               controlPlaneNodeId: opts.nodeId,
               summary: {
@@ -479,13 +506,19 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
                 vipWorkers: nodes.filter((n) => n.nodeRole === 'worker' && n.tier === 'vip').length,
                 sandboxNodes: nodes.filter((n) => n.nodeRole === 'sandbox').length,
                 stickyRoutes: routes.length,
+                totalCordisInstances,
+                totalWorkerRssMb,
+                avgCordisRssMb:
+                  totalCordisInstances > 0 ? Math.round((totalWorkerRssMb / totalCordisInstances) * 10) / 10 : 0,
                 runningSandboxes: sandboxes.filter((s) => s.status === 'running').length,
-                totalActiveWs: nodes
-                  .filter((n) => n.nodeRole === 'worker' && n.healthy)
-                  .reduce((s, n) => s + n.activeWs, 0),
-                totalActiveAgents: nodes
-                  .filter((n) => n.nodeRole === 'worker' && n.healthy)
-                  .reduce((s, n) => s + n.activeAgents, 0),
+                sandboxTotalSlots,
+                sandboxTotalQueued,
+                sandboxMaxWaitP95Ms,
+                totalGatewayLoadShed,
+                totalGatewayLoginLimited,
+                hostCpuCores,
+                totalActiveWs: healthyWorkers.reduce((s, n) => s + n.activeWs, 0),
+                totalActiveAgents: healthyWorkers.reduce((s, n) => s + n.activeAgents, 0),
                 redisLatencyMs: redisProbe.latencyMs,
                 redisOk: redisProbe.ok,
               },
@@ -548,7 +581,7 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
             return
           }
 
-          // (c) Connectivity Probes & Sticky User Routing Table
+          // (c) Connectivity Probes, Live Active Users & Sticky User Routing Table
           if (sub === 'connectivity' && method === 'GET') {
             const pgStarted = Date.now()
             let pgOk = true
@@ -561,11 +594,104 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
             }
             const pgLatencyMs = Date.now() - pgStarted
 
-            const [redisProbe, nodes, routes] = await Promise.all([
+            const [redisProbe, nodes, routes, allUsers] = await Promise.all([
               bus.pingMs(),
               mergedClusterNodes(),
               bus.listAllUserRoutes(),
+              store.listUsers().catch(() => []),
             ])
+
+            const userMetaById = new Map(allUsers.map((u) => [u.id, u]))
+            const liveUserMap = new Map<
+              string,
+              {
+                userId: string
+                username: string
+                displayName: string
+                role: 'admin' | 'user'
+                nodeId: string
+                wsCount: number
+                activeTurns: number
+                idleSec: number | null
+                status: 'running' | 'online' | 'idle'
+                lastSeenAt: string
+              }
+            >()
+
+            for (const r of routes) {
+              const meta = userMetaById.get(r.userId)
+              liveUserMap.set(r.userId, {
+                userId: r.userId,
+                username: meta?.username ?? r.username ?? r.userId,
+                displayName: meta?.displayName ?? meta?.username ?? r.username ?? r.userId,
+                role: meta?.role ?? 'user',
+                nodeId: r.nodeId,
+                wsCount: 0,
+                activeTurns: 0,
+                idleSec: null,
+                status: 'idle',
+                lastSeenAt: r.lastSeenAt,
+              })
+            }
+
+            // Merge live per-user stats reported by online Workers (`metadata.userDetails`)
+            for (const n of nodes) {
+              if (n.nodeRole !== 'worker' || !n.healthy) continue
+              const details = (n.metadata as {
+                userDetails?: Array<{
+                  userId?: string
+                  username?: string
+                  wsCount?: number
+                  activeTurns?: number
+                  idleSec?: number
+                }>
+              } | undefined)?.userDetails
+              if (!Array.isArray(details)) continue
+              for (const u of details) {
+                if (!u || typeof u.userId !== 'string') continue
+                const wsCount = Number.isFinite(Number(u.wsCount)) ? Math.max(0, Number(u.wsCount)) : 0
+                const activeTurns = Number.isFinite(Number(u.activeTurns)) ? Math.max(0, Number(u.activeTurns)) : 0
+                const idleSec = Number.isFinite(Number(u.idleSec)) ? Math.max(0, Number(u.idleSec)) : 0
+                const existing = liveUserMap.get(u.userId)
+                const meta = userMetaById.get(u.userId)
+                const mergedWs = (existing?.wsCount ?? 0) + wsCount
+                const mergedTurns = (existing?.activeTurns ?? 0) + activeTurns
+                const status: 'running' | 'online' | 'idle' =
+                  mergedTurns > 0 ? 'running' : mergedWs > 0 ? 'online' : 'idle'
+                const approxLastSeen = new Date(Date.now() - idleSec * 1000).toISOString()
+                liveUserMap.set(u.userId, {
+                  userId: u.userId,
+                  username: meta?.username ?? u.username ?? existing?.username ?? u.userId,
+                  displayName: meta?.displayName ?? meta?.username ?? u.username ?? existing?.displayName ?? u.userId,
+                  role: meta?.role ?? existing?.role ?? 'user',
+                  nodeId: existing?.nodeId ?? n.nodeId,
+                  wsCount: mergedWs,
+                  activeTurns: mergedTurns,
+                  idleSec: existing?.idleSec != null ? Math.min(existing.idleSec, idleSec) : idleSec,
+                  status,
+                  lastSeenAt:
+                    existing?.lastSeenAt && existing.lastSeenAt > approxLastSeen ? existing.lastSeenAt : approxLastSeen,
+                })
+              }
+            }
+
+            const statusRank = { running: 0, online: 1, idle: 2 } as const
+            const activeUsers = [...liveUserMap.values()].sort(
+              (a, b) =>
+                statusRank[a.status] - statusRank[b.status] ||
+                b.activeTurns - a.activeTurns ||
+                b.wsCount - a.wsCount ||
+                b.lastSeenAt.localeCompare(a.lastSeenAt),
+            )
+
+            const activeUsersSummary = {
+              totalRegistered: allUsers.length,
+              boundUsers: activeUsers.length,
+              onlineWsUsers: activeUsers.filter((u) => u.wsCount > 0).length,
+              runningTurnUsers: activeUsers.filter((u) => u.activeTurns > 0).length,
+              totalActiveWs: activeUsers.reduce((s, u) => s + u.wsCount, 0),
+              totalActiveTurns: activeUsers.reduce((s, u) => s + u.activeTurns, 0),
+            }
 
             const nodeProbes = await Promise.all(
               nodes
@@ -589,6 +715,8 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
               ],
               nodes: nodeProbes,
               stickyRoutes: routes,
+              activeUsersSummary,
+              activeUsers,
             })
             return
           }
@@ -678,7 +806,7 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
             return
           }
 
-          // (e) Multi-Node 7-Day System Monitoring
+          // (e) Multi-Node 7-Day System Monitoring (30s..1h time-bucketed cluster aggregation + LLM throughput)
           if (sub === 'metrics' && method === 'GET') {
             const rangeRaw = url.searchParams.get('range') ?? '1h'
             const range = (['1h', '6h', '24h', '7d'].includes(rangeRaw) ? rangeRaw : '1h') as '1h' | '6h' | '24h' | '7d'
@@ -688,18 +816,24 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
               roleRaw && ['gateway', 'worker', 'sandbox', 'control-plane'].includes(roleRaw) ? roleRaw : undefined
             ) as ClusterNodeRole | undefined
 
-            const [history, nodes] = await Promise.all([
-              clusterRepo.queryMetricsHistory({ range, nodeId, nodeRole, maxPoints: 180 }),
+            const [series, llmThroughput, nodes] = await Promise.all([
+              clusterRepo.queryClusterMetricsSeries({ range, nodeId, nodeRole }),
+              clusterRepo.queryLlmThroughputSeries({ range }),
               mergedClusterNodes(),
             ])
 
-            const latest = history[history.length - 1] ?? null
+            const latest = series.points[series.points.length - 1] ?? null
+            const hostCpuCores = nodes.length > 0 ? Math.max(...nodes.map((n) => Number(n.cpuCores) || 1)) : os.cpus().length
             sendJson(res, 200, {
               range,
               nodeId: nodeId ?? 'all',
+              aggregated: !nodeId,
+              bucketSec: series.bucketSec,
+              hostCpuCores,
               availableNodes: nodes.map((n) => ({ nodeId: n.nodeId, nodeRole: n.nodeRole, status: n.status })),
               latest,
-              history,
+              history: series.points,
+              llmThroughput,
             })
             return
           }

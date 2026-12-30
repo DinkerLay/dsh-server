@@ -181,6 +181,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
 
   const maxWorkerElP99Ms = workers.length > 0 ? Math.max(...workers.map((w) => finiteNum(w.eventLoopP99Ms, 0))) : 0
   const totalAgents = workers.reduce((s, w) => s + finiteNum(w.activeAgents, 0, 0), 0)
+  const totalWs = workers.reduce((s, w) => s + finiteNum(w.activeWs, 0, 0), 0)
   const totalUsers = workers.reduce((s, w) => s + finiteNum(w.activeUsers, 0, 0), 0)
   const avgAgentsPerWorker = workers.length > 0 ? Math.round((totalAgents / workers.length) * 100) / 100 : 0
   const avgUsersPerWorker = workers.length > 0 ? Math.round((totalUsers / workers.length) * 100) / 100 : 0
@@ -217,10 +218,12 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     maxSandboxQueueWaitP95Ms,
   }
 
+  // Idle LRU-cached UserHosts (totalWs === 0 && totalAgents === 0) are warm cache, NOT active traffic pressure
+  const hasActiveWorkerTraffic = totalWs > 0 || totalAgents > 0
   const workerGenuinelyBusy =
     maxWorkerElP99Ms >= config.workerScaleUpElP99Ms ||
     avgAgentsPerWorker >= config.workerScaleUpAgentsPerWorker ||
-    avgUsersPerWorker >= config.workerScaleUpUsersPerWorker
+    (hasActiveWorkerTraffic && avgUsersPerWorker >= config.workerScaleUpUsersPerWorker)
 
   const workerCalmForSandboxYield =
     maxWorkerElP99Ms < Math.max(40, Math.floor(config.workerScaleUpElP99Ms * 0.5)) &&
@@ -422,7 +425,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     idleAutoscaledOnline.length > 0 &&
     maxWorkerElP99Ms < 25 &&
     totalAgents <= config.minWorkers * 2 &&
-    totalUsers <= config.minWorkers * 3
+    totalWs <= config.minWorkers * 3
 
   if (clusterCalmForScaleDown) {
     nextState.lowWorkerTicks += 1
@@ -519,6 +522,7 @@ export class ClusterResourceCoordinator {
       initialConfig?: Partial<AutoscalerConfig>
       scaleDownDrainTimeoutMs?: number
       drainPollIntervalMs?: number
+      onNodeRemoved?: (nodeId: string) => Promise<void>
     },
   ) {
     this.config = readDefaultAutoscaleConfig()
@@ -772,9 +776,10 @@ export class ClusterResourceCoordinator {
       }
 
       this.cachedAutoscaled = await this.deps.scaler.listAutoscaledWorkers().catch(() => [])
+      const isLiveContainerState = (state: string) => state === 'running' || state === 'restarting' || state === 'created'
       const effectiveCount = new Set([
         ...onlineWorkers.map((n) => n.nodeId),
-        ...this.cachedAutoscaled.filter((c) => c.state === 'running').map((c) => c.nodeId),
+        ...this.cachedAutoscaled.filter((c) => isLiveContainerState(c.state)).map((c) => c.nodeId),
       ]).size
       if (effectiveCount >= this.config.maxWorkers) {
         return { ok: false, error: `Already at maxWorkers (${effectiveCount}/${this.config.maxWorkers})` }
@@ -948,6 +953,11 @@ export class ClusterResourceCoordinator {
       if (res.ok) {
         this.policyState.lastWorkerScaleDownAt = Date.now()
         await this.deps.bus.removeNode(targetNodeId).catch(() => {})
+        if (this.deps.onNodeRemoved) {
+          await this.deps.onNodeRemoved(targetNodeId).catch((err) =>
+            logWarn('resource-coordinator', `onNodeRemoved failed for ${targetNodeId}`, err),
+          )
+        }
       }
       this.recordAction({
         regime: this.lastDecision?.regime ?? 'balanced',
@@ -981,12 +991,15 @@ export class ClusterResourceCoordinator {
     const prevLastUp = this.policyState.lastWorkerScaleUpAt
     const prevLastDown = this.policyState.lastWorkerScaleDownAt
 
+    const isLiveContainerState = (state: string) => state === 'running' || state === 'restarting' || state === 'created'
     const decision = evaluateResourcePolicy({
       now: Date.now(),
       config: this.config,
       state: this.policyState,
       nodes,
-      autoscaledWorkerIds: this.cachedAutoscaled.filter((c) => c.state === 'running').map((c) => c.nodeId),
+      autoscaledWorkerIds: this.cachedAutoscaled
+        .filter((c) => isLiveContainerState(c.state))
+        .map((c) => c.nodeId),
     })
     this.policyState = decision.nextState
     this.lastDecision = decision

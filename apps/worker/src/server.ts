@@ -371,6 +371,13 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
           sandboxPoolUrl: opts.sandboxPoolUrl ?? 'redis-auto',
           maxConcurrentBoots: s.maxConcurrentBoots,
           loadedUsers: s.users.map((u) => u.username),
+          userDetails: s.users.slice(0, 100).map((u) => ({
+            userId: u.userId,
+            username: u.username,
+            wsCount: u.wsCount,
+            activeTurns: u.activeTurns,
+            idleSec: u.idleSec,
+          })),
         },
       }
     },

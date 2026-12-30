@@ -770,11 +770,180 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
         }
       }
       expect(saw429).toBe(true)
+
+      // 7. Enriched Active Users API, bucketed metrics API, and Light 6-chart Control Plane UI
+      const connRes = await fetch(`http://127.0.0.1:${port}/api/ops/connectivity`, {
+        headers: { cookie: `dsh_session=${encodeURIComponent(adminToken)}` },
+      })
+      expect(connRes.status).toBe(200)
+      const connJson = (await connRes.json()) as {
+        activeUsersSummary: { totalRegistered: number; boundUsers: number; onlineWsUsers: number; runningTurnUsers: number }
+        activeUsers: unknown[]
+      }
+      expect(connJson.activeUsersSummary.totalRegistered).toBeGreaterThanOrEqual(1)
+      expect(Array.isArray(connJson.activeUsers)).toBe(true)
+
+      const metricsRes = await fetch(`http://127.0.0.1:${port}/api/ops/metrics?range=1h`, {
+        headers: { cookie: `dsh_session=${encodeURIComponent(adminToken)}` },
+      })
+      expect(metricsRes.status).toBe(200)
+      const metricsJson = (await metricsRes.json()) as { aggregated: boolean; bucketSec: number; llmThroughput: unknown[] }
+      expect(metricsJson.aggregated).toBe(true)
+      expect(metricsJson.bucketSec).toBe(30)
+      expect(Array.isArray(metricsJson.llmThroughput)).toBe(true)
+
+      const opsHtml = await (
+        await fetch(`http://127.0.0.1:${port}/ops`, {
+          headers: { cookie: `dsh_session=${encodeURIComponent(adminToken)}` },
+        })
+      ).text()
+      expect(opsHtml).toContain('data-theme="light"')
+      expect(opsHtml).toContain('svgBiz')
+      expect(opsHtml).toContain('svgLlm')
+      expect(opsHtml).toContain('activeUserKpis')
+      expect(opsHtml).toContain('::-webkit-scrollbar')
     } finally {
       await bus.removeNode(testSbxId)
       await bus.removeNode(testWorkerId)
       await bus.close()
       await cp.close()
+    }
+  })
+
+  it('5. Live LA 8C16G C5 Regressions: idle LRU UserHosts do not trigger Worker scale-up or block scale-down, and findTemplateWorker ignores ad-hoc docker run containers', async () => {
+    const cfg = {
+      ...readDefaultAutoscaleConfig(),
+      minWorkers: 2,
+      maxWorkers: 5,
+      workerScaleUpUsersPerWorker: 8,
+      workerScaleUpConsecutiveTicks: 1,
+      workerScaleDownConsecutiveTicks: 2,
+      workerScaleUpCooldownMs: 1_000,
+      workerScaleDownCooldownMs: 1_000,
+    }
+
+    // Idle LRU-cached UserHosts (activeUsers=12, activeWs=0, activeAgents=0, elP99=12ms) MUST stay balanced & NEVER scale up!
+    const idleCacheNodes = [
+      makeHb({ nodeId: 'worker-1', cpuPct: 8, memPct: 20, eventLoopP99Ms: 12, activeUsers: 12, activeWs: 0, activeAgents: 0 }),
+      makeHb({ nodeId: 'worker-2', cpuPct: 8, memPct: 20, eventLoopP99Ms: 12, activeUsers: 12, activeWs: 0, activeAgents: 0 }),
+      makeHb({ nodeId: 'worker-3', cpuPct: 6, memPct: 20, eventLoopP99Ms: 10, activeUsers: 0, activeWs: 0, activeAgents: 0 }),
+    ]
+    const t1 = evaluateResourcePolicy({
+      now: 500_000,
+      config: cfg,
+      state: createInitialPolicyState(),
+      autoscaledWorkerIds: ['worker-3'],
+      nodes: idleCacheNodes,
+    })
+    expect(t1.regime).toBe('balanced')
+    expect(t1.scaleWorker).toBe('none')
+    expect(t1.nextState.lowWorkerTicks).toBe(1)
+
+    // And calm window MUST scale down idle worker-3 despite 24 warm cached UserHosts (totalWs=0, totalAgents=0)!
+    const t2 = evaluateResourcePolicy({
+      now: 505_000,
+      config: cfg,
+      state: t1.nextState,
+      autoscaledWorkerIds: ['worker-3'],
+      nodes: idleCacheNodes,
+    })
+    expect(t2.regime).toBe('balanced')
+    expect(t2.scaleWorker).toBe('down')
+    expect(t2.drainTargetNodeId).toBe('worker-3')
+
+    // findTemplateWorker MUST ignore newest-first ad-hoc `docker run` and autoscaled containers that inherit image compose labels
+    const fakeSock = path.join(tmpDir, 'fake-docker-template.sock')
+    let createdCmd: string[] | undefined
+    let createdServiceLabel: string | undefined
+    const fakeDocker = http.createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (c: Buffer) => chunks.push(c))
+      req.on('end', () => {
+        if (req.url === '/_ping') {
+          res.writeHead(200)
+          res.end('OK')
+          return
+        }
+        if (req.url?.includes('/containers/json')) {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(
+            JSON.stringify([
+              // Listed FIRST (newest): ad-hoc docker run benchmark container inheriting image label!
+              {
+                Id: 'adhoc_bench_runner',
+                Names: ['/flamboyant_bench_123'],
+                Labels: { 'com.docker.compose.service': 'worker-1', 'com.docker.compose.project': 'deploy' },
+                State: 'running',
+              },
+              // Listed SECOND: autoscaled worker-3
+              {
+                Id: 'elastic_w3',
+                Names: ['/deploy-worker-3-elastic'],
+                Labels: { 'dsh.autoscaled': 'true', 'dsh.node_id': 'worker-3', 'com.docker.compose.service': 'worker-1' },
+                State: 'running',
+              },
+              // Listed LAST: genuine compose worker-1 template
+              {
+                Id: 'real_worker_1',
+                Names: ['/deploy-worker-1-1'],
+                Labels: {
+                  'com.docker.compose.service': 'worker-1',
+                  'com.docker.compose.oneoff': 'False',
+                  'com.docker.compose.project': 'deploy',
+                },
+                State: 'running',
+              },
+            ]),
+          )
+          return
+        }
+        if (req.method === 'GET' && req.url === '/containers/real_worker_1/json') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              Id: 'real_worker_1',
+              Config: {
+                Image: 'dsh-server:v2',
+                Cmd: ['node', 'apps/worker/dist/server.js'],
+                WorkingDir: '/app',
+                Env: ['DSH_NODE_ID=worker-1'],
+                Labels: { 'com.docker.compose.project': 'deploy' },
+              },
+              HostConfig: { NetworkMode: 'deploy_default' },
+              NetworkSettings: { Networks: { deploy_default: { NetworkID: 'n1' } } },
+            }),
+          )
+          return
+        }
+        if (req.method === 'POST' && req.url?.startsWith('/containers/create')) {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+            Cmd?: string[]
+            Labels?: Record<string, string>
+          }
+          createdCmd = body.Cmd
+          createdServiceLabel = body.Labels?.['com.docker.compose.service']
+          res.writeHead(201, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ Id: 'spawned_w4' }))
+          return
+        }
+        if (req.method === 'POST' && req.url === '/containers/spawned_w4/start') {
+          res.writeHead(204)
+          res.end()
+          return
+        }
+        res.writeHead(404)
+        res.end()
+      })
+    })
+    await new Promise<void>((resolve) => fakeDocker.listen(fakeSock, () => resolve()))
+    try {
+      const scaler = new DockerSocketNodeScaler({ socketPath: fakeSock })
+      const up = await scaler.scaleUpWorker(4)
+      expect(up.ok).toBe(true)
+      expect(createdCmd).toEqual(['node', 'apps/worker/dist/server.js'])
+      expect(createdServiceLabel).toBe('worker-4')
+    } finally {
+      await new Promise<void>((resolve) => fakeDocker.close(() => resolve()))
     }
   })
 })

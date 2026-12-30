@@ -206,12 +206,25 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
 
   private async findTemplateWorker(): Promise<DockerContainerInspect> {
     const all = await this.listAllContainers()
-    const match =
-      all.find((c) => c.Labels?.['com.docker.compose.service'] === this.templateService && c.State === 'running') ??
-      all.find((c) => c.Labels?.['com.docker.compose.service'] === this.templateService) ??
-      all.find((c) =>
-        (c.Names ?? []).some((n) => n.endsWith(`-${this.templateService}-1`) || n === `/${this.templateService}`),
+    // Exclude autoscaled workers and ad-hoc `docker run` / `compose run` containers that may inherit
+    // `com.docker.compose.service=worker-1` baked into the built Docker image!
+    const isBaseTemplateCandidate = (c: DockerContainerSummary): boolean => {
+      const labels = c.Labels ?? {}
+      if (labels['dsh.autoscaled'] === 'true') return false
+      if (labels['com.docker.compose.oneoff'] === 'True') return false
+      const names = c.Names ?? []
+      const hasComposeName = names.some(
+        (n) => n.endsWith(`-${this.templateService}-1`) || n === `/${this.templateService}`,
       )
+      const isOfficialComposeService =
+        labels['com.docker.compose.service'] === this.templateService &&
+        (labels['com.docker.compose.oneoff'] === 'False' || hasComposeName)
+      return isOfficialComposeService || hasComposeName
+    }
+
+    const match =
+      all.find((c) => isBaseTemplateCandidate(c) && c.State === 'running') ??
+      all.find((c) => isBaseTemplateCandidate(c))
 
     if (!match) {
       throw new Error(`Template worker container (${this.templateService}) not found via Docker socket`)
@@ -243,7 +256,11 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
     try {
       const template = await this.findTemplateWorker()
       const image = template.Config?.Image ?? 'dsh-server:v2'
-      const cmd = template.Config?.Cmd ?? ['node', 'apps/worker/dist/server.js']
+      const rawCmd = template.Config?.Cmd
+      const cmd =
+        Array.isArray(rawCmd) && rawCmd.some((arg) => arg.includes('worker/dist/server.js'))
+          ? rawCmd
+          : ['node', 'apps/worker/dist/server.js']
       const workDir = template.Config?.WorkingDir ?? '/app'
 
       // Clone template environment variables (preserves PG/Redis/secrets AND active bench mock-llm overlay vars!)
@@ -313,6 +330,7 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
           'dsh.node_role': 'worker',
           'dsh.managed_by': 'dsh-control-plane',
           'com.docker.compose.project': projectName,
+          'com.docker.compose.service': nodeId,
         },
         HostConfig: {
           NetworkMode: primaryNet,

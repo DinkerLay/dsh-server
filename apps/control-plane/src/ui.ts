@@ -2,33 +2,58 @@ import type { UserRecord } from '@dsh-server/storage-pg'
 
 export function renderOpsLoginHtml(): string {
   return `<!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>管理员登录 · DSH Cluster Control Plane</title>
+<script>
+  try {
+    const saved = localStorage.getItem('dsh_ops_theme');
+    if (saved === 'dark' || saved === 'light') document.documentElement.dataset.theme = saved;
+  } catch {}
+</script>
 <style>
-  :root{--bg:#090d18;--card:#101729;--border:#233152;--text:#e6edf7;--muted:#94a3b8;--accent:#7c3aed;--accent2:#3b82f6;}
+  :root, [data-theme="light"]{
+    --bg:linear-gradient(160deg,#eef4ff 0%,#f8fafc 48%,#f1f5f9 100%);
+    --card:#ffffff;--border:#dbe3ee;--text:#0f172a;--muted:#475569;
+    --input-bg:#f8fafc;--accent:#2563eb;--accent-grad:linear-gradient(135deg,#2563eb,#4f46e5);
+    --badge-bg:rgba(37,99,235,.09);--badge-bd:rgba(37,99,235,.26);--badge-fg:#1d4ed8;
+    --err:#dc2626;--link:#2563eb;--shadow:0 18px 48px rgba(15,23,42,.08);
+  }
+  [data-theme="dark"]{
+    --bg:radial-gradient(circle at top,#1e1b4b,#090d18 58%);
+    --card:#101729;--border:#233152;--text:#e6edf7;--muted:#94a3b8;
+    --input-bg:#0a1020;--accent:#7c3aed;--accent-grad:linear-gradient(135deg,#7c3aed,#4f46e5);
+    --badge-bg:rgba(124,58,237,.18);--badge-bd:rgba(139,92,246,.4);--badge-fg:#ddd6fe;
+    --err:#fca5a5;--link:#93c5fd;--shadow:0 24px 60px rgba(0,0,0,.5);
+  }
   *{box-sizing:border-box}
-  body{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(circle at top,#1e1b4b,#090d18 58%);color:var(--text);font-family:Inter,system-ui,-apple-system,sans-serif;padding:20px}
-  .card{width:100%;max-width:410px;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:26px;box-shadow:0 24px 60px rgba(0,0,0,.5)}
-  .badge{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;font-size:11.5px;font-weight:700;background:rgba(124,58,237,.18);color:#ddd6fe;border:1px solid rgba(139,92,246,.4)}
-  h1{margin:12px 0 6px;font-size:20px}
-  p{margin:0 0 18px;font-size:12.5px;color:var(--muted);line-height:1.5}
-  label{display:block;font-size:12px;color:var(--muted);margin-bottom:5px}
-  input{width:100%;padding:9px 12px;border-radius:9px;border:1px solid var(--border);background:#0a1020;color:var(--text);font-size:14px;margin-bottom:13px}
-  input:focus{outline:none;border-color:#8b5cf6;box-shadow:0 0 0 3px rgba(139,92,246,.18)}
-  button{width:100%;padding:10px;border-radius:9px;border:0;background:linear-gradient(135deg,#7c3aed,#4f46e5);color:#fff;font-size:14px;font-weight:700;cursor:pointer}
-  button:hover{filter:brightness(1.08)}
-  .err{color:#fca5a5;font-size:12.5px;margin-top:10px;min-height:18px}
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--text);font-family:Inter,system-ui,-apple-system,"Noto Sans CJK SC",sans-serif;padding:20px}
+  .card{width:100%;max-width:416px;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:28px;box-shadow:var(--shadow)}
+  .top-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .badge{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;font-size:11.5px;font-weight:700;background:var(--badge-bg);color:var(--badge-fg);border:1px solid var(--badge-bd)}
+  .theme-btn{border:1px solid var(--border);background:var(--input-bg);color:var(--muted);border-radius:8px;padding:4px 8px;font-size:11.5px;font-weight:600;cursor:pointer}
+  .theme-btn:hover{border-color:var(--accent);color:var(--text)}
+  h1{margin:14px 0 6px;font-size:21px;letter-spacing:-0.02em}
+  p{margin:0 0 18px;font-size:12.5px;color:var(--muted);line-height:1.55}
+  label{display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:5px}
+  input{width:100%;padding:9px 12px;border-radius:9px;border:1px solid var(--border);background:var(--input-bg);color:var(--text);font-size:14px;margin-bottom:13px}
+  input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(37,99,235,.16)}
+  button[type="submit"]{width:100%;padding:10.5px;border-radius:9px;border:0;background:var(--accent-grad);color:#fff;font-size:14px;font-weight:700;cursor:pointer;box-shadow:0 6px 16px rgba(37,99,235,.22)}
+  button[type="submit"]:hover{filter:brightness(1.06)}
+  .err{color:var(--err);font-size:12.5px;margin-top:10px;min-height:18px;font-weight:500}
   .foot{margin-top:14px;padding-top:12px;border-top:1px solid var(--border);display:flex;justify-content:space-between;font-size:12px;color:var(--muted)}
-  .foot a{color:#93c5fd;text-decoration:none}
+  .foot a{color:var(--link);text-decoration:none;font-weight:600}
   .foot a:hover{text-decoration:underline}
 </style>
 </head>
 <body>
   <div class="card">
-    <span class="badge">ADMIN CONTROL PLANE · 独立运维入口</span>
+    <div class="top-row">
+      <span class="badge">ADMIN CONTROL PLANE · 独立运维入口</span>
+      <button type="button" class="theme-btn" id="loginThemeBtn">🌙 暗色</button>
+    </div>
     <h1>管理员登录</h1>
     <p>完全独立于 DSH Worker 运行。登录后直接进入高密度集群监控与管理大盘；即使全部业务 Worker 离线仍可正常排查。</p>
     <form id="f">
@@ -45,6 +70,17 @@ export function renderOpsLoginHtml(): string {
     </div>
   </div>
   <script>
+    const syncLoginThemeBtn = () => {
+      const dark = document.documentElement.dataset.theme === 'dark';
+      document.getElementById('loginThemeBtn').textContent = dark ? '☀️ 亮色' : '🌙 暗色';
+    };
+    syncLoginThemeBtn();
+    document.getElementById('loginThemeBtn').addEventListener('click', () => {
+      const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+      document.documentElement.dataset.theme = next;
+      try { localStorage.setItem('dsh_ops_theme', next); } catch {}
+      syncLoginThemeBtn();
+    });
     document.getElementById('f').addEventListener('submit', async (e) => {
       e.preventDefault();
       const errEl = document.getElementById('err');
@@ -83,53 +119,110 @@ export function renderOpsLoginHtml(): string {
 export function renderControlPlaneHtml(admin: UserRecord): string {
   const safeName = admin.displayName.replace(/[<>&"]/g, '')
   return `<!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>DSH Control Plane · 集群监控与管理大盘</title>
+<script>
+  try {
+    const saved = localStorage.getItem('dsh_ops_theme');
+    if (saved === 'dark' || saved === 'light') document.documentElement.dataset.theme = saved;
+  } catch {}
+</script>
 <style>
-  :root{
-    --bg:#070b14;--surface:#0e1526;--surface2:#141e35;--surface3:#1a2744;--border:#1f2e4d;
-    --text:#e6edf7;--muted:#8fa2c0;--dim:#64748b;
-    --accent:#3b82f6;--violet:#8b5cf6;--ok:#10b981;--warn:#f59e0b;--crit:#ef4444;--cyan:#06b6d4;
+  :root, [data-theme="light"]{
+    --bg:#f1f5f9;--surface:#ffffff;--surface2:#f8fafc;--surface3:#e2e8f0;
+    --border:#dbe3ee;--border-soft:#e8eef6;--topbar-bg:rgba(255,255,255,.92);
+    --seg-bg:#e9eff7;--seg-active-bg:#2563eb;--seg-active-fg:#ffffff;
+    --input-bg:#ffffff;--chip-bg:#f8fafc;--hover-row:rgba(37,99,235,.045);
+    --text:#1e293b;--heading:#0f172a;--muted:#475569;--dim:#64748b;--link:#2563eb;
+    --accent:#2563eb;--violet:#7c3aed;--ok:#059669;--warn:#d97706;--crit:#dc2626;--cyan:#0891b2;
+    --card-shadow:0 1px 2px rgba(15,23,42,.05);
+    --pill-ok-fg:#047857;--pill-ok-bg:rgba(16,185,129,.12);--pill-ok-bd:rgba(16,185,129,.34);
+    --pill-warn-fg:#b45309;--pill-warn-bg:rgba(245,158,11,.13);--pill-warn-bd:rgba(245,158,11,.36);
+    --pill-crit-fg:#b91c1c;--pill-crit-bg:rgba(239,68,68,.11);--pill-crit-bd:rgba(239,68,68,.35);
+    --pill-info-fg:#1d4ed8;--pill-info-bg:rgba(37,99,235,.10);--pill-info-bd:rgba(37,99,235,.30);
+    --pill-violet-fg:#6d28d9;--pill-violet-bg:rgba(124,58,237,.10);--pill-violet-bd:rgba(124,58,237,.30);
+    --btn-danger-bg:rgba(239,68,68,.09);--btn-danger-bd:rgba(220,38,38,.32);--btn-danger-fg:#b91c1c;
+    --btn-warn-bg:rgba(245,158,11,.12);--btn-warn-bd:rgba(217,119,6,.36);--btn-warn-fg:#92400e;
+    --alert-warn-bg:#fffbeb;--alert-warn-bd:#f59e0b;--alert-warn-fg:#92400e;
+    --alert-crit-bg:#fef2f2;--alert-crit-bd:#ef4444;--alert-crit-fg:#991b1b;
+    --vip-bg:rgba(124,58,237,.055);--vip-bd:rgba(124,58,237,.28);--vip-fg:#5b21b6;
+    --toast-bg:#0f172a;--toast-bd:#2563eb;--toast-fg:#f8fafc;
+    --toast-err-bg:#991b1b;--toast-err-bd:#ef4444;--toast-err-fg:#fff;
+    --chart-grid:#e2e8f0;--chart-axis:#64748b;
+    --scroll-track:transparent;--scroll-thumb:rgba(100,116,139,.30);--scroll-thumb-hover:rgba(71,85,105,.52);
   }
-  *{box-sizing:border-box}
+  [data-theme="dark"]{
+    --bg:#070b14;--surface:#0e1526;--surface2:#141e35;--surface3:#1a2744;
+    --border:#1f2e4d;--border-soft:rgba(31,46,77,.72);--topbar-bg:rgba(11,17,32,.95);
+    --seg-bg:#0a1020;--seg-active-bg:#3b82f6;--seg-active-fg:#ffffff;
+    --input-bg:#091020;--chip-bg:#0a1122;--hover-row:rgba(59,130,246,.06);
+    --text:#e6edf7;--heading:#f8fafc;--muted:#8fa2c0;--dim:#64748b;--link:#93c5fd;
+    --accent:#3b82f6;--violet:#8b5cf6;--ok:#10b981;--warn:#f59e0b;--crit:#ef4444;--cyan:#06b6d4;
+    --card-shadow:none;
+    --pill-ok-fg:#34d399;--pill-ok-bg:rgba(16,185,129,.12);--pill-ok-bd:rgba(16,185,129,.38);
+    --pill-warn-fg:#fbbf24;--pill-warn-bg:rgba(245,158,11,.12);--pill-warn-bd:rgba(245,158,11,.38);
+    --pill-crit-fg:#fb7185;--pill-crit-bg:rgba(239,68,68,.14);--pill-crit-bd:rgba(239,68,68,.42);
+    --pill-info-fg:#60a5fa;--pill-info-bg:rgba(59,130,246,.12);--pill-info-bd:rgba(59,130,246,.38);
+    --pill-violet-fg:#c4b5fd;--pill-violet-bg:rgba(139,92,246,.14);--pill-violet-bd:rgba(139,92,246,.42);
+    --btn-danger-bg:rgba(239,68,68,.14);--btn-danger-bd:rgba(239,68,68,.45);--btn-danger-fg:#fca5a5;
+    --btn-warn-bg:rgba(245,158,11,.14);--btn-warn-bd:rgba(245,158,11,.45);--btn-warn-fg:#fcd34d;
+    --alert-warn-bg:rgba(245,158,11,.12);--alert-warn-bd:rgba(245,158,11,.42);--alert-warn-fg:#fcd34d;
+    --alert-crit-bg:rgba(239,68,68,.14);--alert-crit-bd:rgba(239,68,68,.45);--alert-crit-fg:#fca5a5;
+    --vip-bg:rgba(139,92,246,.08);--vip-bd:rgba(139,92,246,.42);--vip-fg:#c4b5fd;
+    --toast-bg:#172554;--toast-bd:#3b82f6;--toast-fg:#eff6ff;
+    --toast-err-bg:#450a0a;--toast-err-bd:#ef4444;--toast-err-fg:#fecaca;
+    --chart-grid:#1b2945;--chart-axis:#7f93b5;
+    --scroll-track:transparent;--scroll-thumb:rgba(148,163,184,.26);--scroll-thumb-hover:rgba(148,163,184,.48);
+  }
+
+  /* Unified sleek custom scrollbars across page & all scrollable cards */
+  *{box-sizing:border-box;scrollbar-width:thin;scrollbar-color:var(--scroll-thumb) var(--scroll-track)}
+  ::-webkit-scrollbar{width:6px;height:6px}
+  ::-webkit-scrollbar-track{background:var(--scroll-track);border-radius:999px}
+  ::-webkit-scrollbar-thumb{background:var(--scroll-thumb);border-radius:999px;border:1px solid transparent;background-clip:padding-box}
+  ::-webkit-scrollbar-thumb:hover{background:var(--scroll-thumb-hover)}
+  ::-webkit-scrollbar-corner{background:transparent}
+
   body{
     margin:0;background:var(--bg);color:var(--text);
     font-family:Inter,system-ui,-apple-system,"Noto Sans CJK SC",sans-serif;
     font-size:12.5px;line-height:1.4;font-variant-numeric:tabular-nums;
+    transition:background-color .15s ease,color .15s ease;
   }
-  a{color:#93c5fd;text-decoration:none}
+  a{color:var(--link);text-decoration:none}
   .mono{font-family:ui-monospace,SFMono-Regular,Menlo,"Noto Sans Mono CJK SC",monospace;font-size:11.5px}
 
-  /* Slim 46px unified topbar with inline 2-tab switch */
+  /* Slim 46px unified topbar with inline 2-tab switch & theme switcher */
   .topbar{
     position:sticky;top:0;z-index:30;height:46px;
     display:flex;align-items:center;justify-content:space-between;gap:10px;
-    padding:0 14px;background:rgba(11,17,32,.95);backdrop-filter:blur(10px);
+    padding:0 14px;background:var(--topbar-bg);backdrop-filter:blur(10px);
     border-bottom:1px solid var(--border);
   }
   .top-left,.top-right{display:flex;align-items:center;gap:8px;min-width:0}
-  .brand{display:flex;align-items:center;gap:7px;font-weight:800;font-size:13.5px;white-space:nowrap}
-  .dot{width:8px;height:8px;border-radius:999px;background:var(--ok);box-shadow:0 0 8px rgba(16,185,129,.7)}
-  .dot.warn{background:var(--warn);box-shadow:0 0 8px rgba(245,158,11,.7)}
-  .dot.crit{background:var(--crit);box-shadow:0 0 8px rgba(239,68,68,.8)}
+  .brand{display:flex;align-items:center;gap:7px;font-weight:800;font-size:13.5px;color:var(--heading);white-space:nowrap}
+  .dot{width:8px;height:8px;border-radius:999px;background:var(--ok);box-shadow:0 0 8px rgba(16,185,129,.55)}
+  .dot.warn{background:var(--warn);box-shadow:0 0 8px rgba(245,158,11,.6)}
+  .dot.crit{background:var(--crit);box-shadow:0 0 8px rgba(239,68,68,.7)}
 
-  .seg{display:inline-flex;background:#0a1020;border:1px solid var(--border);border-radius:8px;padding:2px;gap:2px}
+  .seg{display:inline-flex;background:var(--seg-bg);border:1px solid var(--border);border-radius:8px;padding:2px;gap:2px}
   .seg button{
-    border:0;background:transparent;color:var(--muted);padding:4px 11px;border-radius:6px;
-    font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap;
+    border:0;background:transparent;color:var(--muted);padding:4px 10px;border-radius:6px;
+    font-size:11.5px;font-weight:700;cursor:pointer;white-space:nowrap;
   }
-  .seg button:hover{color:var(--text)}
-  .seg button.active{background:var(--accent);color:#fff}
+  .seg button:hover{color:var(--heading)}
+  .seg button.active{background:var(--seg-active-bg);color:var(--seg-active-fg)}
+  .seg.xs button{padding:2px 7px;font-size:10.5px}
 
   .pill{display:inline-flex;align-items:center;gap:4px;padding:1.5px 7px;border-radius:999px;font-size:10.5px;font-weight:700;border:1px solid var(--border);background:var(--surface2);color:var(--muted);white-space:nowrap}
-  .pill.ok{color:#34d399;border-color:rgba(16,185,129,.38);background:rgba(16,185,129,.12)}
-  .pill.warn{color:#fbbf24;border-color:rgba(245,158,11,.38);background:rgba(245,158,11,.12)}
-  .pill.crit{color:#fb7185;border-color:rgba(239,68,68,.42);background:rgba(239,68,68,.14)}
-  .pill.info{color:#60a5fa;border-color:rgba(59,130,246,.38);background:rgba(59,130,246,.12)}
-  .pill.violet{color:#c4b5fd;border-color:rgba(139,92,246,.42);background:rgba(139,92,246,.14)}
+  .pill.ok{color:var(--pill-ok-fg);border-color:var(--pill-ok-bd);background:var(--pill-ok-bg)}
+  .pill.warn{color:var(--pill-warn-fg);border-color:var(--pill-warn-bd);background:var(--pill-warn-bg)}
+  .pill.crit{color:var(--pill-crit-fg);border-color:var(--pill-crit-bd);background:var(--pill-crit-bg)}
+  .pill.info{color:var(--pill-info-fg);border-color:var(--pill-info-bd);background:var(--pill-info-bg)}
+  .pill.violet{color:var(--pill-violet-fg);border-color:var(--pill-violet-bd);background:var(--pill-violet-bg)}
 
   .btn{
     padding:4px 9px;border-radius:6px;border:1px solid var(--border);background:var(--surface2);
@@ -137,13 +230,14 @@ export function renderControlPlaneHtml(admin: UserRecord): string {
   }
   .btn:hover{border-color:var(--accent);background:var(--surface3)}
   .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
-  .btn.danger{background:rgba(239,68,68,.14);border-color:rgba(239,68,68,.45);color:#fca5a5}
-  .btn.warn{background:rgba(245,158,11,.14);border-color:rgba(245,158,11,.45);color:#fcd34d}
-  .btn.xs{padding:2px 6px;font-size:11px;border-radius:5px}
+  .btn.primary:hover{filter:brightness(1.06)}
+  .btn.danger{background:var(--btn-danger-bg);border-color:var(--btn-danger-bd);color:var(--btn-danger-fg)}
+  .btn.warn{background:var(--btn-warn-bg);border-color:var(--btn-warn-bd);color:var(--btn-warn-fg)}
+  .btn.xs{padding:2px 6px;font-size:10.5px;border-radius:5px}
 
   select,input{
     padding:4px 8px;border-radius:6px;border:1px solid var(--border);
-    background:#091020;color:var(--text);font-size:11.5px;
+    background:var(--input-bg);color:var(--text);font-size:11.5px;
   }
   select:focus,input:focus{outline:none;border-color:var(--accent)}
 
@@ -153,17 +247,17 @@ export function renderControlPlaneHtml(admin: UserRecord): string {
   .panel.active{display:block}
 
   .alert-strip{
-    display:none;margin-bottom:8px;padding:6px 11px;border-radius:8px;
+    display:none;margin-bottom:8px;padding:7px 12px;border-radius:8px;
     font-size:12px;font-weight:600;align-items:center;gap:10px;flex-wrap:wrap;
   }
   .alert-strip.show{display:flex}
-  .alert-strip.warn{background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.4);color:#fcd34d}
-  .alert-strip.crit{background:rgba(239,68,68,.14);border:1px solid rgba(239,68,68,.45);color:#fca5a5}
+  .alert-strip.warn{background:var(--alert-warn-bg);border:1px solid var(--alert-warn-bd);color:var(--alert-warn-fg)}
+  .alert-strip.crit{background:var(--alert-crit-bg);border:1px solid var(--alert-crit-bd);color:var(--alert-crit-fg)}
 
   /* Row grids */
   .kpi-strip{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px;margin-bottom:10px}
   .charts-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:10px}
-  .bento-7-5{display:grid;grid-template-columns:7fr 5fr;gap:10px;margin-bottom:10px}
+  .bento-7-5{display:grid;grid-template-columns:1.28fr 1fr;gap:10px;margin-bottom:10px}
   .bento-6-6{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px}
   .sub-6-6{display:grid;grid-template-columns:1.35fr 1fr;gap:10px}
   @media (max-width: 1280px){
@@ -177,50 +271,70 @@ export function renderControlPlaneHtml(admin: UserRecord): string {
   .kpi{
     background:var(--surface);border:1px solid var(--border);border-radius:10px;
     padding:8px 11px;display:flex;flex-direction:column;justify-content:space-between;min-height:66px;
+    box-shadow:var(--card-shadow);
   }
   .kpi-top{display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--muted)}
-  .kpi-val{font-size:19px;font-weight:800;letter-spacing:-0.02em;line-height:1.15;margin:2px 0;color:#f8fafc}
+  .kpi-val{font-size:18.5px;font-weight:800;letter-spacing:-0.02em;line-height:1.15;margin:2px 0;color:var(--heading)}
   .kpi-sub{font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
   .card{
     background:var(--surface);border:1px solid var(--border);border-radius:10px;
     padding:10px 12px;display:flex;flex-direction:column;min-width:0;
+    box-shadow:var(--card-shadow);
   }
   .card-hd{
     display:flex;align-items:center;justify-content:space-between;gap:8px;
-    margin-bottom:7px;padding-bottom:6px;border-bottom:1px solid rgba(31,46,77,.65);
+    margin-bottom:7px;padding-bottom:6px;border-bottom:1px solid var(--border-soft);
   }
-  .card-title{font-size:12.5px;font-weight:800;color:#f1f5f9;display:flex;align-items:center;gap:6px}
+  .card-title{font-size:12.5px;font-weight:800;color:var(--heading);display:flex;align-items:center;gap:6px}
   .card-meta{font-size:11px;color:var(--muted);white-space:nowrap}
 
-  /* Compact tables */
-  .scroll{overflow-x:auto;max-height:285px;overflow-y:auto}
-  .scroll.tall{max-height:520px}
-  table{width:100%;border-collapse:collapse;font-size:11.5px}
-  th,td{text-align:left;padding:5px 7px;border-bottom:1px solid rgba(31,46,77,.7);vertical-align:middle;white-space:nowrap}
-  th{color:var(--muted);font-weight:700;font-size:10.5px;text-transform:uppercase;letter-spacing:.02em;position:sticky;top:0;background:var(--surface);z-index:2}
-  tr:hover td{background:rgba(59,130,246,.05)}
+  /* Active Users 4-tile mini summary strip inside the right-hand card */
+  .user-kpi-row{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin-bottom:7px}
+  .user-kpi{
+    background:var(--surface2);border:1px solid var(--border);border-radius:8px;
+    padding:5px 8px;display:flex;flex-direction:column;gap:1px;min-width:0;
+  }
+  .user-kpi-lbl{font-size:10px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .user-kpi-val{font-size:15px;font-weight:800;color:var(--heading);line-height:1.15}
+  .user-kpi-val.live{color:var(--ok)}
+  .user-kpi-val.info{color:var(--accent)}
+  .user-kpi-sub{font-size:10px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
-  .meter{display:inline-flex;align-items:center;gap:5px;min-width:86px}
-  .bar-bg{flex:1;height:5px;background:var(--surface3);border-radius:999px;overflow:hidden;min-width:34px}
+  /* Compact tables with sleek custom scrollbars */
+  .scroll{overflow-x:auto;max-height:278px;overflow-y:auto;padding-right:2px}
+  .scroll.tall{max-height:520px}
+  .scroll.users-list{max-height:208px}
+  table{width:100%;border-collapse:collapse;font-size:11.5px}
+  th,td{text-align:left;padding:4.5px 6px;border-bottom:1px solid var(--border-soft);vertical-align:middle;white-space:nowrap}
+  th{color:var(--muted);font-weight:700;font-size:10.5px;text-transform:uppercase;letter-spacing:.02em;position:sticky;top:0;background:var(--surface);z-index:2}
+  tr:hover td{background:var(--hover-row)}
+  .node-sub{display:block;font-size:10px;color:var(--dim);font-weight:400;line-height:1.15}
+
+  .meter{display:inline-flex;align-items:center;gap:4px;min-width:70px}
+  .bar-bg{flex:1;height:5px;background:var(--surface3);border-radius:999px;overflow:hidden;min-width:26px}
   .bar-fill{height:100%;border-radius:999px;background:var(--accent)}
   .bar-fill.ok{background:var(--ok)}
   .bar-fill.warn{background:var(--warn)}
   .bar-fill.crit{background:var(--crit)}
 
-  .probe-strip{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px}
+  .probe-strip{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:7px}
   .probe-chip{
-    display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:7px;
-    background:#0a1122;border:1px solid var(--border);font-size:11px;
+    display:inline-flex;align-items:center;gap:4px;padding:2.5px 7px;border-radius:7px;
+    background:var(--chip-bg);border:1px solid var(--border);font-size:10.5px;color:var(--text);
   }
-  .probe-chip.ok{border-color:rgba(16,185,129,.35)}
-  .probe-chip.fail{border-color:rgba(239,68,68,.5);background:rgba(239,68,68,.1)}
+  .probe-chip.ok{border-color:var(--pill-ok-bd)}
+  .probe-chip.fail{border-color:var(--pill-crit-bd);background:var(--pill-crit-bg)}
+  .c-ok{color:var(--pill-ok-fg);font-weight:700}
+  .c-crit{color:var(--pill-crit-fg);font-weight:700}
+  .c-warn{color:var(--pill-warn-fg);font-weight:700}
+  .c-info{color:var(--pill-info-fg);font-weight:700}
 
   svg.chart{width:100%;height:132px;display:block}
-  .chart-legend{display:flex;align-items:center;gap:10px;font-size:10.5px;color:var(--muted);margin-bottom:2px}
+  .chart-legend{display:flex;align-items:center;gap:10px;font-size:10.5px;color:var(--muted);margin-bottom:2px;font-weight:600}
   .vip-line{
-    margin-top:7px;padding:5px 9px;border-radius:7px;font-size:11px;color:#c4b5fd;
-    background:rgba(139,92,246,.08);border:1px dashed rgba(139,92,246,.42);
+    margin-top:7px;padding:5px 9px;border-radius:7px;font-size:11px;color:var(--vip-fg);
+    background:var(--vip-bg);border:1px dashed var(--vip-bd);
     display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;
   }
   .form-inline{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;align-items:center}
@@ -228,11 +342,11 @@ export function renderControlPlaneHtml(admin: UserRecord): string {
   .row{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
   .toast{
     position:fixed;right:16px;bottom:16px;z-index:50;padding:8px 14px;border-radius:8px;
-    background:#172554;border:1px solid #3b82f6;color:#eff6ff;font-size:12px;font-weight:600;
-    box-shadow:0 12px 30px rgba(0,0,0,.45);display:none;
+    background:var(--toast-bg);border:1px solid var(--toast-bd);color:var(--toast-fg);font-size:12px;font-weight:600;
+    box-shadow:0 12px 30px rgba(15,23,42,.24);display:none;
   }
   .toast.show{display:block}
-  .toast.err{background:#450a0a;border-color:#ef4444;color:#fecaca}
+  .toast.err{background:var(--toast-err-bg);border-color:var(--toast-err-bd);color:var(--toast-err-fg)}
 </style>
 </head>
 <body>
@@ -262,6 +376,7 @@ export function renderControlPlaneHtml(admin: UserRecord): string {
       </div>
       <label class="row" style="font-size:11px;color:var(--muted);cursor:pointer"><input type="checkbox" id="autoRefresh" checked style="margin:0" />10s</label>
       <button class="btn" id="btnRefreshAll">刷新</button>
+      <button class="btn" id="btnThemeToggle" title="切换浅色 / 暗色主题">🌙 暗色</button>
       <a class="btn" href="/?workspace=1" title="以管理员身份进入 DSH 对话工作台">工作台</a>
       <span class="pill violet">${safeName}</span>
       <a class="btn" href="/logout?next=/ops/login">退出</a>
@@ -278,32 +393,53 @@ export function renderControlPlaneHtml(admin: UserRecord): string {
         <div class="kpi"><div class="kpi-top"><span>加载中...</span></div><div class="kpi-val">-</div><div class="kpi-sub">正在并行拉取集群指标</div></div>
       </div>
 
-      <!-- 3-column live multi-node charts -->
+      <!-- 2x3 Core Aggregated Time-Series Charts (ZERO multi-node sawtooth, ZERO Load×25) -->
       <div class="charts-row">
         <div class="card">
           <div class="card-hd">
-            <span class="card-title">CPU 利用率 (%) &amp; Load 1m</span>
+            <span class="card-title">1. 业务并发：Cordis 实例 · 活跃 Session · WS</span>
+            <span class="card-meta mono" id="bizChartMeta">-</span>
+          </div>
+          <div id="svgBiz"></div>
+        </div>
+        <div class="card">
+          <div class="card-hd">
+            <span class="card-title">2. CPU 水位 (%) &amp; 归一化系统负载</span>
             <span class="card-meta mono" id="cpuChartMeta">-</span>
           </div>
           <div id="svgCpu"></div>
         </div>
         <div class="card">
           <div class="card-hd">
-            <span class="card-title">内存水位 (%) &amp; Node RSS</span>
+            <span class="card-title">3. 内存水位 (%) &amp; Worker RSS</span>
             <span class="card-meta mono" id="memChartMeta">-</span>
           </div>
           <div id="svgMem"></div>
         </div>
         <div class="card">
           <div class="card-hd">
-            <span class="card-title">EventLoop p99 (ms) &amp; 实时并发</span>
+            <span class="card-title">4. 调度延迟 (EL p99) &amp; 在线 Worker 数</span>
             <span class="card-meta mono" id="loopChartMeta">-</span>
           </div>
           <div id="svgLoop"></div>
         </div>
+        <div class="card">
+          <div class="card-hd">
+            <span class="card-title">5. 沙盒并发 · 排队深度 &amp; 动态槽位</span>
+            <span class="card-meta mono" id="sbxChartMeta">-</span>
+          </div>
+          <div id="svgSbx"></div>
+        </div>
+        <div class="card">
+          <div class="card-hd">
+            <span class="card-title">6. LLM 吞吐 (Req/min · KTok/min) &amp; PG 连接</span>
+            <span class="card-meta mono" id="llmChartMeta">-</span>
+          </div>
+          <div id="svgLlm"></div>
+        </div>
       </div>
 
-      <!-- Row 3: 7/5 Split — Cluster Fleet Table + Connectivity & Sticky Routes -->
+      <!-- Row 3: Cluster Fleet Table + Active Users Stats/List & Connectivity Probes -->
       <div class="bento-7-5">
         <div class="card">
           <div class="card-hd">
@@ -315,8 +451,8 @@ export function renderControlPlaneHtml(admin: UserRecord): string {
               <thead>
                 <tr>
                   <th>节点 ID</th><th>角色</th><th>状态</th>
-                  <th>CPU / Load</th><th>内存 / RSS</th><th>EL p99</th>
-                  <th>负载 (U/WS/Ag/Sbx)</th><th>心跳</th><th>操作</th>
+                  <th>CPU</th><th>内存 / RSS</th><th>EL p99</th>
+                  <th>Cordis/WS/Sess/Sbx</th><th>心跳</th><th>操作</th>
                 </tr>
               </thead>
               <tbody id="nodesTbody"></tbody>
@@ -327,14 +463,21 @@ export function renderControlPlaneHtml(admin: UserRecord): string {
 
         <div class="card">
           <div class="card-hd">
-            <span class="card-title">连通性探针 &amp; 粘性路由表（userId → Worker）</span>
-            <span class="card-meta mono" id="routeCountMeta">-</span>
+            <span class="card-title">活跃用户统计与实时列表 &amp; 连通性探针</span>
+            <div class="row">
+              <div class="seg xs" id="userFilterSeg">
+                <button class="active" data-ufilter="all">全部</button>
+                <button data-ufilter="live">仅在线</button>
+              </div>
+              <span class="card-meta mono" id="routeCountMeta">-</span>
+            </div>
           </div>
+          <div class="user-kpi-row" id="activeUserKpis"></div>
           <div class="probe-strip" id="probeStrip"></div>
-          <div class="scroll">
+          <div class="scroll users-list">
             <table>
               <thead>
-                <tr><th>用户</th><th>绑定 Worker</th><th>最近活跃</th><th>操作</th></tr>
+                <tr><th>用户</th><th>状态</th><th>Worker</th><th>WS / Turn</th><th>最近活跃</th><th>操作</th></tr>
               </thead>
               <tbody id="routesTbody"></tbody>
             </table>
@@ -457,7 +600,10 @@ const $ = (id) => document.getElementById(id);
 let activeTab = 'cockpit';
 let monRange = '1h';
 let monNodeId = '';
+let userFilter = 'all';
 let toastTimer = null;
+let lastMetricsHistory = null;
+let lastActiveUsers = [];
 
 function notify(msg, isErr = false) {
   const el = $('toast');
@@ -490,6 +636,19 @@ function statusBadge(st, healthy) {
   if (st === 'draining') return '<span class="pill warn">DRAIN</span>';
   return '<span class="pill ok">ON</span>';
 }
+function userStatusBadge(u) {
+  if (u.status === 'running' || u.activeTurns > 0) return '<span class="pill ok">对话中</span>';
+  if (u.status === 'online' || u.wsCount > 0) return '<span class="pill info">在线WS</span>';
+  return '<span class="pill">空闲绑定</span>';
+}
+function cssVar(name, fallback) {
+  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  return v || fallback;
+}
+function syncThemeBtn() {
+  const dark = document.documentElement.dataset.theme === 'dark';
+  $('btnThemeToggle').textContent = dark ? '☀️ 亮色' : '🌙 暗色';
+}
 
 async function api(path, opts = {}) {
   const res = await fetch('/api/ops/' + path, {
@@ -501,17 +660,22 @@ async function api(path, opts = {}) {
   return data;
 }
 
-function renderSvgChart(points, seriesDefs, maxYOverride) {
+let lastChartPayload = null;
+
+function renderSvgChart(points, seriesDefs, maxYOverride, refLine) {
   if (!points || points.length === 0) {
     return '<div class="card-meta" style="padding:46px 0;text-align:center">等待采样点入库（可点右上角「采样」）</div>';
   }
-  const W = 520, H = 132, padL = 34, padR = 10, padT = 10, padB = 20;
+  const gridColor = cssVar('--chart-grid', '#e2e8f0');
+  const axisColor = cssVar('--chart-axis', '#64748b');
+  const W = 520, H = 132, padL = 36, padR = 10, padT = 10, padB = 20;
   const cw = W - padL - padR, ch = H - padT - padB;
   let maxY = maxYOverride || 1;
   if (!maxYOverride) {
     for (const s of seriesDefs) {
       for (const p of points) maxY = Math.max(maxY, Number(s.get(p)) || 0);
     }
+    if (refLine && refLine.value) maxY = Math.max(maxY, refLine.value * 1.15);
     maxY = Math.ceil(maxY * 1.18) || 10;
   }
   const xAt = (i) => padL + (points.length === 1 ? cw / 2 : (i / (points.length - 1)) * cw);
@@ -521,23 +685,98 @@ function renderSvgChart(points, seriesDefs, maxYOverride) {
   for (let i = 0; i <= 3; i++) {
     const val = (maxY * i) / 3;
     const y = yAt(val);
-    grid += '<line x1="'+padL+'" y1="'+y.toFixed(1)+'" x2="'+(W-padR)+'" y2="'+y.toFixed(1)+'" stroke="#1b2945" stroke-width="1"/>';
-    grid += '<text x="'+(padL-4)+'" y="'+(y+3)+'" fill="#7f93b5" font-size="9.5" text-anchor="end">'+(Math.round(val*10)/10)+'</text>';
+    grid += '<line x1="'+padL+'" y1="'+y.toFixed(1)+'" x2="'+(W-padR)+'" y2="'+y.toFixed(1)+'" stroke="'+gridColor+'" stroke-width="1"/>';
+    grid += '<text x="'+(padL-4)+'" y="'+(y+3)+'" fill="'+axisColor+'" font-size="9.5" text-anchor="end">'+(Math.round(val*10)/10)+'</text>';
+  }
+  if (refLine && refLine.value > 0 && refLine.value <= maxY) {
+    const ry = yAt(refLine.value);
+    grid += '<line x1="'+padL+'" y1="'+ry.toFixed(1)+'" x2="'+(W-padR)+'" y2="'+ry.toFixed(1)+'" stroke="'+(refLine.color||'#f59e0b')+'" stroke-width="1" stroke-dasharray="4 3" opacity="0.85"/>';
+    grid += '<text x="'+(W-padR-2)+'" y="'+(ry-3)+'" fill="'+(refLine.color||'#f59e0b')+'" font-size="8.5" text-anchor="end">'+esc(refLine.label||String(refLine.value))+'</text>';
   }
   const paths = seriesDefs.map((s, idx) => {
     const pts = points.map((p, i) => xAt(i).toFixed(1) + ',' + yAt(Number(s.get(p)) || 0).toFixed(1));
     const lineD = pts.map((pt, i) => (i === 0 ? 'M' : 'L') + pt).join(' ');
     const area = idx === 0 && points.length > 1
-      ? '<path d="'+lineD+' L'+xAt(points.length-1).toFixed(1)+','+(padT+ch)+' L'+xAt(0).toFixed(1)+','+(padT+ch)+' Z" fill="'+s.color+'" fill-opacity="0.11"/>'
+      ? '<path d="'+lineD+' L'+xAt(points.length-1).toFixed(1)+','+(padT+ch)+' L'+xAt(0).toFixed(1)+','+(padT+ch)+' Z" fill="'+s.color+'" fill-opacity="0.12"/>'
       : '';
-    return area + '<path d="'+lineD+'" fill="none" stroke="'+s.color+'" stroke-width="1.8" stroke-linejoin="round"/>';
+    return area + '<path d="'+lineD+'" fill="none" stroke="'+s.color+'" stroke-width="1.9" stroke-linejoin="round"/>';
   }).join('');
   const firstT = fmtTime(points[0].sampledAt);
   const lastT = fmtTime(points[points.length - 1].sampledAt);
   const legend = seriesDefs.map((s) => '<span style="color:'+s.color+'">● '+esc(s.label)+'</span>').join('');
   return '<div class="chart-legend">'+legend+'</div><svg class="chart" viewBox="0 0 '+W+' '+H+'">'+grid+paths+
-    '<text x="'+padL+'" y="'+(H-4)+'" fill="#7f93b5" font-size="9.5">'+esc(firstT)+'</text>'+
-    '<text x="'+(W-padR)+'" y="'+(H-4)+'" fill="#7f93b5" font-size="9.5" text-anchor="end">'+esc(lastT)+'</text></svg>';
+    '<text x="'+padL+'" y="'+(H-4)+'" fill="'+axisColor+'" font-size="9.5">'+esc(firstT)+'</text>'+
+    '<text x="'+(W-padR)+'" y="'+(H-4)+'" fill="'+axisColor+'" font-size="9.5" text-anchor="end">'+esc(lastT)+'</text></svg>';
+}
+
+function renderAllCharts(payload) {
+  if (!payload) return;
+  const { history, llmThroughput, hostCpuCores, sbxSlotCap, scaleUpElP99Ms } = payload;
+  const cores = Math.max(1, Number(hostCpuCores) || 8);
+
+  // 1. Business Concurrency: Cordis instances, Active Sessions/Turns, Live WS
+  $('svgBiz').innerHTML = renderSvgChart(history, [
+    { label: 'Cordis 实例', color: '#7c3aed', get: (p) => p.cordisInstances ?? p.activeUsers ?? 0 },
+    { label: '活跃 Session', color: '#059669', get: (p) => p.activeSessions ?? p.activeAgents ?? 0 },
+    { label: '在线 WS', color: '#2563eb', get: (p) => p.activeWs ?? 0 },
+  ]);
+
+  // 2. CPU % & Normalized Load (Load 1m / cores * 100%) — zero confusing Load×25!
+  $('svgCpu').innerHTML = renderSvgChart(history, [
+    { label: '峰值 CPU %', color: '#2563eb', get: (p) => p.hostCpuPct },
+    { label: '平均 CPU %', color: '#0891b2', get: (p) => p.hostCpuAvgPct ?? p.hostCpuPct },
+    { label: '负载率(Load/核%)', color: '#d97706', get: (p) => Math.min(100, Math.round((Number(p.load1m || 0) / cores) * 1000) / 10) },
+  ], 100, { value: 82, label: '争抢线 82%', color: '#dc2626' });
+
+  // 3. Memory Watermark % & Worker RSS (cluster total / peak — zero multi-node sawtooth!)
+  $('svgMem').innerHTML = renderSvgChart(history, [
+    { label: '宿主机 RAM %', color: '#059669', get: (p) => p.memPct },
+    { label: 'Worker 总RSS(×100M)', color: '#7c3aed', get: (p) => Math.round(((p.workerRssTotalMb ?? p.nodeRssMb ?? 0) / 100) * 10) / 10 },
+    { label: '单节点峰值RSS(×100M)', color: '#2563eb', get: (p) => Math.round(((p.workerRssMaxMb ?? p.nodeRssMb ?? 0) / 100) * 10) / 10 },
+  ], 100, { value: 80, label: '内存警戒 80%', color: '#d97706' });
+
+  // 4. Worker EventLoop p99 & Online Worker Count
+  $('svgLoop').innerHTML = renderSvgChart(history, [
+    { label: 'Worker EL p99 (ms)', color: '#dc2626', get: (p) => p.eventLoopP99Ms },
+    { label: '在线 Worker×10', color: '#2563eb', get: (p) => (p.workerCount ?? 0) * 10 },
+  ], undefined, { value: scaleUpElP99Ms || 80, label: '扩容阈值 ' + (scaleUpElP99Ms || 80) + 'ms', color: '#d97706' });
+
+  // 5. Sandbox Pool Concurrency, Queue Depth & Live Slot Ceiling
+  $('svgSbx').innerHTML = renderSvgChart(history, [
+    { label: '运行中 bwrap', color: '#059669', get: (p) => p.sandboxRunning ?? 0 },
+    { label: '排队等待数', color: '#dc2626', get: (p) => p.sandboxQueued ?? 0 },
+  ], undefined, sbxSlotCap > 0 ? { value: sbxSlotCap, label: '当前总槽位 ' + sbxSlotCap, color: '#0891b2' } : undefined);
+
+  // 6. LLM Throughput (Req/min, KTok/min) or PG Active Connections fallback
+  if (Array.isArray(llmThroughput) && llmThroughput.length > 0) {
+    $('svgLlm').innerHTML = renderSvgChart(llmThroughput, [
+      { label: 'LLM Req/min', color: '#2563eb', get: (p) => p.requestsPerMin },
+      { label: 'KTok/min', color: '#7c3aed', get: (p) => p.kTokensPerMin },
+    ]);
+  } else {
+    $('svgLlm').innerHTML = renderSvgChart(history, [
+      { label: 'PG 活跃连接', color: '#2563eb', get: (p) => p.pgActiveConns ?? 0 },
+      { label: 'PG 总连接', color: '#0891b2', get: (p) => p.pgTotalConns ?? 0 },
+    ]);
+  }
+}
+
+function renderActiveUsersTable() {
+  const list = userFilter === 'live'
+    ? lastActiveUsers.filter((u) => u.activeTurns > 0 || u.wsCount > 0)
+    : lastActiveUsers;
+  $('routesTbody').innerHTML = list.length === 0
+    ? '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:14px">' +
+      (userFilter === 'live' ? '当前无实时在线 WS 或执行中用户（可切换「全部」查看粘性绑定）' : '暂无活跃或已绑定用户') +
+      '</td></tr>'
+    : list.map((u) => '<tr>' +
+        '<td><strong>'+esc(u.username||u.userId)+'</strong>'+(u.role==='admin'?' <span class="pill violet" style="font-size:9.5px;padding:0 5px">adm</span>':'')+'</td>' +
+        '<td>'+userStatusBadge(u)+'</td>' +
+        '<td><span class="pill ok mono">'+esc(u.nodeId)+'</span></td>' +
+        '<td class="mono">'+u.wsCount+' / '+u.activeTurns+'</td>' +
+        '<td class="mono" style="color:var(--muted)">'+fmtTime(u.lastSeenAt)+'</td>' +
+        '<td class="row"><button class="btn xs warn" onclick="routeAction(\\''+esc(u.userId)+'\\',\\'reroute\\')">切机</button><button class="btn xs danger" onclick="routeAction(\\''+esc(u.userId)+'\\',\\'kick\\')">踢人</button></td>' +
+      '</tr>').join('');
 }
 
 async function loadCockpit() {
@@ -568,44 +807,55 @@ async function loadCockpit() {
   // Row 1: 6-card dense KPI strip
   const s = cluster.summary;
   const t = inv.today;
+  const uSum = conn.activeUsersSummary || {
+    totalRegistered: t.totalUsers,
+    boundUsers: conn.stickyRoutes.length,
+    onlineWsUsers: 0,
+    runningTurnUsers: 0,
+    totalActiveWs: s.totalActiveWs,
+    totalActiveTurns: s.totalActiveAgents,
+  };
   const pgProbe = conn.infrastructure.find((i) => /postgres/i.test(i.name));
   const rdProbe = conn.infrastructure.find((i) => /redis/i.test(i.name));
   const okNodes = conn.nodes.filter((n) => n.ok).length;
-  const onlineList = cluster.nodes.filter((n) => n.healthy);
-  const avgCpu = onlineList.length ? (onlineList.reduce((a, n) => a + (Number(n.cpuPct) || 0), 0) / onlineList.length).toFixed(1) : '0';
-  const avgMem = onlineList.length ? (onlineList.reduce((a, n) => a + (Number(n.memPct) || 0), 0) / onlineList.length).toFixed(1) : '0';
-  const maxP99 = onlineList.length ? Math.max(...onlineList.map((n) => Number(n.eventLoopP99Ms) || 0)).toFixed(1) : '0';
+  const cordisCnt = s.totalCordisInstances ?? 0;
+  const avgCordisMb = s.avgCordisRssMb ? ('~' + s.avgCordisRssMb + 'MB/实例') : ('Worker RSS ' + (s.totalWorkerRssMb || 0) + 'MB');
+  const sbxCap = s.sandboxTotalSlots || 0;
+  const sbxQ = s.sandboxTotalQueued || 0;
+  const sbxW95 = s.sandboxMaxWaitP95Ms || 0;
+  const gwShed = s.totalGatewayLoadShed || 0;
+  const gw429 = s.totalGatewayLoginLimited || 0;
 
   $('kpiStrip').innerHTML = [
     {
-      lbl: '在线机器', tag: 'GW '+s.gateways+' · W '+s.sharedWorkers+' · S '+s.sandboxNodes,
-      val: s.onlineNodes + ' / ' + s.totalNodes,
-      sub: 'Drain ' + s.drainingNodes + ' · Offline ' + s.offlineNodes + (auto ? (' · 弹性 ' + auto.regime) : ''),
+      lbl: '在线机器与弹性', tag: 'GW '+s.gateways+' · W '+s.sharedWorkers+' · S '+s.sandboxNodes,
+      val: s.onlineNodes + ' / ' + s.totalNodes + (auto && auto.autoscaledWorkers.length ? (' (+' + auto.autoscaledWorkers.length + ')') : ''),
+      sub: 'Drain ' + s.drainingNodes + ' · Offline ' + s.offlineNodes + (auto ? (' · 协调 ' + auto.regime) : ''),
     },
     {
-      lbl: '并发与粘性路由', tag: s.stickyRoutes + ' 路由',
-      val: s.totalActiveWs + ' WS',
-      sub: '活跃 Agent ' + s.totalActiveAgents + ' · 绑定用户 ' + s.stickyRoutes,
+      lbl: 'Cordis 实例 & 活跃会话', tag: s.totalActiveWs + ' WS',
+      val: cordisCnt + ' Cordis · ' + s.totalActiveAgents + ' 会话',
+      sub: avgCordisMb + ' · 粘性绑定 ' + s.stickyRoutes,
     },
     {
-      lbl: '独立沙盒池', tag: 'bwrap 白名单',
-      val: s.runningSandboxes + ' 运行',
-      sub: '在线沙盒节点 ' + s.sandboxNodes + ' · 近期记录 ' + sbx.executions.length,
+      lbl: '活跃用户实时统计', tag: '总注册 ' + uSum.totalRegistered,
+      val: uSum.runningTurnUsers + ' 执行 · ' + uSum.onlineWsUsers + ' 在线',
+      sub: '粘性绑定 ' + uSum.boundUsers + ' 人 · 今日新增 +' + t.newUsers + 'U / +' + t.newSessions + 'S',
     },
     {
-      lbl: '核心连通性', tag: okNodes + '/' + conn.nodes.length + ' 节点 OK',
+      lbl: '独立沙盒执行池', tag: 'W95 ' + sbxW95 + 'ms',
+      val: s.runningSandboxes + ' / ' + (sbxCap || '-') + ' 槽',
+      sub: '排队 ' + sbxQ + ' · 在线节点 ' + s.sandboxNodes + ' · 近期 ' + sbx.executions.length + ' 条',
+    },
+    {
+      lbl: '核心连通 & 网关防护', tag: okNodes + '/' + conn.nodes.length + ' 节点 OK',
       val: (pgProbe && pgProbe.ok ? 'PG '+pgProbe.latencyMs+'ms' : 'PG ERR') + ' · ' + (rdProbe && rdProbe.ok ? 'R '+rdProbe.latencyMs+'ms' : 'R ERR'),
-      sub: 'Control Plane ' + cluster.controlPlaneNodeId + ' 独立探测',
+      sub: '网关 503卸压 ' + gwShed + ' · 429限流 ' + gw429 + ' · CP ' + cluster.controlPlaneNodeId,
     },
     {
-      lbl: '日库存总量', tag: '今日 +' + t.newUsers + 'U / +' + t.newSessions + 'S',
-      val: t.totalUsers + ' 用户 · ' + t.totalSessions + ' 会话',
-      sub: '总事件 ' + fmtCompactNum(t.totalEvents) + ' (+'+t.newEvents+') · 今日 ' + fmtCompactNum(t.dailyTokens) + ' tok',
-    },
-    {
-      lbl: '集群水位与存储', tag: 'p99 ' + maxP99 + 'ms',
-      val: 'CPU ' + avgCpu + '% · RAM ' + avgMem + '%',
-      sub: 'PG ' + t.pgDbSizeMb + 'MB · 附件 ' + t.attachmentsMb + 'MB · 盘 ' + t.workspacesMb + 'MB',
+      lbl: '日库存与 PG 存储', tag: '今日 ' + fmtCompactNum(t.dailyTokens) + ' tok',
+      val: t.totalSessions + ' 会话 · ' + fmtCompactNum(t.totalEvents) + ' 事件',
+      sub: 'PG ' + t.pgDbSizeMb + 'MB · 附件 ' + t.attachmentsMb + 'MB · 工作区 ' + t.workspacesMb + 'MB',
     },
   ].map((k) =>
     '<div class="kpi">' +
@@ -615,33 +865,38 @@ async function loadCockpit() {
     '</div>'
   ).join('');
 
-  // Row 2: 3 Live Charts + node filter options
+  // Row 2: 2x3 Aggregated Live Charts + node filter options
   const sel = $('monNodeSelect');
   const prev = sel.value;
-  sel.innerHTML = '<option value="">全部节点 ('+metrics.availableNodes.length+')</option>' +
+  sel.innerHTML = '<option value="">全部节点 · 集群聚合 ('+metrics.availableNodes.length+')</option>' +
     metrics.availableNodes.map((n) => '<option value="'+esc(n.nodeId)+'">'+esc(n.nodeId)+' ['+esc(n.nodeRole)+']</option>').join('');
   sel.value = prev;
 
   const latest = metrics.latest;
-  $('cpuChartMeta').textContent = latest ? ('最新 ' + latest.hostCpuPct + '% · Load ' + latest.load1m + ' (' + metrics.history.length + '点)') : (metrics.history.length + '点');
-  $('memChartMeta').textContent = latest ? ('最新 ' + latest.memPct + '% · RSS ' + latest.nodeRssMb + 'MB') : '-';
-  $('loopChartMeta').textContent = latest ? ('p99 ' + latest.eventLoopP99Ms + 'ms · WS ' + latest.activeWs) : '-';
+  const hostCores = metrics.hostCpuCores || s.hostCpuCores || 8;
+  const bucketTag = metrics.bucketSec ? (metrics.bucketSec + 's桶 · ' + metrics.history.length + '点') : (metrics.history.length + '点');
+  const llmArr = Array.isArray(metrics.llmThroughput) ? metrics.llmThroughput : [];
+  const latestLlm = llmArr[llmArr.length - 1];
 
-  $('svgCpu').innerHTML = renderSvgChart(metrics.history, [
-    { label: 'CPU %', color: '#3b82f6', get: (p) => p.hostCpuPct },
-    { label: 'Load×25', color: '#f59e0b', get: (p) => p.load1m * 25 },
-  ], 100);
-  $('svgMem').innerHTML = renderSvgChart(metrics.history, [
-    { label: '内存 %', color: '#10b981', get: (p) => p.memPct },
-    { label: 'RSS/10MB', color: '#a855f7', get: (p) => p.nodeRssMb / 10 },
-  ], 100);
-  $('svgLoop').innerHTML = renderSvgChart(metrics.history, [
-    { label: 'EL p99 (ms)', color: '#ef4444', get: (p) => p.eventLoopP99Ms },
-    { label: 'WS', color: '#38bdf8', get: (p) => p.activeWs },
-    { label: 'Agent', color: '#c084fc', get: (p) => p.activeAgents },
-  ]);
+  $('bizChartMeta').textContent = latest ? ('Cordis ' + (latest.cordisInstances ?? latest.activeUsers ?? 0) + ' · Sess ' + (latest.activeSessions ?? latest.activeAgents ?? 0) + ' · WS ' + latest.activeWs) : '-';
+  $('cpuChartMeta').textContent = latest ? ('峰值 ' + latest.hostCpuPct + '% · Load 1m: ' + latest.load1m + '/' + hostCores + '核 (' + bucketTag + ')') : bucketTag;
+  $('memChartMeta').textContent = latest ? ('RAM ' + latest.memPct + '% · Worker总 ' + (latest.workerRssTotalMb ?? latest.nodeRssMb) + 'MB / 峰 ' + (latest.workerRssMaxMb ?? latest.nodeRssMb) + 'MB') : '-';
+  $('loopChartMeta').textContent = latest ? ('EL p99 ' + latest.eventLoopP99Ms + 'ms · Worker ' + (latest.workerCount ?? s.sharedWorkers) + '台') : '-';
+  $('sbxChartMeta').textContent = latest ? ('Run ' + (latest.sandboxRunning ?? 0) + '/' + (sbxCap || '-') + ' · Q ' + (latest.sandboxQueued ?? 0) + ' · W95 ' + sbxW95 + 'ms') : '-';
+  $('llmChartMeta').textContent = latestLlm
+    ? (latestLlm.requestsPerMin + ' req/m · ' + latestLlm.kTokensPerMin + ' Ktok/m · PG ' + (latest ? latest.pgActiveConns + '/' + latest.pgTotalConns : '-'))
+    : ('PG 连接 ' + (latest ? (latest.pgActiveConns + '/' + latest.pgTotalConns) : '-') + ' · 503:' + gwShed + ' 429:' + gw429);
 
-  // Row 3 Left: Compact Cluster Node Fleet
+  lastChartPayload = {
+    history: metrics.history,
+    llmThroughput: llmArr,
+    hostCpuCores: hostCores,
+    sbxSlotCap: sbxCap,
+    scaleUpElP99Ms: auto && auto.config ? auto.config.workerScaleUpElP99Ms : 80,
+  };
+  renderAllCharts(lastChartPayload);
+
+  // Row 3 Left: Compact Cluster Node Fleet (tight layout so Drain button never clips!)
   $('clusterNodeMeta').textContent = 'CP: ' + cluster.controlPlaneNodeId + ' · Redis ' + s.redisLatencyMs + 'ms';
   $('nodesTbody').innerHTML = cluster.nodes.map((n) => {
     const canDrain = n.nodeRole === 'worker' || n.nodeRole === 'sandbox';
@@ -653,7 +908,7 @@ async function loadCockpit() {
     const cpuPct = Math.min(100, Math.max(0, Number(n.cpuPct) || 0));
     const memPct = Math.min(100, Math.max(0, Number(n.memPct) || 0));
     return '<tr>' +
-      '<td class="mono"><strong>'+esc(n.nodeId)+'</strong> <span style="color:var(--dim)">'+esc(n.endpointUrl.replace(/^https?:\\/\\//,''))+'</span></td>' +
+      '<td class="mono"><strong>'+esc(n.nodeId)+'</strong><span class="node-sub">'+esc(n.endpointUrl.replace(/^https?:\\/\\//,''))+'</span></td>' +
       '<td><span class="pill info">'+esc(n.nodeRole)+'</span></td>' +
       '<td>'+statusBadge(n.status, n.healthy)+'</td>' +
       '<td><div class="meter"><span class="mono">'+cpuPct+'%</span><div class="bar-bg"><div class="bar-fill '+barCls(cpuPct)+'" style="width:'+cpuPct+'%"></div></div></div></td>' +
@@ -666,7 +921,7 @@ async function loadCockpit() {
   }).join('');
   if (auto) {
     const regCls = auto.regime === 'contention' ? 'crit' : (auto.regime === 'balanced' ? 'ok' : 'warn');
-    const lastAct = auto.recentActions && auto.recentActions[0] ? (auto.recentActions[0].action + ': ' + auto.recentActions[0].detail.slice(0, 60)) : '平稳运行';
+    const lastAct = auto.recentActions && auto.recentActions[0] ? (auto.recentActions[0].action + ': ' + auto.recentActions[0].detail.slice(0, 56)) : '平稳运行';
     $('vipSlotNote').innerHTML =
       '<span class="row">' +
         '<strong>双向弹性协调器</strong>' +
@@ -684,25 +939,46 @@ async function loadCockpit() {
     $('vipSlotNote').innerHTML = '<span><strong>VIP 独享容器槽位 (Layer 2B)</strong>：'+esc(cluster.vipPoolSlot.reservedCapacity)+'</span><span class="mono">支持动态注册发现</span>';
   }
 
-  // Row 3 Right: Inline Probes + Sticky Routes
+  // Row 3 Right: Active Users Summary + Inline Connectivity Probes + Live Active Users List
+  $('activeUserKpis').innerHTML = [
+    { lbl: '对话执行中', val: uSum.runningTurnUsers + ' 人', sub: uSum.totalActiveTurns + ' 活跃 Turn', cls: uSum.runningTurnUsers > 0 ? 'live' : '' },
+    { lbl: '在线 WS 用户', val: uSum.onlineWsUsers + ' 人', sub: uSum.totalActiveWs + ' 条连接', cls: uSum.onlineWsUsers > 0 ? 'info' : '' },
+    { lbl: '粘性路由绑定', val: uSum.boundUsers + ' 人', sub: '已分配 Worker 槽位', cls: '' },
+    { lbl: '总注册账号', val: uSum.totalRegistered + ' 人', sub: '今日新增 +' + t.newUsers, cls: '' },
+  ].map((item) =>
+    '<div class="user-kpi">' +
+      '<div class="user-kpi-lbl">'+esc(item.lbl)+'</div>' +
+      '<div class="user-kpi-val '+item.cls+'">'+esc(item.val)+'</div>' +
+      '<div class="user-kpi-sub">'+esc(item.sub)+'</div>' +
+    '</div>'
+  ).join('');
+
   const probeChips = [
     ...conn.infrastructure.map((x) =>
-      '<span class="probe-chip '+(x.ok?'ok':'fail')+'"><strong>'+esc(x.name)+'</strong> '+(x.ok?'<span style="color:#34d399">✓ '+x.latencyMs+'ms</span>':'<span style="color:#fb7185">✗ FAIL</span>')+'</span>'
+      '<span class="probe-chip '+(x.ok?'ok':'fail')+'"><strong>'+esc(x.name.replace(/\\s*\\([^)]*\\)/,''))+'</strong> '+(x.ok?'<span class="c-ok">✓ '+x.latencyMs+'ms</span>':'<span class="c-crit">✗ FAIL</span>')+'</span>'
     ),
     ...conn.nodes.map((n) =>
-      '<span class="probe-chip '+(n.ok?'ok':'fail')+' mono">'+esc(n.nodeId)+' '+(n.ok?'<span style="color:#34d399">'+n.latencyMs+'ms</span>':'<span style="color:#fb7185">ERR</span>')+'</span>'
+      '<span class="probe-chip '+(n.ok?'ok':'fail')+' mono">'+esc(n.nodeId)+' '+(n.ok?'<span class="c-ok">'+n.latencyMs+'ms</span>':'<span class="c-crit">ERR</span>')+'</span>'
     ),
   ];
   $('probeStrip').innerHTML = probeChips.join('');
-  $('routeCountMeta').textContent = '粘性路由 ' + conn.stickyRoutes.length + ' 条';
-  $('routesTbody').innerHTML = conn.stickyRoutes.length === 0
-    ? '<tr><td colspan="4" style="text-align:center;color:var(--muted);padding:14px">暂无活跃粘性路由</td></tr>'
-    : conn.stickyRoutes.map((r) => '<tr>' +
-        '<td><strong>'+esc(r.username||r.userId)+'</strong></td>' +
-        '<td><span class="pill ok">'+esc(r.nodeId)+'</span></td>' +
-        '<td class="mono" style="color:var(--muted)">'+fmtTime(r.lastSeenAt)+'</td>' +
-        '<td class="row"><button class="btn xs warn" onclick="routeAction(\\''+esc(r.userId)+'\\',\\'reroute\\')">切机</button><button class="btn xs danger" onclick="routeAction(\\''+esc(r.userId)+'\\',\\'kick\\')">踢人</button></td>' +
-      '</tr>').join('');
+
+  lastActiveUsers = Array.isArray(conn.activeUsers)
+    ? conn.activeUsers
+    : conn.stickyRoutes.map((r) => ({
+        userId: r.userId,
+        username: r.username || r.userId,
+        displayName: r.username || r.userId,
+        role: 'user',
+        nodeId: r.nodeId,
+        wsCount: 0,
+        activeTurns: 0,
+        idleSec: null,
+        status: 'idle',
+        lastSeenAt: r.lastSeenAt,
+      }));
+  $('routeCountMeta').textContent = '在线 ' + uSum.onlineWsUsers + ' / 绑定 ' + lastActiveUsers.length;
+  renderActiveUsersTable();
 
   // Row 4 Left: Sandbox Pool Nodes Strip + Live Executions
   $('sbxNodeStrip').innerHTML = sbx.nodes.length === 0
@@ -713,7 +989,7 @@ async function loadCockpit() {
         return '<span class="probe-chip '+(n.healthy?'ok':'fail')+'">' +
           '<strong class="mono">'+esc(n.nodeId)+'</strong> ' +
           statusBadge(n.status, n.healthy) + ' ' +
-          (n.metadata && n.metadata.bwrapAvailable ? '<span style="color:#34d399">bwrap✓</span>' : '<span style="color:#fbbf24">bwrap?</span>') +
+          (n.metadata && n.metadata.bwrapAvailable ? '<span class="c-ok">bwrap✓</span>' : '<span class="c-warn">bwrap?</span>') +
           ' <span class="mono">Run '+n.activeSandboxes+'/'+esc(lim)+' · Q '+n.sandboxQueued+esc(w95)+'</span>' +
         '</span>';
       }).join('');
@@ -734,8 +1010,8 @@ async function loadCockpit() {
   $('invAttMeta').textContent = '附件: ' + inv.attachments.driver + ' (' + inv.attachments.totalCount + ' 项) · PG ' + t.pgDbSizeMb + 'MB';
   $('invTbody').innerHTML = inv.history.slice().reverse().map((r) => '<tr>' +
     '<td class="mono">'+esc(r.day.slice(5))+'</td>' +
-    '<td class="mono">'+r.totalUsers+'<span style="color:#34d399">(+'+r.newUsers+')</span></td>' +
-    '<td class="mono">'+r.totalSessions+'<span style="color:#60a5fa">(+'+r.newSessions+')</span></td>' +
+    '<td class="mono">'+r.totalUsers+'<span class="c-ok">(+'+r.newUsers+')</span></td>' +
+    '<td class="mono">'+r.totalSessions+'<span class="c-info">(+'+r.newSessions+')</span></td>' +
     '<td class="mono">'+fmtCompactNum(r.totalEvents)+'<span style="color:var(--muted)">(+'+r.newEvents+')</span></td>' +
     '<td class="mono">'+fmtCompactNum(r.dailyTokens)+'/'+r.dailyRequests+'</td>' +
     '<td class="mono">'+r.pgDbSizeMb+'M/'+r.workspacesMb+'M</td>' +
@@ -874,6 +1150,15 @@ async function refreshActive() {
   }
 }
 
+syncThemeBtn();
+$('btnThemeToggle').addEventListener('click', () => {
+  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem('dsh_ops_theme', next); } catch {}
+  syncThemeBtn();
+  if (lastChartPayload) renderAllCharts(lastChartPayload);
+});
+
 document.querySelectorAll('[data-tab]').forEach((btn) => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('[data-tab]').forEach((b) => b.classList.remove('active'));
@@ -894,6 +1179,16 @@ document.querySelectorAll('[data-range]').forEach((btn) => {
     void loadCockpit();
   });
 });
+
+document.querySelectorAll('[data-ufilter]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('[data-ufilter]').forEach((b) => b.classList.remove('active'));
+    btn.classList.add('active');
+    userFilter = btn.dataset.ufilter;
+    renderActiveUsersTable();
+  });
+});
+
 $('monNodeSelect').addEventListener('change', (e) => { monNodeId = e.target.value; void loadCockpit(); });
 $('btnSampleNow').addEventListener('click', async () => {
   try {

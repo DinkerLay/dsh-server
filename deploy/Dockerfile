@@ -3,13 +3,18 @@ FROM node:24-bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bubblewrap \
     ca-certificates \
+    cmake \
     curl \
+    g++ \
     gcc \
     gdb \
     git \
     jq \
     libc6-dev \
+    make \
+    python-is-python3 \
     python3 \
+    python3-cryptography \
     python3-numpy \
     python3-pip \
     python3-pytest \
