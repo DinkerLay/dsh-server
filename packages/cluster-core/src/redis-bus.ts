@@ -180,19 +180,43 @@ export class RedisClusterBus {
 
   /**
    * Pick the least-loaded healthy shared worker (or sandbox) node.
+   * When multiple nodes have equivalent load (e.g. fresh/idle pool), spreads evenly
+   * across candidates using `tieBreakKey` (or round-robin counter) instead of piling
+   * all users onto `worker-1`.
    */
-  pickLeastLoadedNode(nodes: readonly LiveNodeHeartbeat[], excludeNodeId?: string): LiveNodeHeartbeat | null {
-    const candidates = nodes.filter(
-      (n) => n.status === 'online' && n.tier === 'shared' && (!excludeNodeId || n.nodeId !== excludeNodeId),
-    )
+  private rrCounter = 0
+
+  pickLeastLoadedNode(
+    nodes: readonly LiveNodeHeartbeat[],
+    excludeNodeId?: string,
+    tieBreakKey?: string,
+  ): LiveNodeHeartbeat | null {
+    const candidates = nodes
+      .filter((n) => n.status === 'online' && n.tier === 'shared' && (!excludeNodeId || n.nodeId !== excludeNodeId))
+      .sort((a, b) => a.nodeId.localeCompare(b.nodeId))
     if (candidates.length === 0) return null
-    candidates.sort((a, b) => {
-      const scoreA = a.activeUsers * 12 + a.activeAgents * 25 + a.activeSandboxes * 20 + a.cpuPct
-      const scoreB = b.activeUsers * 12 + b.activeAgents * 25 + b.activeSandboxes * 20 + b.cpuPct
-      if (scoreA !== scoreB) return scoreA - scoreB
-      return a.nodeId.localeCompare(b.nodeId)
-    })
-    return candidates[0] ?? null
+
+    const scoreOf = (n: LiveNodeHeartbeat) =>
+      n.activeUsers * 12 + n.activeAgents * 25 + n.activeSandboxes * 20 + Math.floor(n.cpuPct / 15) * 5
+
+    let minScore = Infinity
+    for (const c of candidates) {
+      const s = scoreOf(c)
+      if (s < minScore) minScore = s
+    }
+    const tied = candidates.filter((c) => scoreOf(c) - minScore <= 5)
+    if (tied.length === 1) return tied[0] ?? null
+
+    if (tieBreakKey) {
+      let hash = 2166136261
+      for (let i = 0; i < tieBreakKey.length; i++) {
+        hash ^= tieBreakKey.charCodeAt(i)
+        hash = Math.imul(hash, 16777619)
+      }
+      return tied[Math.abs(hash) % tied.length] ?? tied[0] ?? null
+    }
+    const idx = this.rrCounter++ % tied.length
+    return tied[idx] ?? tied[0] ?? null
   }
 
   async getUserRoute(userId: string): Promise<StickyUserRoute | null> {
@@ -241,7 +265,7 @@ export class RedisClusterBus {
       expectedOldNode = existing.nodeId
     }
 
-    const chosen = this.pickLeastLoadedNode(workers, opts?.excludeNodeId)
+    const chosen = this.pickLeastLoadedNode(workers, opts?.excludeNodeId, userId)
     if (!chosen) return null
 
     const now = new Date().toISOString()

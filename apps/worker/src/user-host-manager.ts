@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import { createRequire } from 'node:module'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Context, FiberState } from '@deepseek-ai/cordis'
@@ -178,26 +179,13 @@ function buildSharedShellPatches(trustedHosts: string[], port: number): CordisPa
     disable('creation-recommendations'),
     disable('client-ui-creation-recommendations'),
     disable('llm-deepseek-account'),
-    disable('llm-deepseek'),
     disable('ui-settings-account'),
     disable('ui-account-notifications'),
     disable('ui-settings-models'),
-    disable('session-persistence-jsonl'),
-    disable('session-query-sqlite'),
-    disable('session-search-sqlite'),
-    disable('storage-json'),
-    disable('attachment-local'),
-    disable('fs-sandbox'),
-    disable('sandbox'),
-    disable('session-controller'),
-    disable('workspace-controller'),
-    disable('workspace-files'),
-    disable('terminal-controller'),
-    disable('job-controller'),
+    disable('remote-connection'),
     disable('schedule'),
     disable('mcp-manager'),
     disable('mcp-account'),
-    disable('directory-picker'),
     {
       id: 'ui-sidebar-browser',
       disabled: false,
@@ -357,10 +345,16 @@ export async function bootSharedShell(opts: {
   const appReady = createAppReady()
   let webServer!: ScopedWebServer
   let shellPeer: PeerScope | null = null
+  const shellScratchHome = path.join(os.tmpdir(), 'dsh-worker-shell-scratch')
+  await fsp.mkdir(shellScratchHome, { recursive: true })
 
   const patches = [...opts.runtime.basePatches, ...buildSharedShellPatches(opts.trustedHosts, opts.port)]
   const ctx = await boot('dsh-worker-shell', opts.runtime.rootConfig, patches, async (hostCtx) => {
-    hostCtx.provide('profileContext', opts.runtime.profileContext)
+    hostCtx.provide('profileContext', {
+      ...opts.runtime.profileContext,
+      home: shellScratchHome,
+      cwd: shellScratchHome,
+    })
     hostCtx.provide(DSH_LAUNCH_ENVIRONMENT_KEY, opts.runtime.environment)
     hostCtx.provide('pluginPackages', opts.runtime.pluginPackages)
     provideCmdline(hostCtx, {
