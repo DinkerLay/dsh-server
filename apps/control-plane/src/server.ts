@@ -25,6 +25,12 @@ import {
   type UserRecord,
 } from '@dsh-server/storage-pg'
 import { renderControlPlaneHtml, renderOpsLoginHtml } from './ui.js'
+import { DockerSocketNodeScaler, type ElasticNodeScaler } from './docker-scaler.js'
+import {
+  ClusterResourceCoordinator,
+  renderPrometheusMetrics,
+  type AutoscalerConfig,
+} from './resource-coordinator.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '../../..')
@@ -153,10 +159,12 @@ export interface ControlPlaneServerOptions {
   redisUrl: string
   dshHome: string
   usersRoot: string
+  scaler?: ElasticNodeScaler
+  autoscaleConfig?: Partial<AutoscalerConfig>
 }
 
 /**
- * Completely DSH-independent Control Plane Operations & Cluster Monitoring Server.
+ * Completely DSH-independent Control Plane Operations, Bidirectional Resource Coordinator & Cluster Monitoring Server.
  *
  * Zero `@deepseek-ai/dsh*` or Cordis runtime dependencies — stays 100% online and
  * accurately reports outages even when ALL Gateway & Worker containers are down.
@@ -171,6 +179,14 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
   const clusterRepo = new PgClusterRepository(pool)
   const attachmentRepo = new PgAttachmentRepository(pool)
   const bus = new RedisClusterBus(opts.redisUrl)
+  const scaler: ElasticNodeScaler = opts.scaler ?? new DockerSocketNodeScaler()
+  const coordinator = new ClusterResourceCoordinator({
+    bus,
+    store,
+    scaler,
+    controlPlaneNodeId: opts.nodeId,
+    initialConfig: opts.autoscaleConfig,
+  })
 
   const nodeStatus: ClusterNodeStatus = 'online'
 
@@ -271,6 +287,18 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
             redis: redisProbe,
             uptimeSec: Math.round(process.uptime()),
           })
+          return
+        }
+
+        // Standard Prometheus exposition endpoint for K8s HPA / GCP MIG / Grafana scrapers
+        if (pathname === '/metrics' && method === 'GET') {
+          const [liveNodes, autoStatus] = await Promise.all([bus.listLiveNodes(), coordinator.getStatus()])
+          const body = renderPrometheusMetrics(liveNodes, autoStatus)
+          res.writeHead(200, {
+            'content-type': 'text/plain; version=0.0.4; charset=utf-8',
+            'cache-control': 'no-store',
+          })
+          res.end(body)
           return
         }
 
@@ -727,6 +755,57 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
             return
           }
 
+          // (g) Bidirectional Elastic Resource Coordinator API (`/api/ops/autoscale*`)
+          if (sub === 'autoscale' && method === 'GET') {
+            const status = await coordinator.getStatus()
+            sendJson(res, 200, status)
+            return
+          }
+          if (sub === 'autoscale' && method === 'PATCH') {
+            const patch = await readJsonBody<Partial<AutoscalerConfig>>(req)
+            const updated = coordinator.updateConfig(patch)
+            await store.recordAudit({
+              actorUserId: admin.user.id,
+              action: 'autoscale.config.update',
+              targetType: 'cluster',
+              targetId: opts.nodeId,
+              details: patch as Record<string, unknown>,
+            })
+            sendJson(res, 200, { ok: true, config: updated })
+            return
+          }
+          if (sub === 'autoscale/tick' && method === 'POST') {
+            const decision = await coordinator.tickOnce()
+            sendJson(res, 200, { ok: true, decision })
+            return
+          }
+          if (sub === 'autoscale/workers/scale' && method === 'POST') {
+            const body = await readJsonBody<{ action?: 'up' | 'down'; nodeId?: string }>(req)
+            if (body.action !== 'up' && body.action !== 'down') {
+              sendJson(res, 400, { error: 'action must be "up" or "down"' })
+              return
+            }
+            const result = await coordinator.manualScaleWorker(body.action, body.nodeId, `admin:${admin.user.username}`)
+            sendJson(res, result.ok ? 200 : 400, result)
+            return
+          }
+          if (sub === 'autoscale/sandbox-limits' && method === 'POST') {
+            const body = await readJsonBody<{
+              sandboxNodeId?: string
+              maxConcurrentGlobal?: number
+              maxConcurrentPerUser?: number
+              reason?: string
+            }>(req)
+            await coordinator.applySandboxLimits({
+              sandboxNodeId: body.sandboxNodeId,
+              maxConcurrentGlobal: body.maxConcurrentGlobal,
+              maxConcurrentPerUser: body.maxConcurrentPerUser,
+              reason: body.reason ?? `admin:${admin.user.username}`,
+            })
+            sendJson(res, 200, { ok: true })
+            return
+          }
+
           sendJson(res, 404, { error: `Unknown Control Plane endpoint: /api/ops/${sub}` })
           return
         }
@@ -761,8 +840,10 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
     server.listen(opts.port, opts.host, () => resolve())
   })
   await reporter.start()
+  await coordinator.start()
 
   const close = async () => {
+    coordinator.stop()
     await reporter.stop()
     await new Promise<void>((resolve) => {
       server.close(() => resolve())
@@ -772,7 +853,7 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
     await pool.end()
   }
 
-  return { server, close, pool, bus, store, clusterRepo }
+  return { server, close, pool, bus, store, clusterRepo, coordinator }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

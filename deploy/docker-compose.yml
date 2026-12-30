@@ -1,16 +1,16 @@
-# DSH Server v2 Horizontally Scalable Multi-Container Cluster Topology
+# DSH Server v2 Horizontally Scalable Elastic Multi-Container Cluster Topology
 #
-# Canonical single-source deployment manifest (8 containers total — fits comfortably
-# in ~1.0–1.3 GB base RAM on a 2c/8g VM, and scales horizontally by adding worker-N
-# or sandbox-N containers on any host):
-#   1. postgres       — PostgreSQL 16 primary store (users, sessions + owner_fence, storage_kv, attachments, metrics)
-#   2. redis          — Redis 7 dynamic sticky router, heartbeats, sandbox registry & control Pub/Sub bus
-#   3. sandbox-1      — Independent allowlist-bwrap Sandbox Runner container (ONLY container with bwrap privileges)
-#   4. worker-1       — Shared-Pool Worker Node 1 (TENANCY_MODE=multi, Per-User Cordis + ScopedWebServer, zero bwrap privs)
-#   5. worker-2       — Shared-Pool Worker Node 2 (TENANCY_MODE=multi, live sticky routing + automatic failover)
-#   6. gateway        — Stateless Layer-1 Auth & Dynamic Sticky Routing Gateway (HTTP streaming + raw TCP WS tunnel)
-#   7. control-plane  — Completely DSH-independent Ops & Cluster Monitoring Console (/ops)
-#   8. caddy          — TLS edge reverse proxy routing /ops -> control-plane and /* -> gateway
+# Canonical single-source deployment manifest (9-container HA baseline on 8C16G +
+# elastic worker-3..worker-5 managed dynamically by Control Plane via Docker socket):
+#   1. postgres       — PostgreSQL 16 primary store (cpu_shares: 2048 protected base)
+#   2. redis          — Redis 7 dynamic sticky router, heartbeats, sandbox registry & control Pub/Sub bus (cpu_shares: 2048)
+#   3. sandbox-1      — HA Allowlist-bwrap Sandbox Runner 1 (mem_limit: 6g, dynamic 3~12 slots)
+#   4. sandbox-2      — HA Allowlist-bwrap Sandbox Runner 2 (mem_limit: 6g, dynamic 3~12 slots, zero-downtime failover)
+#   5. worker-1       — Protected Base Shared Worker 1 (Per-User Cordis + ScopedWebServer, zero bwrap privs, mem_limit: 2g)
+#   6. worker-2       — Protected Base Shared Worker 2 (live sticky routing + failover target, mem_limit: 2g)
+#   7. gateway        — Stateless Layer-1 Auth, Sticky Router & Overload Shedding Gateway (cpu_shares: 2048)
+#   8. control-plane  — DSH-independent Ops Console (/ops), Bidirectional Resource Coordinator & Prometheus /metrics (cpu_shares: 2048)
+#   9. caddy          — TLS edge reverse proxy routing /ops -> control-plane and /* -> gateway (cpu_shares: 2048)
 
 x-dsh-common-env: &dsh-common-env
   NODE_ENV: production
@@ -22,8 +22,8 @@ x-dsh-common-env: &dsh-common-env
   DSH_SERVER_KEY_ENCRYPTION_SECRET: ${DSH_SERVER_KEY_ENCRYPTION_SECRET:?Set DSH_SERVER_KEY_ENCRYPTION_SECRET in .env}
   DSH_SERVER_TRUSTED_HOSTS: ${DSH_SERVER_TRUSTED_HOSTS:-localhost,127.0.0.1}
   DSH_SERVER_ALLOW_OPEN_SIGNUP: ${DSH_SERVER_ALLOW_OPEN_SIGNUP:-false}
-  DSH_GLOBAL_MAX_ACTIVE_AGENTS: ${DSH_GLOBAL_MAX_ACTIVE_AGENTS:-48}
-  DSH_GLOBAL_MAX_WS_CONNECTIONS: ${DSH_GLOBAL_MAX_WS_CONNECTIONS:-300}
+  DSH_GLOBAL_MAX_ACTIVE_AGENTS: ${DSH_GLOBAL_MAX_ACTIVE_AGENTS:-120}
+  DSH_GLOBAL_MAX_WS_CONNECTIONS: ${DSH_GLOBAL_MAX_WS_CONNECTIONS:-600}
   DSH_DEFAULT_MAX_ACTIVE_SESSIONS: ${DSH_DEFAULT_MAX_ACTIVE_SESSIONS:-2}
   DSH_DEFAULT_MAX_SUBAGENTS_PER_TREE: ${DSH_DEFAULT_MAX_SUBAGENTS_PER_TREE:-3}
   DSH_DEFAULT_MAX_TOTAL_AGENTS_PER_USER: ${DSH_DEFAULT_MAX_TOTAL_AGENTS_PER_USER:-4}
@@ -33,6 +33,7 @@ services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    cpu_shares: 2048
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-dsh}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
@@ -62,6 +63,7 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    cpu_shares: 2048
     command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "volatile-lru"]
     volumes:
       - redis_data:/data
@@ -71,8 +73,7 @@ services:
       timeout: 3s
       retries: 10
 
-  # Independent Sandbox Execution Pool Node (expand horizontally by adding sandbox-2, sandbox-N;
-  # Workers discover and load-balance across ALL online sandbox nodes dynamically via Redis!)
+  # Independent HA Sandbox Execution Pool Node 1 (dynamic 3~12 slots via Control Plane coordinator)
   sandbox-1:
     build:
       context: ..
@@ -80,6 +81,8 @@ services:
     image: dsh-server:v2
     restart: unless-stopped
     command: ["node", "apps/sandbox-runner/dist/server.js"]
+    cpu_shares: 1024
+    mem_limit: 6g
     depends_on:
       postgres:
         condition: service_healthy
@@ -114,7 +117,50 @@ services:
       timeout: 4s
       retries: 6
 
-  # Scalable Shared-Pool Worker Node 1 (Per-User Cordis + ScopedWebServer, ZERO bwrap privileges!)
+  # Independent HA Sandbox Execution Pool Node 2 (zero-downtime failover + parallel multi-core bwrap execution)
+  sandbox-2:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: dsh-server:v2
+    restart: unless-stopped
+    command: ["node", "apps/sandbox-runner/dist/server.js"]
+    cpu_shares: 1024
+    mem_limit: 6g
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    security_opt:
+      - apparmor=unconfined
+      - seccomp=unconfined
+      - systempaths=unconfined
+    cap_add:
+      - SYS_ADMIN
+      - NET_ADMIN
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    environment:
+      <<: *dsh-common-env
+      DSH_NODE_ID: sandbox-2
+      SANDBOX_RUNNER_HOST: 0.0.0.0
+      SANDBOX_RUNNER_PORT: 4101
+      DSH_NODE_ENDPOINT_URL: http://sandbox-2:4101
+      DSH_SANDBOX_MAX_CONCURRENT_EXEC: ${DSH_SANDBOX_MAX_CONCURRENT_EXEC:-6}
+      DSH_SANDBOX_MAX_CONCURRENT_PER_USER: ${DSH_SANDBOX_MAX_CONCURRENT_PER_USER:-3}
+      NODE_OPTIONS: "--max-old-space-size=512"
+    volumes:
+      - dsh_data:/var/lib/dsh-server
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4101/health >/dev/null"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+
+  # Protected Base Shared-Pool Worker Node 1 (Per-User Cordis + ScopedWebServer, ZERO bwrap privileges!)
   worker-1:
     build:
       context: ..
@@ -122,12 +168,16 @@ services:
     image: dsh-server:v2
     restart: unless-stopped
     command: ["node", "apps/worker/dist/server.js"]
+    cpu_shares: 1024
+    mem_limit: 2g
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
       sandbox-1:
+        condition: service_healthy
+      sandbox-2:
         condition: service_healthy
     environment:
       <<: *dsh-common-env
@@ -147,7 +197,7 @@ services:
       timeout: 5s
       retries: 10
 
-  # Scalable Shared-Pool Worker Node 2 (live sticky routing + automatic failover target!)
+  # Protected Base Shared-Pool Worker Node 2 (live sticky routing + automatic failover target!)
   worker-2:
     build:
       context: ..
@@ -155,12 +205,16 @@ services:
     image: dsh-server:v2
     restart: unless-stopped
     command: ["node", "apps/worker/dist/server.js"]
+    cpu_shares: 1024
+    mem_limit: 2g
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
       sandbox-1:
+        condition: service_healthy
+      sandbox-2:
         condition: service_healthy
       worker-1:
         condition: service_healthy
@@ -182,7 +236,7 @@ services:
       timeout: 5s
       retries: 10
 
-  # Stateless Layer-1 Auth & Dynamic Sticky Routing Gateway
+  # Stateless Layer-1 Auth, Dynamic Sticky Routing & Overload Protection Gateway
   gateway:
     build:
       context: ..
@@ -190,6 +244,7 @@ services:
     image: dsh-server:v2
     restart: unless-stopped
     command: ["node", "apps/gateway/dist/server.js"]
+    cpu_shares: 2048
     depends_on:
       postgres:
         condition: service_healthy
@@ -215,7 +270,7 @@ services:
       timeout: 4s
       retries: 6
 
-  # Completely DSH-Independent Cluster Control Plane & Monitoring Console (/ops)
+  # Completely DSH-Independent Cluster Control Plane, Bidirectional Resource Coordinator & /metrics
   control-plane:
     build:
       context: ..
@@ -223,6 +278,7 @@ services:
     image: dsh-server:v2
     restart: unless-stopped
     command: ["node", "apps/control-plane/dist/server.js"]
+    cpu_shares: 2048
     depends_on:
       postgres:
         condition: service_healthy
@@ -236,9 +292,16 @@ services:
       CONTROL_PLANE_HOST: 0.0.0.0
       CONTROL_PLANE_PORT: 3090
       DSH_NODE_ENDPOINT_URL: http://control-plane:3090
+      DSH_AUTOSCALE_ENABLED: ${DSH_AUTOSCALE_ENABLED:-true}
+      DSH_AUTOSCALE_MIN_WORKERS: ${DSH_AUTOSCALE_MIN_WORKERS:-2}
+      DSH_AUTOSCALE_MAX_WORKERS: ${DSH_AUTOSCALE_MAX_WORKERS:-5}
+      DSH_AUTOSCALE_SBX_MIN_SLOTS: ${DSH_AUTOSCALE_SBX_MIN_SLOTS:-3}
+      DSH_AUTOSCALE_SBX_BASE_SLOTS: ${DSH_AUTOSCALE_SBX_BASE_SLOTS:-6}
+      DSH_AUTOSCALE_SBX_MAX_SLOTS: ${DSH_AUTOSCALE_SBX_MAX_SLOTS:-12}
       NODE_OPTIONS: "--max-old-space-size=512"
     volumes:
       - dsh_data:/var/lib/dsh-server
+      - /var/run/docker.sock:/var/run/docker.sock
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3090/health >/dev/null"]
       interval: 10s
@@ -249,6 +312,7 @@ services:
     image: caddy:2-alpine
     profiles: ["tls"]
     restart: unless-stopped
+    cpu_shares: 2048
     depends_on:
       - gateway
       - control-plane

@@ -54,8 +54,8 @@
 ### Block 0：`Contract-Change:` 契约先锁与改前必败基线
 - **改动范围**：`packages/cluster-core/src/redis-bus.ts`、`packages/quota/src/index.ts`、新增契约/不变量回归测试。
 - **必删旧假设清单**：
-  - [ ] 删除 `SandboxExecutionQueue` 构造后限额不可变的静态假设（新增唯一 `updateLimits()` 并立即触发 `drain()`）；
-  - [ ] 删除 `pickLeastLoadedNode()` 忽略 Worker `eventLoopP99Ms` 及忽略 Sandbox `sandboxQueued`/槽位利用率的单一粗算公式。
+  - [x] 删除 `SandboxExecutionQueue` 构造后限额不可变的静态假设（新增唯一 `updateLimits()` 并立即触发 `drain()`）；
+  - [x] 删除 `pickLeastLoadedNode()` 忽略 Worker `eventLoopP99Ms` 及忽略 Sandbox `sandboxQueued`/槽位利用率的单一粗算公式。
 - **行为验收**：
   - `SandboxExecutionQueue.updateLimits()` 调高并发上限后，正在排队等待的 `acquire()` 必须立即放行；
   - `pickLeastLoadedNode()` 必选低 `elP99` Worker、必选无排队/低占用 Sandbox。
@@ -63,9 +63,9 @@
 ### Block 1：数据面动态响应（Sandbox + Worker + Gateway + Bench 辅助模型隔离）
 - **改动范围**：`apps/sandbox-runner/src/server.ts`、`apps/worker/src/{user-host-manager.ts,internal-routes.ts,server.ts}`、`apps/gateway/src/server.ts`、`packages/server-plugin/src/llm-byok-bridge.ts`。
 - **必删旧结构/旧假设清单**：
-  - [ ] 删除 `sandbox-runner` 中 `const maxConcurrentGlobal / maxConcurrentPerUser` 不可运行时调节的静态常量；
-  - [ ] 删除 `UserHostManager` 中 `readonly maxConcurrentBoots` 静态限制及 `drainAll()` 对 `activeTurns===0 && wsCount>0` 零宽限即刻掐断的旧逻辑；
-  - [ ] 删除 Bench 模式下 `auxiliaryAutomatic` 未绑定 Mock LLM 导致外泄真实 `deepseek-flash` 调用的隐式 fallback。
+  - [x] 删除 `sandbox-runner` 中 `const maxConcurrentGlobal / maxConcurrentPerUser` 不可运行时调节的静态常量；
+  - [x] 删除 `UserHostManager` 中 `readonly maxConcurrentBoots` 静态限制及 `drainAll()` 对 `activeTurns===0 && wsCount>0` 零宽限即刻掐断的旧逻辑；
+  - [x] 删除 Bench 模式下 `auxiliaryAutomatic` 未绑定 Mock LLM 导致外泄真实 `deepseek-flash` 调用的隐式 fallback。
 - **行为验收（全走真实 HTTP / WS / Redis 闭环，禁源码文本断言 C2）**：
   - Sandbox 收到 `set_sandbox_limits`（Redis 或 `POST /internal/limits`）立即更新限额、释放队列并在心跳上报 `queueWaitP95Ms`；
   - Worker `softRebalanceIdle()` 仅驱逐 `activeTurns === 0` 用户，绝不中断正在进行中的 turn；`set_worker_boot_limit` 立即生效；
@@ -75,8 +75,8 @@
 ### Block 2：控制面双向资源协调器、Docker 弹性扩缩容与 `/ops` + `/metrics`
 - **改动范围**：新增 `apps/control-plane/src/{docker-scaler.ts,resource-coordinator.ts}`；更新 `apps/control-plane/src/{server.ts,ui.ts}`、`deploy/docker-compose.yml`。
 - **必删旧结构/旧假设清单**：
-  - [ ] 删除 `deploy/docker-compose.yml` 中“单 Sandbox（`sandbox-1`）无高可用、业务与数据库无 CPU 权重区分”的旧拓扑，升级为 **1 Gateway + 2~5 Elastic Worker + 2 HA Sandbox + 底座高权重（`cpu_shares: 2048`）+ Sandbox 6G 内存硬顶**；
-  - [ ] 删除 Control-Plane 仅做被动展示、无法动态拧水龙头/扩缩容/暴露 Prometheus `/metrics` 的旧局限。
+  - [x] 删除 `deploy/docker-compose.yml` 中“单 Sandbox（`sandbox-1`）无高可用、业务与数据库无 CPU 权重区分”的旧拓扑，升级为 **1 Gateway + 2~5 Elastic Worker + 2 HA Sandbox + 底座高权重（`cpu_shares: 2048`）+ Sandbox 6G 内存硬顶**；
+  - [x] 删除 Control-Plane 仅做被动展示、无法动态拧水龙头/扩缩容/暴露 Prometheus `/metrics` 的旧局限。
 - **行为验收**：
   - 纯函数 `evaluateResourcePolicy()` 完整覆盖 4 种工况 + 防误扩守卫（纯 Sandbox 高 CPU 绝不扩 Worker）+ 冷却防抖；
   - 真实 Control-Plane 提供 `GET/PATCH/POST /api/ops/autoscale*` 与标准 Prometheus `GET /metrics`；

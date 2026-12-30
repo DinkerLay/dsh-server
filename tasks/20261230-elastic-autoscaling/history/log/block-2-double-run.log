@@ -1,0 +1,366 @@
+=== BLOCK 2 PRE-CHANGE (BASELINE fd00f6e) FAIL-FIRST RUN ===
+Wed Dec 30 05:42:01 PM UTC 2026
+fd00f6e
+npm notice run dsh-server-root@2.0.0 npx
+npm notice run 'vitest' run tests/elastic-controlplane.test.ts
+
+ RUN  v3.2.7 /home/antigravity/DinkerLay/dsh-server
+
+ ❯ tests/elastic-controlplane.test.ts (3 tests | 3 failed) 402ms
+   × Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scaler & Prometheus /metrics > 1. evaluateResourcePolicy enforces INV-3 (no false Worker scale on Sandbox CPU) and all 4 bidirectional regimes (INV-4) 18ms
+     → Cannot find module '../apps/control-plane/src/resource-coordinator.js' imported from '/home/antigravity/DinkerLay/dsh-server/tests/elastic-controlplane.test.ts'
+   × Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scaler & Prometheus /metrics > 2. DockerSocketNodeScaler enforces INV-2 (refuses deleting base worker-1/worker-2 or unlabeled containers) and degrades gracefully when socket is missing (INV-8) 4ms
+     → Cannot find module '../apps/control-plane/src/docker-scaler.js' imported from '/home/antigravity/DinkerLay/dsh-server/tests/elastic-controlplane.test.ts'
+   × Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scaler & Prometheus /metrics > 3. Control Plane exposes Prometheus GET /metrics and Admin /api/ops/autoscale* CRUD & manual controls 188ms
+     → expected '<!doctype html>\n<html lang="zh-CN">\…' to contain 'dsh_sandbox_running'
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 3 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  tests/elastic-controlplane.test.ts > Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scaler & Prometheus /metrics > 1. evaluateResourcePolicy enforces INV-3 (no false Worker scale on Sandbox CPU) and all 4 bidirectional regimes (INV-4)
+Error: Cannot find module '../apps/control-plane/src/resource-coordinator.js' imported from '/home/antigravity/DinkerLay/dsh-server/tests/elastic-controlplane.test.ts'
+ ❯ tests/elastic-controlplane.test.ts:95:18
+     93| 
+     94|   it('1. evaluateResourcePolicy enforces INV-3 (no false Worker scale …
+     95|     const mod = (await import('../apps/control-plane/src/resource-coor…
+       |                  ^
+     96|       DEFAULT_AUTOSCALE_CONFIG: Record<string, unknown>
+     97|       createInitialPolicyState: () => Record<string, unknown>
+
+Caused by: Error: Failed to load url ../apps/control-plane/src/resource-coordinator.js (resolved id: ../apps/control-plane/src/resource-coordinator.js) in /home/antigravity/DinkerLay/dsh-server/tests/elastic-controlplane.test.ts. Does the file exist?
+ ❯ loadAndTransform node_modules/.pnpm/vite@7.3.8_@types+node@24.19.5_tsx@4.23.16_yaml@2.9.1/node_modules/vite/dist/node/chunks/config.js:22907:33
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/3]⎯
+
+ FAIL  tests/elastic-controlplane.test.ts > Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scaler & Prometheus /metrics > 2. DockerSocketNodeScaler enforces INV-2 (refuses deleting base worker-1/worker-2 or unlabeled containers) and degrades gracefully when socket is missing (INV-8)
+Error: Cannot find module '../apps/control-plane/src/docker-scaler.js' imported from '/home/antigravity/DinkerLay/dsh-server/tests/elastic-controlplane.test.ts'
+ ❯ tests/elastic-controlplane.test.ts:252:18
+    250| 
+    251|   it('2. DockerSocketNodeScaler enforces INV-2 (refuses deleting base …
+    252|     const mod = (await import('../apps/control-plane/src/docker-scaler…
+       |                  ^
+    253|       DockerSocketNodeScaler: new (opts?: { socketPath?: string }) => {
+    254|         isAvailable: () => Promise<{ available: boolean; reason?: stri…
+
+Caused by: Error: Failed to load url ../apps/control-plane/src/docker-scaler.js (resolved id: ../apps/control-plane/src/docker-scaler.js) in /home/antigravity/DinkerLay/dsh-server/tests/elastic-controlplane.test.ts. Does the file exist?
+ ❯ loadAndTransform node_modules/.pnpm/vite@7.3.8_@types+node@24.19.5_tsx@4.23.16_yaml@2.9.1/node_modules/vite/dist/node/chunks/config.js:22907:33
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/3]⎯
+
+ FAIL  tests/elastic-controlplane.test.ts > Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scaler & Prometheus /metrics > 3. Control Plane exposes Prometheus GET /metrics and Admin /api/ops/autoscale* CRUD & manual controls
+AssertionError: expected '<!doctype html>\n<html lang="zh-CN">\…' to contain 'dsh_sandbox_running'
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[32m- dsh_sandbox_running[39m
+[31m+ <!doctype html>[39m
+[31m+ <html lang="zh-CN">[39m
+[31m+ <head>[39m
+[31m+ <meta charset="utf-8" />[39m
+[31m+ <meta name="viewport" content="width=device-width,initial-scale=1" />[39m
+[31m+ <title>管理员登录 · DSH Cluster Control Plane</title>[39m
+[31m+ <style>[39m
+[31m+   :root{--bg:#090d18;--card:#101729;--border:#233152;--text:#e6edf7;--muted:#94a3b8;--accent:#7c3aed;--accent2:#3b82f6;}[39m
+[31m+   *{box-sizing:border-box}[39m
+[31m+   body{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(circle at top,#1e1b4b,#090d18 58%);color:var(--text);font-family:Inter,system-ui,-apple-system,sans-serif;padding:20px}[39m
+[31m+   .card{width:100%;max-width:410px;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:26px;box-shadow:0 24px 60px rgba(0,0,0,.5)}[39m
+[31m+   .badge{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;font-size:11.5px;font-weight:700;background:rgba(124,58,237,.18);color:#ddd6fe;border:1px solid rgba(139,92,246,.4)}[39m
+[31m+   h1{margin:12px 0 6px;font-size:20px}[39m
+[31m+   p{margin:0 0 18px;font-size:12.5px;color:var(--muted);line-height:1.5}[39m
+[31m+   label{display:block;font-size:12px;color:var(--muted);margin-bottom:5px}[39m
+[31m+   input{width:100%;padding:9px 12px;border-radius:9px;border:1px solid var(--border);background:#0a1020;color:var(--text);font-size:14px;margin-bottom:13px}[39m
+[31m+   input:focus{outline:none;border-color:#8b5cf6;box-shadow:0 0 0 3px rgba(139,92,246,.18)}[39m
+[31m+   button{width:100%;padding:10px;border-radius:9px;border:0;background:linear-gradient(135deg,#7c3aed,#4f46e5);color:#fff;font-size:14px;font-weight:700;cursor:pointer}[39m
+[31m+   button:hover{filter:brightness(1.08)}[39m
+[31m+   .err{color:#fca5a5;font-size:12.5px;margin-top:10px;min-height:18px}[39m
+[31m+   .foot{margin-top:14px;padding-top:12px;border-top:1px solid var(--border);display:flex;justify-content:space-between;font-size:12px;color:var(--muted)}[39m
+[31m+   .foot a{color:#93c5fd;text-decoration:none}[39m
+[31m+   .foot a:hover{text-decoration:underline}[39m
+[31m+ </style>[39m
+[31m+ </head>[39m
+[31m+ <body>[39m
+[31m+   <div class="card">[39m
+[31m+     <span class="badge">ADMIN CONTROL PLANE · 独立运维入口</span>[39m
+[31m+     <h1>管理员登录</h1>[39m
+[31m+     <p>完全独立于 DSH Worker 运行。登录后直接进入高密度集群监控与管理大盘；即使全部业务 Worker 离线仍可正常排查。</p>[39m
+[31m+     <form id="f">[39m
+[31m+       <label for="u">管理员账号</label>[39m
+[31m+       <input id="u" name="username" autocomplete="username" value="admin" required />[39m
+[31m+       <label for="p">密码</label>[39m
+[31m+       <input id="p" name="password" type="password" autocomplete="current-password" required autofocus />[39m
+[31m+       <button type="submit" id="btnSubmit">登录集群管理台</button>[39m
+[31m+       <div class="err" id="err"></div>[39m
+[31m+     </form>[39m
+[31m+     <div class="foot">[39m
+[31m+       <span>普通用户？</span>[39m
+[31m+       <a href="/login">前往用户工作台登录 →</a>[39m
+[31m+     </div>[39m
+[31m+   </div>[39m
+[31m+   <script>[39m
+[31m+     document.getElementById('f').addEventListener('submit', async (e) => {[39m
+[31m+       e.preventDefault();[39m
+[31m+       const errEl = document.getElementById('err');[39m
+[31m+       const btn = document.getElementById('btnSubmit');[39m
+[31m+       errEl.textContent = '';[39m
+[31m+       btn.disabled = true;[39m
+[31m+       btn.textContent = '正在验证…';[39m
+[31m+       try {[39m
+[31m+         const res = await fetch('/api/ops/auth/login', {[39m
+[31m+           method: 'POST',[39m
+[31m+           headers: { 'Content-Type': 'application/json' },[39m
+[31m+           body: JSON.stringify({[39m
+[31m+             username: document.getElementById('u').value.trim(),[39m
+[31m+             password: document.getElementById('p').value[39m
+[31m+           })[39m
+[31m+         });[39m
+[31m+         const data = await res.json().catch(() => ({}));[39m
+[31m+         if (!res.ok) {[39m
+[31m+           errEl.textContent = data.error || '管理员账号或密码错误';[39m
+[31m+           btn.disabled = false;[39m
+[31m+           btn.textContent = '登录集群管理台';[39m
+[31m+           return;[39m
+[31m+         }[39m
+[31m+         location.replace('/ops');[39m
+[31m+       } catch (ex) {[39m
+[31m+         errEl.textContent = '网络请求失败，请重试';[39m
+[31m+         btn.disabled = false;[39m
+[31m+         btn.textContent = '登录集群管理台';[39m
+[31m+       }[39m
+[31m+     });[39m
+[31m+   </script>[39m
+[31m+ </body>[39m
+[31m+ </html>[39m
+
+ ❯ tests/elastic-controlplane.test.ts:336:21
+    334|       expect(mRes.status).toBe(200)
+    335|       const mText = await mRes.text()
+    336|       expect(mText).toContain('dsh_sandbox_running')
+       |                     ^
+    337|       expect(mText).toContain('dsh_sandbox_limit_global')
+    338|       expect(mText).toContain('dsh_autoscaler_regime_info')
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/3]⎯
+
+
+ Test Files  1 failed (1)
+      Tests  3 failed (3)
+   Start at  17:42:02
+   Duration  2.04s (transform 739ms, setup 0ms, collect 969ms, tests 402ms, environment 1ms, prepare 165ms)
+
+
+=== BLOCK 2 POST-CHANGE PASS RUN ===
+Wed Dec 30 05:46:10 PM UTC 2026
+npm notice run dsh-server-root@2.0.0 npx
+npm notice run 'vitest' run tests/elastic-controlplane.test.ts tests/elastic-dataplane.test.ts tests/elastic-contracts.test.ts
+
+ RUN  v3.2.7 /home/antigravity/DinkerLay/dsh-server
+
+ ✓ tests/elastic-contracts.test.ts (3 tests) 344ms
+stdout | tests/elastic-controlplane.test.ts > Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scaler & Prometheus /metrics > 3. Control Plane exposes Prometheus GET /metrics and Admin /api/ops/autoscale* CRUD & manual controls
+[resource-coordinator] [sandbox_pressure] set_sandbox_limits (all-sandboxes) ok=true: global=10 perUser=4 (Workers calm (elP99=0ms) & Sandbox busy (queued=1, util=38%): raising Sandbox slots -> 10)
+
+ ❯ tests/elastic-controlplane.test.ts (3 tests | 1 failed) 1038ms
+   ✓ Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scaler & Prometheus /metrics > 1. evaluateResourcePolicy enforces INV-3 (no false Worker scale on Sandbox CPU) and all 4 bidirectional regimes (INV-4) 7ms
+   × Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scaler & Prometheus /metrics > 2. DockerSocketNodeScaler enforces INV-2 (refuses deleting base worker-1/worker-2 or unlabeled containers) and degrades gracefully when socket is missing (INV-8) 47ms
+     → expected 'Docker ping returned HTTP 404: ' to match /dsh\.autoscaled=true|not an autoscal…/i
+   ✓ Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scaler & Prometheus /metrics > 3. Control Plane exposes Prometheus GET /metrics and Admin /api/ops/autoscale* CRUD & manual controls  790ms
+stdout | tests/elastic-dataplane.test.ts > Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 1. Sandbox Runner hot-updates limits via POST /internal/limits and Redis set_sandbox_limits, reporting queueWaitP95Ms
+[sandbox-runner] sbx-b1-dbfd66 updated limits -> global=6 perUser=3 (reason=test_http_scale)
+
+stdout | tests/elastic-dataplane.test.ts > Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 1. Sandbox Runner hot-updates limits via POST /internal/limits and Redis set_sandbox_limits, reporting queueWaitP95Ms
+[sandbox-runner] sbx-b1-dbfd66 updated limits -> global=10 perUser=4 (reason=worker_idle_yield)
+
+stdout | tests/elastic-dataplane.test.ts > Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 2. Worker UserHostManager supports dynamic boot limit, INV-1 softRebalanceIdle (never evicts activeTurns>0), and two-phase drainAll + internal routes
+[user-host-manager] worker-b1-test softRebalanceIdle evicted=2 users (reason=scale_out_rebalance)
+
+stdout | tests/elastic-dataplane.test.ts > Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 2. Worker UserHostManager supports dynamic boot limit, INV-1 softRebalanceIdle (never evicts activeTurns>0), and two-phase drainAll + internal routes
+[user-host-manager] worker-b1-test softRebalanceIdle evicted=1 users (reason=http_test)
+
+ ✓ tests/elastic-dataplane.test.ts (4 tests) 2953ms
+   ✓ Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 2. Worker UserHostManager supports dynamic boot limit, INV-1 softRebalanceIdle (never evicts activeTurns>0), and two-phase drainAll + internal routes  481ms
+   ✓ Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 3. Gateway enforces login burst 429 Retry-After: 2 and global worker overload 503 Retry-After: 5 without blocking /health, /logout, or admins  1238ms
+   ✓ Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 4. Bench Mode (DSH_MOCK_LLM_URL) routes modelController.catalog().auxiliaryAutomatic to Mock LLM with zero deepseek-flash leak (INV-6)  691ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  tests/elastic-controlplane.test.ts > Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scaler & Prometheus /metrics > 2. DockerSocketNodeScaler enforces INV-2 (refuses deleting base worker-1/worker-2 or unlabeled containers) and degrades gracefully when socket is missing (INV-8)
+AssertionError: expected 'Docker ping returned HTTP 404: ' to match /dsh\.autoscaled=true|not an autoscal…/i
+
+[32m- Expected:[39m 
+/dsh\.autoscaled=true|not an autoscaled/i
+
+[31m+ Received:[39m 
+"Docker ping returned HTTP 404: "
+
+ ❯ tests/elastic-controlplane.test.ts:298:37
+    296|       const refuseUnlabeled = await fakeScaler.scaleDownWorker('worker…
+    297|       expect(refuseUnlabeled.ok).toBe(false)
+    298|       expect(refuseUnlabeled.error).toMatch(/dsh\.autoscaled=true|not …
+       |                                     ^
+    299|     } finally {
+    300|       await new Promise<void>((resolve) => fakeDocker.close(() => reso…
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+
+
+ Test Files  1 failed | 2 passed (3)
+      Tests  1 failed | 9 passed (10)
+   Start at  17:46:12
+   Duration  6.31s (transform 1.99s, setup 0ms, collect 5.14s, tests 4.34s, environment 1ms, prepare 681ms)
+
+
+=== BLOCK 2 POST-CHANGE FULL SUITE PASS RUN ===
+Wed Dec 30 05:48:45 PM UTC 2026
+$ vitest run
+
+ RUN  v3.2.7 /home/antigravity/DinkerLay/dsh-server
+
+ ❯ tests/elastic-controlplane.test.ts (3 tests | 1 failed) 859ms
+   ✓ Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scaler & Prometheus /metrics > 1. evaluateResourcePolicy enforces INV-3 (no false Worker scale on Sandbox CPU) and all 4 bidirectional regimes (INV-4) 9ms
+   ✓ Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scaler & Prometheus /metrics > 2. DockerSocketNodeScaler enforces INV-2 (refuses deleting base worker-1/worker-2 or unlabeled containers) and degrades gracefully when socket is missing (INV-8) 72ms
+   × Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scaler & Prometheus /metrics > 3. Control Plane exposes Prometheus GET /metrics and Admin /api/ops/autoscale* CRUD & manual controls 502ms
+     → expected 403 to be 200 // Object.is equality
+stdout | tests/elastic-dataplane.test.ts > Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 1. Sandbox Runner hot-updates limits via POST /internal/limits and Redis set_sandbox_limits, reporting queueWaitP95Ms
+[sandbox-runner] sbx-b1-b30213 updated limits -> global=6 perUser=3 (reason=test_http_scale)
+
+stdout | tests/elastic-dataplane.test.ts > Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 1. Sandbox Runner hot-updates limits via POST /internal/limits and Redis set_sandbox_limits, reporting queueWaitP95Ms
+[sandbox-runner] sbx-b1-b30213 updated limits -> global=10 perUser=4 (reason=worker_idle_yield)
+
+stderr | tests/cluster-v2.test.ts > DSH Server v2 Distributed Multi-Container Architecture > hardens Gateway against //host SSRF & TCP tunnel, malformed cookies, chunked 413, and post-connect ECONNRESET POST replay
+[dsh-server:gateway] WARN Upstream HTTP proxy error (http://127.0.0.1:3291/api/mock/reset, preConnect=false) (ECONNRESET: socket hang up)
+
+stdout | tests/elastic-dataplane.test.ts > Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 2. Worker UserHostManager supports dynamic boot limit, INV-1 softRebalanceIdle (never evicts activeTurns>0), and two-phase drainAll + internal routes
+[user-host-manager] worker-b1-test softRebalanceIdle evicted=2 users (reason=scale_out_rebalance)
+
+stdout | tests/elastic-dataplane.test.ts > Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 2. Worker UserHostManager supports dynamic boot limit, INV-1 softRebalanceIdle (never evicts activeTurns>0), and two-phase drainAll + internal routes
+[user-host-manager] worker-b1-test softRebalanceIdle evicted=1 users (reason=http_test)
+
+ ✓ tests/dsh-server.test.ts (24 tests) 4770ms
+   ✓ PostgreSQL 16 Multi-User Auth, Invite Race Safety & Ownership > creates admin and user, enforces scrypt auth and instant revocation on disable  661ms
+   ✓ PostgreSQL 16 Multi-User Auth, Invite Race Safety & Ownership > prevents double-redemption of single-use invite code under 10x concurrency  604ms
+   ✓ PostgreSQL 16 Multi-User Auth, Invite Race Safety & Ownership > enforces immutable per-user resource ownership for sessions and attachments  324ms
+   ✓ Per-User Linux bwrap Sandbox & Strict-Read Containment > isolates User A from User B, DSH_HOME, and host env secrets inside real Linux bwrap  348ms
+   ✓ P1-5, P1-6, P1-7: Strict FS Disk Quota & ALS Binding, Sandbox Queue & Account/Workspace Ops > supports self-service password change (revoking other sessions) and deleted-user workspace archive & purge  585ms
+   ✓ Unified Multi-Tenant Isolation (Models/BYOK, UI Strip, Quota Recovery & Multi-Node PG Telemetry) > strictly isolates host credentials from non-admins and enforces platform allowedModels whitelist  620ms
+ ✓ tests/elastic-dataplane.test.ts (4 tests) 3192ms
+   ✓ Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 1. Sandbox Runner hot-updates limits via POST /internal/limits and Redis set_sandbox_limits, reporting queueWaitP95Ms  323ms
+   ✓ Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 2. Worker UserHostManager supports dynamic boot limit, INV-1 softRebalanceIdle (never evicts activeTurns>0), and two-phase drainAll + internal routes  502ms
+   ✓ Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 3. Gateway enforces login burst 429 Retry-After: 2 and global worker overload 503 Retry-After: 5 without blocking /health, /logout, or admins  1331ms
+   ✓ Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 4. Bench Mode (DSH_MOCK_LLM_URL) routes modelController.catalog().auxiliaryAutomatic to Mock LLM with zero deepseek-flash leak (INV-6)  626ms
+ ✓ tests/elastic-contracts.test.ts (3 tests) 334ms
+(node:728515) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+stdout | tests/cluster-v2.test.ts > DSH Server v2 Distributed Multi-Container Architecture > runs complete end-to-end cluster: anti-spoofing, 2-Gateway Redis revocation, real WS /api/remote.mux RBAC, real DSH RPC + 4 Seams + native C proxy -> Redis Sandbox Pool + Control Plane live role/quota & failover
+[resource-coordinator] [contention] set_sandbox_limits (all-sandboxes) ok=true: global=3 perUser=2 (Host contention (CPU=99% RAM=26.8%): clamped Sandbox->3 & bootLimit=1 to protect live sessions)
+
+stdout | tests/cluster-v2.test.ts > DSH Server v2 Distributed Multi-Container Architecture > runs complete end-to-end cluster: anti-spoofing, 2-Gateway Redis revocation, real WS /api/remote.mux RBAC, real DSH RPC + 4 Seams + native C proxy -> Redis Sandbox Pool + Control Plane live role/quota & failover
+[sandbox-runner] sandbox-test-1 updated limits -> global=3 perUser=2 (reason=Host contention (CPU=99% RAM=26.8%): clamped Sandbox->3 & bootLimit=1 to protect live sessions)
+
+stdout | tests/cluster-v2.test.ts > DSH Server v2 Distributed Multi-Container Architecture > runs complete end-to-end cluster: anti-spoofing, 2-Gateway Redis revocation, real WS /api/remote.mux RBAC, real DSH RPC + 4 Seams + native C proxy -> Redis Sandbox Pool + Control Plane live role/quota & failover
+[sandbox-runner] sandbox-test-2 updated limits -> global=3 perUser=2 (reason=Host contention (CPU=99% RAM=26.8%): clamped Sandbox->3 & bootLimit=1 to protect live sessions)
+
+stdout | tests/cluster-v2.test.ts > DSH Server v2 Distributed Multi-Container Architecture > runs complete end-to-end cluster: anti-spoofing, 2-Gateway Redis revocation, real WS /api/remote.mux RBAC, real DSH RPC + 4 Seams + native C proxy -> Redis Sandbox Pool + Control Plane live role/quota & failover
+[dsh-worker] worker-test-1 updated maxConcurrentBoots=1 (reason=Host contention (CPU=99% RAM=26.8%): clamped Sandbox->3 & bootLimit=1 to protect live sessions)
+
+stdout | tests/cluster-v2.test.ts > DSH Server v2 Distributed Multi-Container Architecture > runs complete end-to-end cluster: anti-spoofing, 2-Gateway Redis revocation, real WS /api/remote.mux RBAC, real DSH RPC + 4 Seams + native C proxy -> Redis Sandbox Pool + Control Plane live role/quota & failover
+[resource-coordinator] [contention] set_worker_boot_limit (all-workers) ok=true: maxConcurrentBoots=1 (Host contention (CPU=99% RAM=26.8%): clamped Sandbox->3 & bootLimit=1 to protect live sessions)
+
+ ✓ tests/cluster-v2.test.ts (5 tests) 16127ms
+   ✓ DSH Server v2 Distributed Multi-Container Architecture > enforces closed-loop owner_fence state machine (sync & concurrent double-open, live-owner CAS takeover guard, fence-checked renewLeases), PG FTS/CJK, storage-pg & attachments-pg  494ms
+   ✓ DSH Server v2 Distributed Multi-Container Architecture > hardens Gateway against //host SSRF & TCP tunnel, malformed cookies, chunked 413, and post-connect ECONNRESET POST replay  356ms
+   ✓ DSH Server v2 Distributed Multi-Container Architecture > enforces Sandbox Runner atomic concurrency cap, queued-disconnect anti-zombie abort, and C proxy CRLF-safe Base64 CWD  2035ms
+   ✓ DSH Server v2 Distributed Multi-Container Architecture > runs complete end-to-end cluster: anti-spoofing, 2-Gateway Redis revocation, real WS /api/remote.mux RBAC, real DSH RPC + 4 Seams + native C proxy -> Redis Sandbox Pool + Control Plane live role/quota & failover  11509ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  tests/elastic-controlplane.test.ts > Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scaler & Prometheus /metrics > 3. Control Plane exposes Prometheus GET /metrics and Admin /api/ops/autoscale* CRUD & manual controls
+AssertionError: expected 403 to be 200 // Object.is equality
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[32m- 200[39m
+[31m+ 403[39m
+
+ ❯ tests/elastic-controlplane.test.ts:378:29
+    376|         headers: { cookie: `dsh_session=${encodeURIComponent(adminToke…
+    377|       })
+    378|       expect(getRes.status).toBe(200)
+       |                             ^
+    379|       const getJson = (await getRes.json()) as {
+    380|         config: { minWorkers: number; maxWorkers: number; sandboxMaxSl…
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+
+
+ Test Files  1 failed | 4 passed (5)
+      Tests  1 failed | 38 passed (39)
+   Start at  17:48:46
+   Duration  19.73s (transform 3.06s, setup 0ms, collect 7.79s, tests 25.28s, environment 7ms, prepare 1.21s)
+
+[ELIFECYCLE] Test failed. See above for more details.
+
+=== BLOCK 2 POST-CHANGE CLEAN SEQUENTIAL FULL SUITE PASS RUN ===
+Wed Dec 30 05:52:14 PM UTC 2026
+$ vitest run --no-file-parallelism
+
+ RUN  v3.2.7 /home/antigravity/DinkerLay/dsh-server
+
+stdout | tests/elastic-controlplane.test.ts > Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scaler & Prometheus /metrics > 3. Control Plane exposes Prometheus GET /metrics and Admin /api/ops/autoscale* CRUD & manual controls
+[resource-coordinator] [sandbox_pressure] set_sandbox_limits (all-sandboxes) ok=true: global=10 perUser=4 (Workers calm (elP99=0ms) & Sandbox busy (queued=1, util=38%): raising Sandbox slots -> 10)
+
+ ✓ tests/elastic-controlplane.test.ts (3 tests) 723ms
+   ✓ Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scaler & Prometheus /metrics > 3. Control Plane exposes Prometheus GET /metrics and Admin /api/ops/autoscale* CRUD & manual controls  494ms
+stderr | tests/cluster-v2.test.ts > DSH Server v2 Distributed Multi-Container Architecture > hardens Gateway against //host SSRF & TCP tunnel, malformed cookies, chunked 413, and post-connect ECONNRESET POST replay
+[dsh-server:gateway] WARN Upstream HTTP proxy error (http://127.0.0.1:3291/api/mock/reset, preConnect=false) (ECONNRESET: socket hang up)
+
+(node:730009) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+stdout | tests/cluster-v2.test.ts > DSH Server v2 Distributed Multi-Container Architecture > runs complete end-to-end cluster: anti-spoofing, 2-Gateway Redis revocation, real WS /api/remote.mux RBAC, real DSH RPC + 4 Seams + native C proxy -> Redis Sandbox Pool + Control Plane live role/quota & failover
+[resource-coordinator] [contention] set_sandbox_limits (all-sandboxes) ok=true: global=3 perUser=2 (Host contention (CPU=99.1% RAM=26.6%): clamped Sandbox->3 & bootLimit=1 to protect live sessions)
+
+stdout | tests/cluster-v2.test.ts > DSH Server v2 Distributed Multi-Container Architecture > runs complete end-to-end cluster: anti-spoofing, 2-Gateway Redis revocation, real WS /api/remote.mux RBAC, real DSH RPC + 4 Seams + native C proxy -> Redis Sandbox Pool + Control Plane live role/quota & failover
+[sandbox-runner] sandbox-test-2 updated limits -> global=3 perUser=2 (reason=Host contention (CPU=99.1% RAM=26.6%): clamped Sandbox->3 & bootLimit=1 to protect live sessions)
+
+stdout | tests/cluster-v2.test.ts > DSH Server v2 Distributed Multi-Container Architecture > runs complete end-to-end cluster: anti-spoofing, 2-Gateway Redis revocation, real WS /api/remote.mux RBAC, real DSH RPC + 4 Seams + native C proxy -> Redis Sandbox Pool + Control Plane live role/quota & failover
+[sandbox-runner] sandbox-test-1 updated limits -> global=3 perUser=2 (reason=Host contention (CPU=99.1% RAM=26.6%): clamped Sandbox->3 & bootLimit=1 to protect live sessions)
+
+stdout | tests/cluster-v2.test.ts > DSH Server v2 Distributed Multi-Container Architecture > runs complete end-to-end cluster: anti-spoofing, 2-Gateway Redis revocation, real WS /api/remote.mux RBAC, real DSH RPC + 4 Seams + native C proxy -> Redis Sandbox Pool + Control Plane live role/quota & failover
+[dsh-worker] worker-test-1 updated maxConcurrentBoots=1 (reason=Host contention (CPU=99.1% RAM=26.6%): clamped Sandbox->3 & bootLimit=1 to protect live sessions)
+
+stdout | tests/cluster-v2.test.ts > DSH Server v2 Distributed Multi-Container Architecture > runs complete end-to-end cluster: anti-spoofing, 2-Gateway Redis revocation, real WS /api/remote.mux RBAC, real DSH RPC + 4 Seams + native C proxy -> Redis Sandbox Pool + Control Plane live role/quota & failover
+[resource-coordinator] [contention] set_worker_boot_limit (all-workers) ok=true: maxConcurrentBoots=1 (Host contention (CPU=99.1% RAM=26.6%): clamped Sandbox->3 & bootLimit=1 to protect live sessions)
+
+ ✓ tests/cluster-v2.test.ts (5 tests) 15376ms
+   ✓ DSH Server v2 Distributed Multi-Container Architecture > enforces closed-loop owner_fence state machine (sync & concurrent double-open, live-owner CAS takeover guard, fence-checked renewLeases), PG FTS/CJK, storage-pg & attachments-pg  473ms
+   ✓ DSH Server v2 Distributed Multi-Container Architecture > enforces Sandbox Runner atomic concurrency cap, queued-disconnect anti-zombie abort, and C proxy CRLF-safe Base64 CWD  1933ms
+   ✓ DSH Server v2 Distributed Multi-Container Architecture > runs complete end-to-end cluster: anti-spoofing, 2-Gateway Redis revocation, real WS /api/remote.mux RBAC, real DSH RPC + 4 Seams + native C proxy -> Redis Sandbox Pool + Control Plane live role/quota & failover  11493ms
+ ✓ tests/dsh-server.test.ts (24 tests) 4076ms
+   ✓ PostgreSQL 16 Multi-User Auth, Invite Race Safety & Ownership > creates admin and user, enforces scrypt auth and instant revocation on disable  483ms
+   ✓ PostgreSQL 16 Multi-User Auth, Invite Race Safety & Ownership > prevents double-redemption of single-use invite code under 10x concurrency  406ms
+   ✓ P1-5, P1-6, P1-7: Strict FS Disk Quota & ALS Binding, Sandbox Queue & Account/Workspace Ops > supports self-service password change (revoking other sessions) and deleted-user workspace archive & purge  546ms
+   ✓ Unified Multi-Tenant Isolation (Models/BYOK, UI Strip, Quota Recovery & Multi-Node PG Telemetry) > strictly isolates host credentials from non-admins and enforces platform allowedModels whitelist  657ms
+stdout | tests/elastic-dataplane.test.ts > Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 1. Sandbox Runner hot-updates limits via POST /internal/limits and Redis set_sandbox_limits, reporting queueWaitP95Ms
+[sandbox-runner] sbx-b1-624d82 updated limits -> global=6 perUser=3 (reason=test_http_scale)
+
+stdout | tests/elastic-dataplane.test.ts > Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 1. Sandbox Runner hot-updates limits via POST /internal/limits and Redis set_sandbox_limits, reporting queueWaitP95Ms
+[sandbox-runner] sbx-b1-624d82 updated limits -> global=10 perUser=4 (reason=worker_idle_yield)
+
+stdout | tests/elastic-dataplane.test.ts > Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 2. Worker UserHostManager supports dynamic boot limit, INV-1 softRebalanceIdle (never evicts activeTurns>0), and two-phase drainAll + internal routes
+[user-host-manager] worker-b1-test softRebalanceIdle evicted=2 users (reason=scale_out_rebalance)
+
+stdout | tests/elastic-dataplane.test.ts > Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 2. Worker UserHostManager supports dynamic boot limit, INV-1 softRebalanceIdle (never evicts activeTurns>0), and two-phase drainAll + internal routes
+[user-host-manager] worker-b1-test softRebalanceIdle evicted=1 users (reason=http_test)
+
+ ✓ tests/elastic-dataplane.test.ts (4 tests) 2895ms
+   ✓ Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 1. Sandbox Runner hot-updates limits via POST /internal/limits and Redis set_sandbox_limits, reporting queueWaitP95Ms  320ms
+   ✓ Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 2. Worker UserHostManager supports dynamic boot limit, INV-1 softRebalanceIdle (never evicts activeTurns>0), and two-phase drainAll + internal routes  485ms
+   ✓ Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 3. Gateway enforces login burst 429 Retry-After: 2 and global worker overload 503 Retry-After: 5 without blocking /health, /logout, or admins  1296ms
+   ✓ Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 4. Bench Mode (DSH_MOCK_LLM_URL) routes modelController.catalog().auxiliaryAutomatic to Mock LLM with zero deepseek-flash leak (INV-6)  482ms
+ ✓ tests/elastic-contracts.test.ts (3 tests) 293ms
+
+ Test Files  5 passed (5)
+      Tests  39 passed (39)
+   Start at  17:52:15
+   Duration  29.90s (transform 1.85s, setup 0ms, collect 4.07s, tests 23.36s, environment 1ms, prepare 735ms)
+

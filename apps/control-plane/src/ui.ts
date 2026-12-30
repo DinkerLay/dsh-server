@@ -542,12 +542,13 @@ function renderSvgChart(points, seriesDefs, maxYOverride) {
 
 async function loadCockpit() {
   const qs = 'range=' + encodeURIComponent(monRange) + (monNodeId ? '&nodeId=' + encodeURIComponent(monNodeId) : '');
-  const [cluster, metrics, inv, conn, sbx] = await Promise.all([
+  const [cluster, metrics, inv, conn, sbx, auto] = await Promise.all([
     api('cluster'),
     api('metrics?' + qs),
     api('inventory?days=14'),
     api('connectivity'),
     api('sandboxes'),
+    api('autoscale').catch(() => null),
   ]);
 
   // Top health dot & slim alert strip
@@ -579,7 +580,7 @@ async function loadCockpit() {
     {
       lbl: '在线机器', tag: 'GW '+s.gateways+' · W '+s.sharedWorkers+' · S '+s.sandboxNodes,
       val: s.onlineNodes + ' / ' + s.totalNodes,
-      sub: 'Drain ' + s.drainingNodes + ' · Offline ' + s.offlineNodes,
+      sub: 'Drain ' + s.drainingNodes + ' · Offline ' + s.offlineNodes + (auto ? (' · 弹性 ' + auto.regime) : ''),
     },
     {
       lbl: '并发与粘性路由', tag: s.stickyRoutes + ' 路由',
@@ -663,7 +664,25 @@ async function loadCockpit() {
       '<td>'+actBtn+'</td>' +
     '</tr>';
   }).join('');
-  $('vipSlotNote').innerHTML = '<span><strong>VIP 独享容器槽位 (Layer 2B)</strong>：'+esc(cluster.vipPoolSlot.reservedCapacity)+'</span><span class="mono">支持 --scale 动态注册发现</span>';
+  if (auto) {
+    const regCls = auto.regime === 'contention' ? 'crit' : (auto.regime === 'balanced' ? 'ok' : 'warn');
+    const lastAct = auto.recentActions && auto.recentActions[0] ? (auto.recentActions[0].action + ': ' + auto.recentActions[0].detail.slice(0, 60)) : '平稳运行';
+    $('vipSlotNote').innerHTML =
+      '<span class="row">' +
+        '<strong>双向弹性协调器</strong>' +
+        '<span class="pill '+regCls+'">'+esc(auto.regime)+'</span>' +
+        '<span class="mono">Worker '+auto.config.minWorkers+'~'+auto.config.maxWorkers+' (弹性+'+auto.autoscaledWorkers.length+') · Sandbox '+auto.config.sandboxMinSlots+'~'+auto.config.sandboxMaxSlots+'槽</span>' +
+        '<span class="pill '+(auto.dockerScaler.available?'ok':'warn')+'">Docker '+(auto.dockerScaler.available?'OK':'降级')+'</span>' +
+        '<span style="color:var(--muted)">'+esc(lastAct)+'</span>' +
+      '</span>' +
+      '<span class="row">' +
+        '<button class="btn xs primary" onclick="scaleWorkerAction(\\'up\\')">+ 扩 Worker</button>' +
+        '<button class="btn xs warn" onclick="scaleWorkerAction(\\'down\\')">- 缩弹性 Worker</button>' +
+        '<button class="btn xs" onclick="autoscaleTickNow()">立即协调</button>' +
+      '</span>';
+  } else {
+    $('vipSlotNote').innerHTML = '<span><strong>VIP 独享容器槽位 (Layer 2B)</strong>：'+esc(cluster.vipPoolSlot.reservedCapacity)+'</span><span class="mono">支持动态注册发现</span>';
+  }
 
   // Row 3 Right: Inline Probes + Sticky Routes
   const probeChips = [
@@ -688,14 +707,16 @@ async function loadCockpit() {
   // Row 4 Left: Sandbox Pool Nodes Strip + Live Executions
   $('sbxNodeStrip').innerHTML = sbx.nodes.length === 0
     ? '<span class="pill crit">无在线 Sandbox 节点</span>'
-    : sbx.nodes.map((n) =>
-        '<span class="probe-chip '+(n.healthy?'ok':'fail')+'">' +
+    : sbx.nodes.map((n) => {
+        const lim = (n.metadata && n.metadata.limits && n.metadata.limits.maxConcurrentGlobal) || (n.metadata && n.metadata.maxConcurrentGlobal) || '-';
+        const w95 = (n.metadata && n.metadata.queueWaitP95Ms != null) ? (' · W95 ' + n.metadata.queueWaitP95Ms + 'ms') : '';
+        return '<span class="probe-chip '+(n.healthy?'ok':'fail')+'">' +
           '<strong class="mono">'+esc(n.nodeId)+'</strong> ' +
           statusBadge(n.status, n.healthy) + ' ' +
           (n.metadata && n.metadata.bwrapAvailable ? '<span style="color:#34d399">bwrap✓</span>' : '<span style="color:#fbbf24">bwrap?</span>') +
-          ' <span class="mono">Run '+n.activeSandboxes+' / Q '+n.sandboxQueued+'</span>' +
-        '</span>'
-      ).join('');
+          ' <span class="mono">Run '+n.activeSandboxes+'/'+esc(lim)+' · Q '+n.sandboxQueued+esc(w95)+'</span>' +
+        '</span>';
+      }).join('');
   $('sbxExecMeta').textContent = '活跃/近期 ' + sbx.executions.length + ' 条';
   $('sbxExecsTbody').innerHTML = sbx.executions.length === 0
     ? '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:14px">当前无活跃或近期沙盒命令</td></tr>'
@@ -771,6 +792,23 @@ window.nodeAction = async (nodeId, action) => {
   try {
     await api('nodes/' + encodeURIComponent(nodeId) + '/' + action, { method: 'POST' });
     notify('节点 ' + nodeId + ' 已执行 ' + action);
+    await loadCockpit();
+  } catch (e) { notify(e.message, true); }
+};
+window.scaleWorkerAction = async (action) => {
+  try {
+    const res = await api('autoscale/workers/scale', {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    });
+    notify(res.ok ? ('弹性 Worker ' + action + ' 已触发: ' + (res.nodeId || '')) : (res.error || '操作未执行'), !res.ok);
+    await loadCockpit();
+  } catch (e) { notify(e.message, true); }
+};
+window.autoscaleTickNow = async () => {
+  try {
+    const res = await api('autoscale/tick', { method: 'POST' });
+    notify('协调完成 [' + (res.decision && res.decision.regime) + ']: ' + ((res.decision && res.decision.reason) || '').slice(0, 70));
     await loadCockpit();
   } catch (e) { notify(e.message, true); }
 };
