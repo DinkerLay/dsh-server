@@ -84,16 +84,18 @@ if [ "$FOUND_SEP" -ne 1 ] || [ "$#" -eq 0 ]; then
   exit 126
 fi
 
-# Resolve workspace from $PWD when running in read-only mode
+CUR_DIR="$(pwd)"
+
+# Resolve workspace from current working directory when running in read-only mode
 if [ -z "$USER_WS" ]; then
-  if _cwd_ws="$(resolve_user_ws "$PWD")"; then
+  if _cwd_ws="$(resolve_user_ws "$CUR_DIR")"; then
     USER_WS="$_cwd_ws"
   else
     # Allow DSH's startup capability probe (`true`) to succeed
     if [ "$#" -eq 1 ] && [ "$1" = "true" ]; then
       exit 0
     fi
-    printf 'dsh-sandbox: refusing execution outside user sandbox root (%s)\n' "$PWD" >&2
+    printf 'dsh-sandbox: refusing execution outside user sandbox root (%s)\n' "$CUR_DIR" >&2
     exit 126
   fi
 fi
@@ -103,7 +105,7 @@ if [ ! -d "$USER_WS" ]; then
   exit 126
 fi
 
-PWD_CANON="$(realpath -m -- "$PWD")"
+PWD_CANON="$(realpath -m -- "$CUR_DIR")"
 case "$PWD_CANON" in
   "$USER_WS"|"$USER_WS"/*)
     TARGET_CWD="$PWD_CANON"
@@ -129,7 +131,7 @@ run_bwrap() {
     WS_BIND_FLAG="--ro-bind"
   fi
 
-  # Determine mask order (shallowest first so nested mounts work cleanly)
+  # Determine mask order (shallowest first; skip redundant nested tmpfs when USERS_ROOT is under DSH_HOME)
   M1="/tmp"
   M2=""
   M3=""
@@ -137,7 +139,14 @@ run_bwrap() {
     M2="$DSH_HOME_CANON"
   fi
   if [ -d "$USERS_ROOT" ] && [ "$USERS_ROOT" != "/tmp" ] && [ "$USERS_ROOT" != "$DSH_HOME_CANON" ]; then
-    M3="$USERS_ROOT"
+    case "$USERS_ROOT" in
+      "$DSH_HOME_CANON"/*)
+        # Already masked by M2 empty tmpfs; no nested tmpfs needed
+        ;;
+      *)
+        M3="$USERS_ROOT"
+        ;;
+    esac
   fi
   if [ -n "$M2" ] && [ -n "$M3" ] && [ "${#M3}" -lt "${#M2}" ]; then
     _tmp="$M2"
@@ -170,6 +179,9 @@ run_bwrap() {
   if [ "$USER_DIR" != "$USERS_ROOT" ]; then
     set -- --dir "$USER_DIR" "$@"
   fi
+  if [ "$USERS_ROOT" != "$DSH_HOME_CANON" ]; then
+    set -- --dir "$USERS_ROOT" "$@"
+  fi
 
   # Mask sensitive host directories (deepest prepended first -> shallowest ends up first!)
   if [ -n "$M3" ]; then set -- --tmpfs "$M3" "$@"; fi
@@ -181,13 +193,15 @@ run_bwrap() {
     set -- --unshare-net "$@"
   fi
 
-  # Base namespaces & read-only rootfs
+  # Base namespaces, capability drop & read-only rootfs
   set -- \
     --ro-bind / / \
     --dev /dev \
     --unshare-pid \
     --proc /proc \
     --die-with-parent \
+    --cap-drop ALL \
+    --new-session \
     "$@"
 
   # Optional Linux cgroup v2 hard memory & tasks ceiling via systemd-run --user --scope
