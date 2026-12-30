@@ -685,6 +685,17 @@ describe('P1-5, P1-6, P1-7: Strict FS Disk Quota & ALS Binding, Sandbox Queue & 
       runWithUserContext({ user: bob, quota: bob.quota }, () => strictFs.readText(carolTarget)),
     ).rejects.toThrow(/denied access outside authenticated user workspace/i)
 
+    // Upward `.git` / `AGENTS.md` stat probes outside sandbox return `undefined` (zero leak, no turn crash)
+    const parentGitTarget = await strictFs.resolve(path.join(path.dirname(bob.sandboxRoot), '.git'), {
+      cwd: bob.sandboxRoot,
+    })
+    expect(
+      await runWithUserContext({ user: bob, quota: bob.quota }, () => strictFs.stat(parentGitTarget)),
+    ).toBeUndefined()
+    expect(
+      await runWithUserContext({ user: bob, quota: bob.quota }, () => strictFs.stat(carolTarget)),
+    ).toBeUndefined()
+
     // Enforce 1 MB workspace disk quota: writing 1.2 MB must throw FS_TOO_LARGE
     const tightQuota = { ...bob.quota, workspaceQuotaMb: 1 }
     const bigBuf = new Uint8Array(Math.floor(1.2 * 1024 * 1024))

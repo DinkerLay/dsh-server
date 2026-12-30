@@ -231,7 +231,17 @@ export class StrictUserSandboxedFileSystem extends SandboxedFileSystem {
   }
 
   override async stat(target: FsTarget, signal?: AbortSignal): Promise<FsInfo | undefined> {
-    this.checkTarget(target)
+    try {
+      this.checkTarget(target)
+    } catch (err) {
+      // Returning `undefined` for out-of-sandbox stat probes both hides host file existence
+      // (zero info leak) and prevents DSH's upward `.git` / `AGENTS.md` / `~/.dsh` walks
+      // from crashing the agent turn.
+      if (err instanceof FsError && err.code === 'FS_SANDBOX_DENIED') {
+        return undefined
+      }
+      throw err
+    }
     return super.stat(target, signal)
   }
 
@@ -241,7 +251,14 @@ export class StrictUserSandboxedFileSystem extends SandboxedFileSystem {
     signal?: AbortSignal,
   ): Promise<FsPathInfo | undefined> {
     const resolved = path.resolve(opts?.cwd ?? this.config.cwd, filePath)
-    this.enforceContainment(resolved, opts?.cwd ? { mode: 'read-only', workspaceRoot: opts.cwd } : undefined)
+    try {
+      this.enforceContainment(resolved, opts?.cwd ? { mode: 'read-only', workspaceRoot: opts.cwd } : undefined)
+    } catch (err) {
+      if (err instanceof FsError && err.code === 'FS_SANDBOX_DENIED') {
+        return undefined
+      }
+      throw err
+    }
     return super.lstat(filePath, opts, signal)
   }
 
@@ -274,7 +291,27 @@ export class StrictUserSandboxedFileSystem extends SandboxedFileSystem {
   }
 
   override async listDir(target: FsTarget, signal?: AbortSignal): Promise<FsDirEntry[]> {
-    this.checkTarget(target)
+    try {
+      this.checkTarget(target)
+    } catch (err) {
+      if (err instanceof FsError && err.code === 'FS_SANDBOX_DENIED') {
+        // DSH skill discovery scans host-global `~/.dsh/skills` & `~/.agents/skills` via listDir;
+        // report them as absent (`FS_NOT_FOUND`) for sandboxed users so turn startup succeeds cleanly
+        // without exposing host skills or triggering warnings.
+        const resolved = this.processPath(target)
+        const norm = resolved.replace(/\\/g, '/')
+        if (
+          !resolved.startsWith(this.usersRoot + path.sep) &&
+          (norm.endsWith('/.dsh/skills') ||
+            norm.endsWith('/.agents/skills') ||
+            norm.endsWith('/.codex/skills') ||
+            norm.endsWith('/.claude/skills'))
+        ) {
+          throw new FsError(`Directory not found: ${resolved}`, 'FS_NOT_FOUND')
+        }
+      }
+      throw err
+    }
     return super.listDir(target, signal)
   }
 
