@@ -1,0 +1,126 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-30T17:19:28.218381+00:00",
+  "totalOfficialTasks": 2770,
+  "totalVerifiedNative": 951,
+  "totalRequiresHeavySandbox": 1819,
+  "sources": {
+    "terminal-bench-pro": {
+      "repo": "https://github.com/alibaba/terminal-bench-pro",
+      "commit": "874af409da6aafebccbf3bc5bb41a2fa4d78784d"
+    },
+    "terminal-bench-3.0": {
+      "repo": "https://github.com/harbor-framework/terminal-bench",
+      "ref": "v3.0.0",
+      "commit": "2b0442c3c583b710ca8da14c8e601b99f2f1f244"
+    },
+    "terminal-bench-2.0": {
+      "repo": "https://github.com/harbor-framework/terminal-bench-2",
+      "commit": "2fd12b88aafdd04a52c298e3940bcb189f9766d6"
+    },
+    "humaneval-plus": {
+      "release": "https://github.com/evalplus/humanevalplus_release/releases/tag/v0.1.10"
+    },
+    "mbpp-plus": {
+      "release": "https://github.com/evalplus/mbppplus_release/releases/tag/v0.2.0"
+    },
+    "aider-polyglot": {
+      "repo": "https://github.com/Aider-AI/polyglot-benchmark",
+      "commit": "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f"
+    },
+    "bigcodebench": {
+      "dataset": "https://huggingface.co/datasets/bigcode/bigcodebench",
+      "split": "v0.1.4"
+    },
+    "swe-bench-verified": {
+      "dataset": "https://huggingface.co/datasets/SWE-bench/SWE-bench_Verified",
+      "split": "test"
+    }
+  },
+  "suites": {
+    "terminal-bench-pro": {
+      "total": 200,
+      "verifiedNative": 27,
+      "requiresHeavySandbox": 173
+    },
+    "terminal-bench-3.0": {
+      "total": 74,
+      "verifiedNative": 1,
+      "requiresHeavySandbox": 73
+    },
+    "terminal-bench-2.0": {
+      "total": 89,
+      "verifiedNative": 6,
+      "requiresHeavySandbox": 83
+    },
+    "humaneval-plus": {
+      "total": 164,
+      "verifiedNative": 156,
+      "requiresHeavySandbox": 8
+    },
+    "mbpp-plus": {
+      "total": 378,
+      "verifiedNative": 365,
+      "requiresHeavySandbox": 13
+    },
+    "aider-polyglot": {
+      "total": 225,
+      "verifiedNative": 74,
+      "requiresHeavySandbox": 151
+    },
+    "bigcodebench": {
+      "total": 1140,
+      "verifiedNative": 322,
+      "requiresHeavySandbox": 818
+    },
+    "swe-bench-verified": {
+      "total": 500,
+      "verifiedNative": 0,
+      "requiresHeavySandbox": 500
+    }
+  },
+  "falsificationC5": [
+    {
+      "suite": "aider-polyglot",
+      "taskId": "aider-polyglot:python-affine-cipher",
+      "corruptedExitCode": 2,
+      "falsificationPassed": true
+    },
+    {
+      "suite": "bigcodebench",
+      "taskId": "bigcodebench:bigcodebench_1",
+      "corruptedExitCode": 1,
+      "falsificationPassed": true
+    },
+    {
+      "suite": "humaneval-plus",
+      "taskId": "humaneval-plus:humaneval_0",
+      "corruptedExitCode": 1,
+      "falsificationPassed": true
+    },
+    {
+      "suite": "mbpp-plus",
+      "taskId": "mbpp-plus:mbpp_2",
+      "corruptedExitCode": 1,
+      "falsificationPassed": true
+    },
+    {
+      "suite": "terminal-bench-2.0",
+      "taskId": "terminal-bench-2.0:code-from-image",
+      "corruptedExitCode": 1,
+      "falsificationPassed": true
+    },
+    {
+      "suite": "terminal-bench-3.0",
+      "taskId": "terminal-bench-3.0:sound-change-cascade",
+      "corruptedExitCode": 1,
+      "falsificationPassed": true
+    },
+    {
+      "suite": "terminal-bench-pro",
+      "taskId": "terminal-bench-pro:advanced-json-to-rfc4180-csv-converter",
+      "corruptedExitCode": 1,
+      "falsificationPassed": true
+    }
+  ]
+}

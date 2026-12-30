@@ -1,7 +1,7 @@
-# Opt-In Benchmark Overlay: adds a zero-cost Terminal-Bench 2.0 Replay Mock LLM
-# container (`mock-llm:4900`) on the private cluster network and enables the
-# `openai-compatible` (`tbench-replay-v1`) model route inside Workers ONLY while
-# this overlay is active.
+# Opt-In Benchmark Overlay: adds a zero-cost Unified 8-Benchmark Replay Mock LLM
+# container (`mock-llm:4900`, 2,770 official tasks / 960 verified-native across 7 suites)
+# on the private cluster network and enables the `openai-compatible` (`tbench-replay-v1`)
+# model route inside Workers ONLY while this overlay is active.
 #
 # Normal production deploys (`docker compose -f deploy/docker-compose.yml`) NEVER
 # include this file, keeping production SSRF guards and model catalogs 100% untouched.
@@ -22,7 +22,7 @@ services:
       MOCK_LLM_MODEL: ${DSH_MOCK_LLM_MODEL:-tbench-replay-v1}
       MOCK_LLM_TTFT_MS: ${MOCK_LLM_TTFT_MS:-320}
       MOCK_LLM_TOK_PER_SEC: ${MOCK_LLM_TOK_PER_SEC:-200}
-      NODE_OPTIONS: "--max-old-space-size=256"
+      NODE_OPTIONS: "--max-old-space-size=512"
     volumes:
       - ../benchmarks:/app/benchmarks:ro
     healthcheck:

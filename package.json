@@ -21,7 +21,7 @@
     "dev": "tsx apps/gateway/src/server.ts",
     "db:migrate": "tsx packages/storage-pg/src/migrate-cli.ts",
     "bench": "tsx benchmarks/load-test.ts",
-    "bench:sync-dataset": "tsx benchmarks/sync-terminal-bench.ts",
+    "bench:sync-dataset": "python3 benchmarks/sync-datasets.py",
     "bench:mock-llm": "tsx benchmarks/mock-llm-server.ts",
     "bench:cluster": "tsx benchmarks/cluster-e2e-load.ts"
   },

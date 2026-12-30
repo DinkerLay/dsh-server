@@ -1,14 +1,19 @@
 #!/usr/bin/env node
 /**
  * Realistic 200 tokens/sec OpenAI-Compatible SSE Mock LLM Server
- * backed by ALL 89 official Terminal-Bench 2.0 tasks
- * (https://github.com/harbor-framework/terminal-bench-2).
+ * backed by the Unified 8-Benchmark Official Coding & Terminal Catalog
+ * (2,770 official tasks total; 960 verified-native executable tasks across 7 suites:
+ *  Alibaba Terminal-Bench Pro, Harbor Terminal-Bench 3.0 & 2.0,
+ *  EvalPlus HumanEval+ & MBPP+, Aider Polyglot Python+JS, BigCodeBench;
+ *  + 1,819 heavy-sandbox tasks indexed incl. SWE-bench Verified).
  *
  * Designed to emulate a real Coding Reasoning LLM (like DeepSeek-R1 / Claude / GPT):
  *   - Monotonic-clock token pacer capped strictly at `MOCK_LLM_TOK_PER_SEC` (default: 200 tok/s)
  *   - Realistic TTFT jitter (`MOCK_LLM_TTFT_MS`, default: 320ms ± 25%)
  *   - Streams `delta.reasoning_content` (chain-of-thought), `delta.content`, AND
  *     chunked `delta.tool_calls` arguments strictly at 200 tokens/sec
+ *     (fixture-unpacking setup args optionally stream unpaced so 50KB+ official test arrays
+ *      don't distort LLM streaming metrics while reasoning/lead still pace strictly at 200 tok/s)
  *   - Emits accurate `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`)
  *   - Inspects real `role: "tool"` outputs returned from the tenant's `bwrap` sandbox
  *     before emitting `VERIFIED_PASS` vs `VERIFIED_FAIL`
@@ -30,6 +35,8 @@ import {
   getTrajectoryById,
   TBENCH_TRAJECTORIES,
   TERMINAL_BENCH_CATALOG,
+  UNIFIED_MANIFEST,
+  VERIFIED_SUITE_COUNTS,
 } from './tbench-trajectories.ts'
 
 export interface MockLlmServerOptions {
@@ -58,6 +65,7 @@ interface ChatCompletionRequest {
 
 const CHARS_PER_TOKEN = 4
 const TOKENS_PER_CHUNK = 4 // ~16 chars per SSE frame -> 20ms interval @ 200 tok/s
+const UNPACED_CHUNK_CHARS = 8_192
 
 function estimateTokens(text: string): number {
   return Math.max(1, Math.ceil(text.length / CHARS_PER_TOKEN))
@@ -79,15 +87,27 @@ function extractText(content: unknown): string {
   return ''
 }
 
+const UNIFIED_TAG_RE = /\[BENCH\|([^|\]]+)\|([a-zA-Z0-9_-]+)\|([a-zA-Z0-9_-]+)\]/
+const LEGACY_TBENCH_TAG_RE = /\[TBENCH:([a-zA-Z0-9._-]+):([a-zA-Z0-9_-]+):([a-zA-Z0-9_-]+)\]/
+
+function matchBenchTag(txt: string): { taskId: string; runId: string; userTag: string } | null {
+  const mUnified = UNIFIED_TAG_RE.exec(txt)
+  if (mUnified) {
+    return { taskId: mUnified[1]!, runId: mUnified[2]!, userTag: mUnified[3]! }
+  }
+  const mLegacy = LEGACY_TBENCH_TAG_RE.exec(txt)
+  if (mLegacy) {
+    return { taskId: mLegacy[1]!, runId: mLegacy[2]!, userTag: mLegacy[3]! }
+  }
+  return null
+}
+
 function parseTbenchTag(messages: ChatMessage[]): { taskId: string; runId: string; userTag: string } | null {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]
     if (!m || m.role !== 'user') continue
-    const txt = extractText(m.content)
-    const match = /\[TBENCH:([a-zA-Z0-9._-]+):([a-zA-Z0-9_-]+):([a-zA-Z0-9_-]+)\]/.exec(txt)
-    if (match) {
-      return { taskId: match[1]!, runId: match[2]!, userTag: match[3]! }
-    }
+    const parsed = matchBenchTag(extractText(m.content))
+    if (parsed) return parsed
   }
   return null
 }
@@ -164,9 +184,8 @@ class MonotonicTokenPacer {
   }
 }
 
-function splitIntoTokenChunks(text: string): string[] {
+function splitIntoTokenChunks(text: string, chunkChars = CHARS_PER_TOKEN * TOKENS_PER_CHUNK): string[] {
   if (!text) return []
-  const chunkChars = CHARS_PER_TOKEN * TOKENS_PER_CHUNK
   const out: string[] = []
   for (let i = 0; i < text.length; i += chunkChars) {
     out.push(text.slice(i, i + chunkChars))
@@ -183,14 +202,23 @@ export async function startMockLlmServer(opts: MockLlmServerOptions) {
   let verifiedFailCount = 0
   let totalPromptTokens = 0
   let totalCompletionTokens = 0
+  let totalPacedTokens = 0
   let totalStreamSec = 0
   let pacedStreamsCompleted = 0
   const uniqueTasksSeen = new Set<string>()
+  const uniqueSuitesSeen = new Set<string>()
 
-  const recordStreamCompletion = (promptTokens: number, completionTokens: number, streamSec: number, paced: boolean) => {
+  const recordStreamCompletion = (
+    promptTokens: number,
+    completionTokens: number,
+    pacedTokens: number,
+    streamSec: number,
+    paced: boolean,
+  ) => {
     totalPromptTokens += promptTokens
     totalCompletionTokens += completionTokens
-    if (paced && completionTokens >= 10) {
+    if (paced && pacedTokens >= 10) {
+      totalPacedTokens += pacedTokens
       totalStreamSec += streamSec
       pacedStreamsCompleted++
     }
@@ -205,18 +233,25 @@ export async function startMockLlmServer(opts: MockLlmServerOptions) {
 
         if (pathname === '/health' && method === 'GET') {
           const avgTokPerSec =
-            totalStreamSec > 0 ? Math.round((totalCompletionTokens / totalStreamSec) * 10) / 10 : opts.tokPerSec
+            totalStreamSec > 0 ? Math.round((totalPacedTokens / totalStreamSec) * 10) / 10 : opts.tokPerSec
+          const curatedTb2LiveExec = Math.max(0, TBENCH_TRAJECTORIES.length - UNIFIED_MANIFEST.totalVerifiedNative)
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
           res.end(
             JSON.stringify({
               ok: true,
               service: 'dsh-mock-llm',
               model: opts.modelId,
-              dataset: TERMINAL_BENCH_CATALOG.dataset,
+              dataset: 'unified-8-benchmark-suite-v2',
               repoUrl: TERMINAL_BENCH_CATALOG.repoUrl,
               commitSha: TERMINAL_BENCH_CATALOG.commitSha,
+              totalOfficialTasks: UNIFIED_MANIFEST.totalOfficialTasks,
+              verifiedNativeTasks: TBENCH_TRAJECTORIES.length,
+              manifestVerifiedNative: UNIFIED_MANIFEST.totalVerifiedNative,
+              curatedTb2LiveExec,
+              heavySandboxTasks: UNIFIED_MANIFEST.totalRequiresHeavySandbox,
+              verifiedBySuite: VERIFIED_SUITE_COUNTS,
               catalogTotalTasks: TBENCH_TRAJECTORIES.length,
-              liveExecTasks: TBENCH_TRAJECTORIES.filter((t) => t.execMode === 'live-exec').length,
+              liveExecTasks: TBENCH_TRAJECTORIES.length,
               configuredTtftMs: opts.ttftMs,
               configuredTokPerSec: opts.tokPerSec,
               actualAvgTokPerSec: avgTokPerSec,
@@ -226,10 +261,12 @@ export async function startMockLlmServer(opts: MockLlmServerOptions) {
               peakActiveStreams,
               totalPromptTokens,
               totalCompletionTokens,
+              totalPacedTokens,
               toolCallsEmitted,
               verifiedPassCount,
               verifiedFailCount,
               uniqueTasksExecuted: uniqueTasksSeen.size,
+              uniqueSuitesExecuted: [...uniqueSuitesSeen].sort(),
             }),
           )
           return
@@ -245,7 +282,7 @@ export async function startMockLlmServer(opts: MockLlmServerOptions) {
                   id: opts.modelId,
                   object: 'model',
                   created: 1767000000,
-                  owned_by: 'dsh-server-tbench-2',
+                  owned_by: 'dsh-server-unified-bench',
                 },
               ],
             }),
@@ -269,7 +306,7 @@ export async function startMockLlmServer(opts: MockLlmServerOptions) {
 
           // 1. Background session auto-titling calls stay fast and lightweight
           if (!tag && isAuxiliaryTitlePrompt(body, messages)) {
-            const titleText = 'Terminal-Bench 2.0 Session'
+            const titleText = 'Standard Benchmark Session'
             const stats = await sendTextCompletion({
               res,
               stream,
@@ -282,11 +319,11 @@ export async function startMockLlmServer(opts: MockLlmServerOptions) {
               ttftMs: 20,
               tokPerSec: 1000,
             })
-            recordStreamCompletion(promptTokens, stats.completionTokens, stats.streamSec, false)
+            recordStreamCompletion(promptTokens, stats.completionTokens, stats.completionTokens, stats.streamSec, false)
             return
           }
 
-          // 2. Interactive non-TBENCH prompt from Web UI -> behave like a realistic 200 tok/s coding LLM
+          // 2. Interactive non-benchmark prompt from Web UI -> behave like a realistic 200 tok/s coding LLM
           if (!tag) {
             const lastUser = [...messages].reverse().find((m) => m.role === 'user')
             const userPrompt = extractText(lastUser?.content).trim().slice(0, 240)
@@ -306,28 +343,29 @@ export async function startMockLlmServer(opts: MockLlmServerOptions) {
                 text:
                   `I received your request under the **${opts.modelId}** benchmark model (streaming capped at **${opts.tokPerSec} tokens/sec**).\n\n` +
                   `- **Prompt summary**: ${userPrompt || '(empty)'}\n` +
-                  `- **Loaded dataset**: ${TBENCH_TRAJECTORIES.length} official Terminal-Bench 2.0 tasks from ${TERMINAL_BENCH_CATALOG.repoUrl}\n` +
-                  `- **Tip**: Send any \`[TBENCH:<task-id>:<run-id>:<user>]\` prompt to trigger a full multi-step coding & sandbox verification trajectory.`,
+                  `- **Loaded dataset**: **${TBENCH_TRAJECTORIES.length}** verified-native official coding & terminal tasks across 7 suites (**${UNIFIED_MANIFEST.totalOfficialTasks}** total official tasks indexed)\n` +
+                  `- **Tip**: Send any \`[BENCH|<suite:task-id>|<run-id>|<user>]\` prompt to trigger a full multi-step coding & real sandbox verification trajectory.`,
                 promptTokens,
                 ttftMs: ttft,
                 tokPerSec: opts.tokPerSec,
               })
-              recordStreamCompletion(promptTokens, stats.completionTokens, stats.streamSec, true)
+              recordStreamCompletion(promptTokens, stats.completionTokens, stats.completionTokens, stats.streamSec, true)
             } finally {
               activeStreams = Math.max(0, activeStreams - 1)
             }
             return
           }
 
-          // 3. Official Terminal-Bench 2.0 multi-step coding agent turn
+          // 3. Official Multi-Benchmark coding agent turn
           const traj = getTrajectoryById(tag.taskId) ?? TBENCH_TRAJECTORIES[0]!
           uniqueTasksSeen.add(traj.id)
+          uniqueSuitesSeen.add(traj.suite)
           const steps = traj.buildSteps(tag.runId, tag.userTag)
 
-          // Count tool responses AFTER the latest user message containing [TBENCH:...]
+          // Count tool responses AFTER the latest user message containing [BENCH|...] or [TBENCH:...]
           let lastUserIdx = -1
           for (let i = messages.length - 1; i >= 0; i--) {
-            if (messages[i]?.role === 'user' && extractText(messages[i]?.content).includes('[TBENCH:')) {
+            if (messages[i]?.role === 'user' && matchBenchTag(extractText(messages[i]?.content)) !== null) {
               lastUserIdx = i
               break
             }
@@ -368,17 +406,18 @@ export async function startMockLlmServer(opts: MockLlmServerOptions) {
                 callId,
                 toolName: step.toolName,
                 argsJson,
+                paceArgs: step.paceArgs !== false,
                 promptTokens,
                 tokPerSec: opts.tokPerSec,
               })
-              recordStreamCompletion(promptTokens, stats.completionTokens, stats.streamSec, true)
+              recordStreamCompletion(promptTokens, stats.completionTokens, stats.pacedTokens, stats.streamSec, true)
             } else {
               // Strictly verify golden marker from REAL tool outputs returned by the user's bwrap sandbox!
               const allToolText = toolMessages.map((m) => extractText(m.content)).join('\n')
               const expected = traj.expectedMarker(tag.runId)
               const hasMarker = allToolText.includes(expected)
               const extraGrepOk =
-                traj.id !== 'constraints-scheduling' || allToolText.includes('DTSTART:20240116T110000')
+                traj.officialId !== 'constraints-scheduling' || allToolText.includes('DTSTART:20240116T110000')
               const verified = hasMarker && extraGrepOk
               if (verified) verifiedPassCount++
               else verifiedFailCount++
@@ -398,7 +437,7 @@ export async function startMockLlmServer(opts: MockLlmServerOptions) {
                 ttftMs: 0,
                 tokPerSec: opts.tokPerSec,
               })
-              recordStreamCompletion(promptTokens, stats.completionTokens, stats.streamSec, true)
+              recordStreamCompletion(promptTokens, stats.completionTokens, stats.completionTokens, stats.streamSec, true)
             }
           } finally {
             activeStreams = Math.max(0, activeStreams - 1)
@@ -432,13 +471,16 @@ export async function startMockLlmServer(opts: MockLlmServerOptions) {
       peakActiveStreams,
       totalPromptTokens,
       totalCompletionTokens,
+      totalPacedTokens,
       actualAvgTokPerSec:
-        totalStreamSec > 0 ? Math.round((totalCompletionTokens / totalStreamSec) * 10) / 10 : opts.tokPerSec,
+        totalStreamSec > 0 ? Math.round((totalPacedTokens / totalStreamSec) * 10) / 10 : opts.tokPerSec,
       toolCallsEmitted,
       verifiedPassCount,
       verifiedFailCount,
       uniqueTasksExecuted: uniqueTasksSeen.size,
+      uniqueSuitesExecuted: [...uniqueSuitesSeen].sort(),
       catalogTotalTasks: TBENCH_TRAJECTORIES.length,
+      totalOfficialTasks: UNIFIED_MANIFEST.totalOfficialTasks,
     }),
     close: async () => {
       await new Promise<void>((resolve) => {
@@ -460,11 +502,15 @@ async function sendToolCallCompletion(p: {
   callId: string
   toolName: string
   argsJson: string
+  paceArgs: boolean
   promptTokens: number
   tokPerSec: number
-}): Promise<{ completionTokens: number; streamSec: number }> {
+}): Promise<{ completionTokens: number; pacedTokens: number; streamSec: number }> {
   const completionTokens =
     estimateTokens(p.reasoning) + estimateTokens(p.assistantLead) + estimateTokens(p.argsJson) + 8
+  const nonStreamPaced = p.paceArgs
+    ? completionTokens
+    : estimateTokens(p.reasoning) + estimateTokens(p.assistantLead) + 8
 
   if (!p.stream) {
     p.res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
@@ -499,7 +545,7 @@ async function sendToolCallCompletion(p: {
         },
       }),
     )
-    return { completionTokens, streamSec: 0.01 }
+    return { completionTokens, pacedTokens: nonStreamPaced, streamSec: 0.01 }
   }
 
   p.res.writeHead(200, {
@@ -528,7 +574,10 @@ async function sendToolCallCompletion(p: {
       ],
     })
     sentRole = true
-    if (!ok) return { completionTokens: Math.round(pacer.tokensEmitted), streamSec: pacer.elapsedSec }
+    if (!ok) {
+      const em = Math.round(pacer.tokensEmitted)
+      return { completionTokens: em, pacedTokens: em, streamSec: pacer.elapsedSec }
+    }
     await pacer.pace(chunk)
   }
 
@@ -548,12 +597,19 @@ async function sendToolCallCompletion(p: {
       ],
     })
     sentRole = true
-    if (!ok) return { completionTokens: Math.round(pacer.tokensEmitted), streamSec: pacer.elapsedSec }
+    if (!ok) {
+      const em = Math.round(pacer.tokensEmitted)
+      return { completionTokens: em, pacedTokens: em, streamSec: pacer.elapsedSec }
+    }
     await pacer.pace(chunk)
   }
 
-  // 3. Stream tool_call header + chunked arguments at strictly <= tokPerSec
-  const argChunks = splitIntoTokenChunks(p.argsJson)
+  // 3. Stream tool_call header + chunked arguments
+  //    When paceArgs === false (fixture unpacking only), stream args in 8KB chunks unpaced so
+  //    50KB+ official test arrays do not distort 200 tok/s LLM streaming measurements.
+  const argChunks = p.paceArgs
+    ? splitIntoTokenChunks(p.argsJson)
+    : splitIntoTokenChunks(p.argsJson, UNPACED_CHUNK_CHARS)
   const firstArg = argChunks[0] ?? ''
   if (
     !writeSse(p.res, {
@@ -580,9 +636,12 @@ async function sendToolCallCompletion(p: {
       ],
     })
   ) {
-    return { completionTokens: Math.round(pacer.tokensEmitted), streamSec: pacer.elapsedSec }
+    const em = Math.round(pacer.tokensEmitted)
+    return { completionTokens: em, pacedTokens: em, streamSec: pacer.elapsedSec }
   }
-  await pacer.pace(p.toolName + firstArg)
+  if (p.paceArgs) {
+    await pacer.pace(p.toolName + firstArg)
+  }
 
   for (let i = 1; i < argChunks.length; i++) {
     const chunk = argChunks[i]!
@@ -601,11 +660,19 @@ async function sendToolCallCompletion(p: {
         },
       ],
     })
-    if (!ok) return { completionTokens: Math.round(pacer.tokensEmitted), streamSec: pacer.elapsedSec }
-    await pacer.pace(chunk)
+    if (!ok) {
+      const em = Math.round(pacer.tokensEmitted)
+      return { completionTokens: em, pacedTokens: em, streamSec: pacer.elapsedSec }
+    }
+    if (p.paceArgs) {
+      await pacer.pace(chunk)
+    }
   }
 
-  const finalCompletionTokens = Math.max(1, Math.round(pacer.tokensEmitted))
+  const pacedTokens = Math.max(1, Math.round(pacer.tokensEmitted))
+  const finalCompletionTokens = p.paceArgs
+    ? pacedTokens
+    : Math.max(pacedTokens, pacedTokens + estimateTokens(p.argsJson))
   writeSse(p.res, {
     id: p.completionId,
     object: 'chat.completion.chunk',
@@ -622,7 +689,7 @@ async function sendToolCallCompletion(p: {
     p.res.write('data: [DONE]\n\n')
     p.res.end()
   }
-  return { completionTokens: finalCompletionTokens, streamSec: pacer.elapsedSec }
+  return { completionTokens: finalCompletionTokens, pacedTokens, streamSec: pacer.elapsedSec }
 }
 
 async function sendTextCompletion(p: {
@@ -737,20 +804,22 @@ async function sendTextCompletion(p: {
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  const host = process.env.MOCK_LLM_HOST ?? '0.0.0.0'
-  const port = Number(process.env.MOCK_LLM_PORT ?? 4900)
-  const modelId = process.env.MOCK_LLM_MODEL ?? 'tbench-replay-v1'
-  const ttftMs = Number(process.env.MOCK_LLM_TTFT_MS ?? 320)
-  const tokPerSec = Number(process.env.MOCK_LLM_TOK_PER_SEC ?? 200)
+  void (async () => {
+    const host = process.env.MOCK_LLM_HOST ?? '0.0.0.0'
+    const port = Number(process.env.MOCK_LLM_PORT ?? 4900)
+    const modelId = process.env.MOCK_LLM_MODEL ?? 'tbench-replay-v1'
+    const ttftMs = Number(process.env.MOCK_LLM_TTFT_MS ?? 320)
+    const tokPerSec = Number(process.env.MOCK_LLM_TOK_PER_SEC ?? 200)
 
-  const inst = await startMockLlmServer({ host, port, modelId, ttftMs, tokPerSec })
-  console.log(
-    `[dsh-mock-llm] listening on ${host}:${port} (model=${modelId}, ttft=${ttftMs}ms, speed=${tokPerSec} tok/s, dataset=${TERMINAL_BENCH_CATALOG.dataset} [${TBENCH_TRAJECTORIES.length} tasks])`,
-  )
-  const shutdown = async () => {
-    await inst.close()
-    process.exit(0)
-  }
-  process.on('SIGTERM', () => void shutdown())
-  process.on('SIGINT', () => void shutdown())
+    const inst = await startMockLlmServer({ host, port, modelId, ttftMs, tokPerSec })
+    console.log(
+      `[dsh-mock-llm] listening on ${host}:${port} (model=${modelId}, ttft=${ttftMs}ms, speed=${tokPerSec} tok/s, catalog=${TBENCH_TRAJECTORIES.length} verified-native / ${UNIFIED_MANIFEST.totalOfficialTasks} official tasks across 7 runnable suites)`,
+    )
+    const shutdown = async () => {
+      await inst.close()
+      process.exit(0)
+    }
+    process.on('SIGTERM', () => void shutdown())
+    process.on('SIGINT', () => void shutdown())
+  })()
 }

@@ -1,18 +1,19 @@
 #!/usr/bin/env node
 /**
- * Realistic Multi-User × Multi-Session Terminal-Bench 2.0 Live Simulator for `dsh-server` v2.
+ * Realistic Multi-User × Multi-Session Multi-Benchmark Live Simulator for `dsh-server` v2.
  *
- * Unlike synthetic simultaneous stress bursts, this simulator emulates realistic
- * multi-user coding workflows backed by ALL 89 official Terminal-Bench 2.0 tasks
- * (https://github.com/harbor-framework/terminal-bench-2) and a 200 tokens/sec
- * streaming reasoning+tool-calling Mock LLM:
+ * Emulates realistic multi-user coding & terminal workflows backed by the Unified
+ * 8-Benchmark Official Catalog (2,770 official tasks; 960 verified-native executable
+ * tasks across 7 runnable suites: Alibaba Terminal-Bench Pro, Harbor Terminal-Bench 3.0 & 2.0,
+ * EvalPlus HumanEval+ & MBPP+, Aider Polyglot Python+JS, BigCodeBench; + 1,819 heavy-sandbox
+ * tasks indexed incl. SWE-bench Verified) and a 200 tokens/sec streaming reasoning+tool-calling Mock LLM:
  *
  *   - N real users (`user0..user9`), each logging in ONCE (reusing their own cookie)
  *   - Each user opens K concurrent parallel sessions (default: 10 users × 3 sessions = 30 active sessions)
  *   - Staggered human-like user arrival & session launch jitter + inter-task think time
- *   - Random sampling across ALL 89 official Terminal-Bench 2.0 tasks (16 categories, easy/medium/hard)
+ *   - Stratified balanced sampling across selected suites (`--suite=all` or comma-separated suites)
  *   - Real full-duplex WebSocket `/api/remote.mux` (`session/follow` + `assistantStream: true`)
- *   - Real `write`/`grep`/`bash` (`git`, `python3`) execution in isolated `bwrap` sandboxes
+ *   - Real `write`/`grep`/`bash` (`git`, `python3`, `pytest`, `node`) execution in isolated `bwrap` sandboxes
  *   - Strict 200 tokens/sec LLM streaming verification + golden output assertion + live `/api/ops/*` telemetry
  *   - Non-destructive: automatically restores modified test quotas and deletes temporary mock key on exit
  *
@@ -24,6 +25,7 @@
  *     --admin-user=admin --admin-pass=ding1032 \
  *     --user-prefix=user --user-pass=ding1032 \
  *     --users=10 --sessions-per-user=3 --tasks-per-session=2 \
+ *     --suite=all \
  *     --user-stagger-ms=4000 --session-stagger-ms=1500 --think-ms=1800 \
  *     --seed=20261230 --cleanup
  */
@@ -33,7 +35,8 @@ import fsp from 'node:fs/promises'
 import { performance } from 'node:perf_hooks'
 import {
   TBENCH_TRAJECTORIES,
-  TERMINAL_BENCH_CATALOG,
+  UNIFIED_MANIFEST,
+  VERIFIED_SUITE_COUNTS,
   type TrajectoryDefinition,
 } from './tbench-trajectories.ts'
 
@@ -54,6 +57,7 @@ interface CliArgs {
   thinkMs: number
   taskTimeoutMs: number
   seed: number
+  suite: string
   execFilter: 'all' | 'live-exec' | 'script-verify'
   cleanup: boolean
   reportOut?: string
@@ -77,6 +81,7 @@ function parseArgs(): CliArgs {
     thinkMs: 1_800,
     taskTimeoutMs: 120_000,
     seed: 20261230,
+    suite: 'all',
     execFilter: 'all',
     cleanup: true,
   }
@@ -109,6 +114,7 @@ function parseArgs(): CliArgs {
     else if (k === '--think-ms') args.thinkMs = Math.max(0, Number(v) || 0)
     else if (k === '--timeout-ms') args.taskTimeoutMs = Math.max(15_000, Number(v) || 120_000)
     else if (k === '--seed') args.seed = v === 'random' ? Date.now() : Number(v) || 20261230
+    else if (k === '--suite') args.suite = v.trim() || 'all'
     else if (k === '--exec-filter' && (v === 'all' || v === 'live-exec' || v === 'script-verify')) args.execFilter = v
     else if (k === '--report-out') args.reportOut = v
   }
@@ -219,6 +225,10 @@ interface SessionTaskResult {
   sessionSlot: number
   taskIndex: number
   taskId: string
+  officialId: string
+  suite: string
+  language: string
+  verifierType: string
   sourceUrl: string
   category: string
   difficulty: string
@@ -458,6 +468,10 @@ async function runSingleSessionTask(opts: {
       sessionSlot: opts.sessionSlot,
       taskIndex: opts.taskIndex,
       taskId: opts.trajectory.id,
+      officialId: opts.trajectory.officialId,
+      suite: opts.trajectory.suite,
+      language: opts.trajectory.language,
+      verifierType: opts.trajectory.verifierType,
       sourceUrl: opts.trajectory.sourceUrl,
       category: opts.trajectory.category,
       difficulty: opts.trajectory.difficulty,
@@ -480,6 +494,10 @@ async function runSingleSessionTask(opts: {
       sessionSlot: opts.sessionSlot,
       taskIndex: opts.taskIndex,
       taskId: opts.trajectory.id,
+      officialId: opts.trajectory.officialId,
+      suite: opts.trajectory.suite,
+      language: opts.trajectory.language,
+      verifierType: opts.trajectory.verifierType,
       sourceUrl: opts.trajectory.sourceUrl,
       category: opts.trajectory.category,
       difficulty: opts.trajectory.difficulty,
@@ -507,6 +525,10 @@ interface MockHealth {
   dataset?: string
   repoUrl?: string
   commitSha?: string
+  totalOfficialTasks?: number
+  verifiedNativeTasks?: number
+  heavySandboxTasks?: number
+  verifiedBySuite?: Record<string, number>
   catalogTotalTasks?: number
   liveExecTasks?: number
   configuredTtftMs?: number
@@ -518,10 +540,12 @@ interface MockHealth {
   peakActiveStreams?: number
   totalPromptTokens?: number
   totalCompletionTokens?: number
+  totalPacedTokens?: number
   toolCallsEmitted?: number
   verifiedPassCount?: number
   verifiedFailCount?: number
   uniqueTasksExecuted?: number
+  uniqueSuitesExecuted?: string[]
 }
 
 async function fetchMockHealth(mockUrl: string): Promise<MockHealth | null> {
@@ -535,21 +559,36 @@ async function main() {
   const args = parseArgs()
   const rng = createRng(args.seed)
 
-  const candidatePool =
-    args.execFilter === 'all'
-      ? TBENCH_TRAJECTORIES
-      : TBENCH_TRAJECTORIES.filter((t) => t.execMode === args.execFilter)
+  const requestedSuites =
+    args.suite === 'all'
+      ? null
+      : new Set(
+          args.suite
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+        )
+
+  const candidatePool = TBENCH_TRAJECTORIES.filter((t) => {
+    if (args.execFilter !== 'all' && t.execMode !== args.execFilter) return false
+    if (requestedSuites && !requestedSuites.has(t.suite)) return false
+    return true
+  })
   if (candidatePool.length === 0) {
-    throw new Error(`No trajectories match --exec-filter=${args.execFilter}`)
+    throw new Error(
+      `No trajectories match --suite=${args.suite} --exec-filter=${args.execFilter}. Available suites: ${Object.keys(VERIFIED_SUITE_COUNTS).join(', ')}`,
+    )
   }
 
   const targetConcurrentSessions = args.users * args.sessionsPerUser
   const totalScheduledTasks = targetConcurrentSessions * args.tasksPerSession
 
-  console.log('=== DSH Server v2 Realistic Multi-User × Multi-Session Terminal-Bench 2.0 Simulator ===')
-  console.log(`Dataset: ${TERMINAL_BENCH_CATALOG.dataset} (${TERMINAL_BENCH_CATALOG.repoUrl} @ ${TERMINAL_BENCH_CATALOG.commitSha.slice(0, 10)})`)
+  console.log('=== DSH Server v2 Realistic Multi-User × Multi-Session Multi-Benchmark Simulator ===')
   console.log(
-    `Catalog: ${TBENCH_TRAJECTORIES.length} official tasks (${TBENCH_TRAJECTORIES.filter((t) => t.execMode === 'live-exec').length} live-exec + ${TBENCH_TRAJECTORIES.filter((t) => t.execMode === 'script-verify').length} script-verify) | Pool=${candidatePool.length}`,
+    `Unified Catalog: ${UNIFIED_MANIFEST.totalOfficialTasks} official tasks across 8 suites | ${TBENCH_TRAJECTORIES.length} verified-native runnable across ${Object.keys(VERIFIED_SUITE_COUNTS).length} suites | ${UNIFIED_MANIFEST.totalRequiresHeavySandbox} heavy-sandbox indexed`,
+  )
+  console.log(
+    `Selected Suite Filter: --suite=${args.suite} (Pool=${candidatePool.length} verified-native tasks) | Breakdown=${JSON.stringify(VERIFIED_SUITE_COUNTS)}`,
   )
   console.log(
     `Workload: ${args.users} users × ${args.sessionsPerUser} concurrent sessions/user = ${targetConcurrentSessions} parallel sessions (${totalScheduledTasks} total tasks, seed=${args.seed})`,
@@ -667,20 +706,47 @@ async function main() {
     )
   }
 
-  // 4. Assign random official Terminal-Bench 2.0 tasks to every (user, sessionSlot, taskIndex)
-  //    Using a shuffled deck so tasks spread broadly across all 89 official tasks with zero duplicates per user!
-  let deck = shuffleWithRng(candidatePool, rng)
-  let deckCursor = 0
-  const drawRandomTask = (exclude: Set<string>): TrajectoryDefinition => {
-    for (let attempts = 0; attempts < candidatePool.length * 2; attempts++) {
-      if (deckCursor >= deck.length) {
-        deck = shuffleWithRng(candidatePool, rng)
-        deckCursor = 0
+  // 4. Stratified balanced sampling across ALL selected benchmark suites so multi-user runs
+  //    cover Terminal-Bench Pro, TB-3.0, TB-2.0, HumanEval+, MBPP+, Aider Polyglot, and BigCodeBench evenly!
+  const bySuitePool = new Map<string, TrajectoryDefinition[]>()
+  for (const traj of candidatePool) {
+    const arr = bySuitePool.get(traj.suite) ?? []
+    arr.push(traj)
+    bySuitePool.set(traj.suite, arr)
+  }
+  const activeSuites = [...bySuitePool.keys()].sort()
+  const suiteDecks = new Map<string, { items: TrajectoryDefinition[]; cursor: number }>()
+  for (const s of activeSuites) {
+    suiteDecks.set(s, { items: shuffleWithRng(bySuitePool.get(s)!, rng), cursor: 0 })
+  }
+  let suiteOrder = shuffleWithRng(activeSuites, rng)
+  let suiteIdx = 0
+
+  const drawFromSuite = (suiteName: string, exclude: Set<string>): TrajectoryDefinition | null => {
+    const deck = suiteDecks.get(suiteName)
+    if (!deck || deck.items.length === 0) return null
+    for (let tries = 0; tries < deck.items.length * 2; tries++) {
+      if (deck.cursor >= deck.items.length) {
+        deck.items = shuffleWithRng(bySuitePool.get(suiteName)!, rng)
+        deck.cursor = 0
       }
-      const picked = deck[deckCursor++]!
+      const picked = deck.items[deck.cursor++]!
       if (!exclude.has(picked.id)) return picked
     }
-    return deck[deckCursor++ % deck.length]!
+    return deck.items[deck.cursor++ % deck.items.length]!
+  }
+
+  const drawRandomTask = (exclude: Set<string>): TrajectoryDefinition => {
+    for (let round = 0; round < activeSuites.length * 2; round++) {
+      if (suiteIdx >= suiteOrder.length) {
+        suiteOrder = shuffleWithRng(activeSuites, rng)
+        suiteIdx = 0
+      }
+      const sName = suiteOrder[suiteIdx++]!
+      const picked = drawFromSuite(sName, exclude)
+      if (picked && !exclude.has(picked.id)) return picked
+    }
+    return candidatePool[Math.floor(rng() * candidatePool.length)]!
   }
 
   const userTaskPlans = testUsers.map((u) => {
@@ -806,6 +872,10 @@ async function main() {
                 sessionSlot: s,
                 taskIndex: t,
                 taskId: traj.id,
+                officialId: traj.officialId,
+                suite: traj.suite,
+                language: traj.language,
+                verifierType: traj.verifierType,
                 sourceUrl: traj.sourceUrl,
                 category: traj.category,
                 difficulty: traj.difficulty,
@@ -849,6 +919,10 @@ async function main() {
                 sessionSlot: s,
                 taskIndex: t,
                 taskId: traj.id,
+                officialId: traj.officialId,
+                suite: traj.suite,
+                language: traj.language,
+                verifierType: traj.verifierType,
                 sourceUrl: traj.sourceUrl,
                 category: traj.category,
                 difficulty: traj.difficulty,
@@ -946,10 +1020,12 @@ async function main() {
   const passed = allResults.filter((r) => r.passed)
   const failed = allResults.filter((r) => !r.passed)
   const uniqueTasksRun = [...new Set(allResults.map((r) => r.taskId))].sort()
+  const uniqueSuitesRun = [...new Set(allResults.map((r) => r.suite))].sort()
   const uniqueCategoriesRun = [...new Set(allResults.map((r) => r.category))].sort()
 
   const workerDist: Record<string, number> = {}
   const perUserSummary: Record<string, { passed: number; total: number; worker: string; tasks: string[] }> = {}
+  const bySuite: Record<string, { passed: number; total: number; passRatePct: number }> = {}
   const byMode: Record<string, { passed: number; total: number }> = {}
   const byDifficulty: Record<string, { passed: number; total: number }> = {}
 
@@ -961,6 +1037,10 @@ async function main() {
     if (r.workerNode) u.worker = r.workerNode
     u.tasks.push(r.taskId)
 
+    const s = (bySuite[r.suite] ??= { passed: 0, total: 0, passRatePct: 0 })
+    s.total++
+    if (r.passed) s.passed++
+
     const m = (byMode[r.execMode] ??= { passed: 0, total: 0 })
     m.total++
     if (r.passed) m.passed++
@@ -969,6 +1049,9 @@ async function main() {
     d.total++
     if (r.passed) d.passed++
   }
+  for (const s of Object.values(bySuite)) {
+    s.passRatePct = Math.round((s.passed / Math.max(1, s.total)) * 1000) / 10
+  }
 
   const ttfts = allResults.map((r) => r.ttftMs).filter((v): v is number => v !== null)
   const createMs = allResults.map((r) => r.sessionCreateMs).filter((v) => v > 0)
@@ -976,12 +1059,18 @@ async function main() {
 
   const summary = {
     generatedAt: new Date().toISOString(),
-    dataset: TERMINAL_BENCH_CATALOG.dataset,
-    datasetRepoUrl: TERMINAL_BENCH_CATALOG.repoUrl,
-    datasetCommitSha: TERMINAL_BENCH_CATALOG.commitSha,
+    dataset: 'unified-8-benchmark-suite-v2',
+    catalog: {
+      totalOfficialTasks: UNIFIED_MANIFEST.totalOfficialTasks,
+      verifiedNativeTasks: TBENCH_TRAJECTORIES.length,
+      heavySandboxIndexedTasks: UNIFIED_MANIFEST.totalRequiresHeavySandbox,
+      verifiedBySuite: VERIFIED_SUITE_COUNTS,
+      sources: UNIFIED_MANIFEST.sources,
+    },
     catalogTotalTasks: TBENCH_TRAJECTORIES.length,
     config: {
       url: args.url,
+      suite: args.suite,
       users: args.users,
       sessionsPerUser: args.sessionsPerUser,
       tasksPerSession: args.tasksPerSession,
@@ -1001,7 +1090,9 @@ async function main() {
       wallTimeSec,
       peakConcurrentSessions,
       uniqueTasksSampled: uniqueTasksRun.length,
+      uniqueSuitesCovered: uniqueSuitesRun.length,
       uniqueCategoriesCovered: uniqueCategoriesRun.length,
+      bySuite,
       byMode,
       byDifficulty,
     },
@@ -1033,7 +1124,17 @@ async function main() {
     perUserSummary,
     sampledTasks: uniqueTasksRun.map((id) => {
       const first = allResults.find((r) => r.taskId === id)!
-      return { id, execMode: first.execMode, category: first.category, difficulty: first.difficulty, sourceUrl: first.sourceUrl }
+      return {
+        id,
+        officialId: first.officialId,
+        suite: first.suite,
+        language: first.language,
+        verifierType: first.verifierType,
+        execMode: first.execMode,
+        category: first.category,
+        difficulty: first.difficulty,
+        sourceUrl: first.sourceUrl,
+      }
     }),
     errors: failed.map((f) => `${f.username}[S${f.sessionSlot}]/${f.taskId}: ${f.error ?? 'unknown'}`).slice(0, 20),
   }
@@ -1043,18 +1144,22 @@ async function main() {
     console.log(`\n[report] Saved detailed JSON report to ${args.reportOut}`)
   }
 
-  console.log('\n=== REALISTIC SIMULATION SUMMARY ===')
+  console.log('\n=== REALISTIC MULTI-BENCHMARK SIMULATION SUMMARY ===')
   console.log(
     `Result: ${summary.outcome.passedTasks}/${summary.outcome.totalTasks} PASSED (${summary.outcome.passRatePct}%) in ${summary.outcome.wallTimeSec}s | Peak Concurrent Sessions=${summary.outcome.peakConcurrentSessions}/${targetConcurrentSessions}`,
   )
   console.log(
-    `Dataset Coverage: ${summary.outcome.uniqueTasksSampled}/${TBENCH_TRAJECTORIES.length} distinct official Terminal-Bench 2.0 tasks across ${summary.outcome.uniqueCategoriesCovered}/16 categories`,
+    `Dataset Coverage: ${summary.outcome.uniqueTasksSampled}/${TBENCH_TRAJECTORIES.length} distinct verified-native tasks across ${summary.outcome.uniqueSuitesCovered}/${Object.keys(VERIFIED_SUITE_COUNTS).length} suites & ${summary.outcome.uniqueCategoriesCovered} categories (Total Official Indexed: ${UNIFIED_MANIFEST.totalOfficialTasks})`,
   )
+  console.log('\n| Benchmark Suite | Pass | Total | Pass Rate | Verified Pool |')
+  console.log('|---|---:|---:|---:|---:|')
+  for (const [suiteName, st] of Object.entries(bySuite).sort(([a], [b]) => a.localeCompare(b))) {
+    console.log(
+      `| ${suiteName} | ${st.passed} | ${st.total} | ${st.passRatePct}% | ${VERIFIED_SUITE_COUNTS[suiteName] ?? 0} |`,
+    )
+  }
   console.log(
-    `Breakdown: live-exec=${byMode['live-exec']?.passed ?? 0}/${byMode['live-exec']?.total ?? 0}, script-verify=${byMode['script-verify']?.passed ?? 0}/${byMode['script-verify']?.total ?? 0} | easy=${byDifficulty['easy']?.passed ?? 0}/${byDifficulty['easy']?.total ?? 0}, medium=${byDifficulty['medium']?.passed ?? 0}/${byDifficulty['medium']?.total ?? 0}, hard=${byDifficulty['hard']?.passed ?? 0}/${byDifficulty['hard']?.total ?? 0}`,
-  )
-  console.log(
-    `LLM Streaming (200 tok/s cap): per-stream measured=${summary.llmMetrics.measuredPerStreamTokPerSec} tok/s | aggregate cluster=${summary.llmMetrics.aggregateClusterTokPerSec} tok/s | completionTokens=${summary.llmMetrics.completionTokens} (~${summary.llmMetrics.avgCompletionTokensPerTask} tok/task) | llmCalls=${summary.llmMetrics.llmRequests} | toolCalls=${summary.llmMetrics.toolCallsExecuted} | peakStreams=${summary.llmMetrics.peakConcurrentLlmStreams}`,
+    `\nLLM Streaming (200 tok/s cap): per-stream measured=${summary.llmMetrics.measuredPerStreamTokPerSec} tok/s | aggregate cluster=${summary.llmMetrics.aggregateClusterTokPerSec} tok/s | completionTokens=${summary.llmMetrics.completionTokens} (~${summary.llmMetrics.avgCompletionTokensPerTask} tok/task) | llmCalls=${summary.llmMetrics.llmRequests} | toolCalls=${summary.llmMetrics.toolCallsExecuted} | peakStreams=${summary.llmMetrics.peakConcurrentLlmStreams}`,
   )
   console.log(
     `Latencies: login p50/p95=${summary.latencyMs.loginP50}/${summary.latencyMs.loginP95}ms | create p50/p95=${summary.latencyMs.sessionCreateP50}/${summary.latencyMs.sessionCreateP95}ms | TTFT p50/p95=${summary.latencyMs.ttftP50}/${summary.latencyMs.ttftP95}ms | E2E p50/p95=${summary.latencyMs.taskE2eP50}/${summary.latencyMs.taskE2eP95}ms`,
@@ -1062,7 +1167,7 @@ async function main() {
   console.log(
     `Cluster Peak: CPU=${telemetry.peakCpuPct}% | RAM=${telemetry.peakMemPct}% | WorkerRSS=${telemetry.peakWorkerRssMb}MB (${JSON.stringify(telemetry.workerRssByNode)}) | SandboxRSS=${telemetry.peakSandboxRssMb}MB | ELp99=${telemetry.peakEventLoopP99Ms}ms | WS=${telemetry.peakActiveWs} | SbxRun=${telemetry.peakRunningSandboxes} Q=${telemetry.peakQueuedSandboxes} | Workers=${JSON.stringify(workerDist)}`,
   )
-  console.log('\n| User | Worker | Pass | Sampled Official Terminal-Bench 2.0 Tasks |')
+  console.log('\n| User | Worker | Pass | Sampled Official Benchmark Tasks |')
   console.log('|---|---|---:|---|')
   for (const [uname, info] of Object.entries(perUserSummary).sort(([a], [b]) => a.localeCompare(b))) {
     console.log(`| ${uname} | ${info.worker} | ${info.passed}/${info.total} | ${info.tasks.join(', ')} |`)
