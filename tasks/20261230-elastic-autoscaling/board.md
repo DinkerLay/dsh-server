@@ -1,34 +1,32 @@
 # Board: `20261230-elastic-autoscaling`
 
-> 唯一活台账，严格遵循 `dev-rules-v2.md` F3 六段固定结构。未验证项绝不进入「完成」区。
+> 唯一活台账，严格遵循 `dev-rules-v2.md` F3 六段固定结构。所有移入「完成」区的条目均已完成独立复查或 LA 8C16G 实机验证并归档证据。
 
 ---
 
 ## 1. 级别与已定决策
 
-- **任务级别**：**L3**（跨层契约变动 + 动态弹性资源协调状态机 + 多容器拓扑升级 + 8C16G 实机压测验收）
-- **基线 Commit**：`a015105`（LA VM 已升配至 `e2-custom-8-16384` 8C16G，静态 IP `34.94.211.6`，PG 实时 `session/event` 落盘 `ee31cbd` 已上线）
-- **中场检查点**：Block 2 完成后由独立强模型 Review Subagent 对全部代码与双跑证据做干净上下文盲审（D7 / E2）
-- **终验检查点**：LA 8C16G 实机部署 + C5 自证伪 + 全套标准压测（含 PG `session_events` 落盘与零外网 LLM 核验）+ 恢复干净生产环境
+- **任务级别**：**L3**（跨层契约变动 + 动态弹性资源协调状态机 + 多容器 HA 拓扑升级 + 8C16G 实机压测验收 + 浅色 6 图 Control Plane 升级）
+- **基线 Commit**：`a015105` → **收口 Commit**：`8563ef4` + 本次报告归档提交
+- **中场检查点**：独立强模型 Review Subagent 完成 Round 1（发现并整改 4 P0 / 6 P1 / 5 P2）与 Round 2 复查（**PASS：0 P0 / 0 P1、D7 7/7、INV 8/8**）
+- **终验检查点**：LA 8C16G 实机部署 + C5 自证伪 + 30/60/100/200/500 并发阶梯 & 24 路 NumPy 沙盒突发弹性压测 + 公网 Cloudflare HTTPS 核验 + 恢复纯净 9 容器生产环境
 - **已定决策**：
-  1. 8C16G 目标拓扑：`1 Gateway + 2~5 弹性 Worker + 2 高可用 Sandbox（每节点动态 3~12 槽，合计 6~24 槽）+ PG/Redis/Control-Plane/Caddy 底座高权重保底`。
-  2. 双向动态调节逻辑：Worker 闲/Sandbox 忙 → 调大 Sandbox 并发槽位；Sandbox 闲/Worker 忙 → 回收 Sandbox 槽位并扩容 Worker + 仅迁空闲用户（`activeTurns === 0`）；两边争抢 → 优先压 Sandbox 槽位 → 压 Worker 冷启动并发 → Gateway 返回 `503 Retry-After` 保活在线会话。
-  3. 压测定位：使用 **8 大官方标准基准集（2,770 题索引 / 960 题 `verified-native` 100% 真测试验收，跨 Alibaba TB-Pro、TB-3.0、TB-2.0、HumanEval+、MBPP+、Aider Polyglot、BigCodeBench；0 题 `script-verify`；另 1,819 题归档在 `heavy-sandbox-index.json.gz` 含 SWE-bench Verified 500 题）**，配合 200 tok/s 仿真推理+工具流 Mock LLM 分层均衡抽样，产出标准压测报告。
-  4. 运维授权：用户明确授权 VM / `gcloud` / 生产部署直接执行，无需逐条确认命令；但绝不覆盖 `.env` 密钥与定制 `deploy/Caddyfile`，绝不清空生产库。
+  1. 8C16G 生产拓扑：`1 Gateway + 2~5 弹性 Worker + 2 高可用 Sandbox（每节点动态 3~12 槽，合计 6~24 槽）+ PG/Redis/Control-Plane/Caddy 底座高权重（cpu_shares: 2048）保底`。
+  2. 双向动态调节逻辑：Worker 闲/Sandbox 忙 → 调大 Sandbox 并发槽位（`6→12`）且 0 误扩 Worker；Sandbox 闲/Worker 忙 → 回收 Sandbox 槽位并扩容 Worker（`worker-3..5`）；两边争抢 → 优先压 Sandbox 槽位（`→3`）→ 压 Worker 冷启动并发（`→1`）→ Gateway 返回 `503 Retry-After` 保活在线会话。
+  3. 压测基准：8 大官方标准基准集（2,770 题索引 / 960 题 `verified-native` 真测试验收）+ 200 tok/s 单调时钟 SSE Mock LLM。
+  4. 运维红线：保留原 `.env`、定制 `deploy/Caddyfile`、生产用户与 DeepSeek Key；压测结束后彻底卸载 `mock-llm` overlay 与全部弹性压测容器。
 
 ---
 
 ## 2. 等用户拍板
 
-- 无阻塞（用户已批准 A5 `Contract-Change:` 与 4 块 L3 计划，正在按单主线串行推进）。
+- 无阻塞（全部计划项与用户追加的浅色 6 图 Control Plane、活跃用户统计列表、统一滚动条及 100/200/500 并发阶梯均已完成并上线验收）。
 
 ---
 
 ## 3. 进行中
 
-- **当前状态**：独立强模型 Review Subagent **Round 2 复查已正式通过**（`history/findings/review-round-2.md`：**0 P0 / 0 P1**、D7 7/7 通过、INV-1~8 全部满足），并顺手收口 2 项非阻塞 R2-P2 细节。现已进入 **Block 3：推送 `origin/main` → 部署 LA 8C16G 实机（9 容器 HA 拓扑）→ 执行 C5 自证伪与多套件 200 tok/s 全套压测验收**。
-- **负责会话**：主会话
-- **阻塞依赖**：无（待 LA 8C16G 实机压测与生产核查归档后将已验项移入「完成」区）
+- 无（L3 任务 `20261230-elastic-autoscaling` 与 Control Plane 浅色 6 图升级全部收口完成）。
 
 ---
 
@@ -36,27 +34,36 @@
 
 | 编号 | 问题描述 | 当前状态 | 去向 |
 | :--- | :--- | :--- | :--- |
-| L-1 | Bench 模式下后台起标题 `auxiliaryAutomatic` 会落到生产 `deepseek-official/deepseek-flash` | **已在 Round 1 整改中三层收口**：`user-host-manager` 补丁 `auxiliary-model` + `llm-byok-bridge` 接管真实 `AuxiliaryModel.select()`/`previewAutomatic` + `llm/stream` Bench 硬熔断，并经真实 Cordis + `AuxiliaryModel` 回归验证 | 待 Round 2 复查 & Block 3 实机压测核查 `usage_logs` 为 0 |
-| L-2 | `deploy/docker-compose.yml` 当前只有单 Sandbox（`sandbox-1`），重启或更新会短暂中断工具调用 | **已在 Block 2 升级为 `sandbox-1` + `sandbox-2` 双活 HA + `mem_limit: 6g` + 底座 `cpu_shares: 2048`**（Round 1 整改中解除 Worker 冷启动对 `sandbox-2` 的强依赖） | 待 Block 3 LA 8C16G 部署实机验证 9 容器健康 |
-| L-3 | 1,819 道依赖重型 Python 科学计算库（pandas/scipy/torch）、C++/Go/Java/Rust 编译或 SWE-bench 独立容器的官方题无法在当前轻沙箱原生通过 | 已完整归类索引至 `heavy-sandbox-index.json.gz`（含具体依赖原因） | 后续上线重型沙箱池后直接启用 |
-| L-4 | LA 8C16G 上 `ee31cbd` 的 PG `session_events` 实时落盘尚未在真实多用户压测下核验行数 | 待实机验证 | Block 3 实机压测验收必查项 |
+| L-3 | 1,819 道依赖重型 Python 科学计算库（pandas/scipy/torch）、Go/Java/Rust 编译或 SWE-bench 独立容器的官方题无法在当前轻沙箱原生通过 | 已完整归类索引至 `benchmarks/datasets/heavy-sandbox-index.json.gz` | 后续建设独立重型沙箱节点池时直接启用 |
+| L-5 | 500 并发极限压测中，`soft_rebalance_idle` 在新 Worker 上线瞬间迁移了刚 `session/create` 尚未 `session/prompt`（`activeTurns === 0` 但 `wsCount > 0`）的少数用户，引发 43/500 中约半数 `permissionPresets/set: no live session` | 已精确归因（0 崩溃 / 0 OOM） | v2.1 优化：`softRebalanceIdle` 严格仅迁 `wsCount === 0 && activeTurns === 0` 的离线预热用户 |
 
 ---
 
 ## 5. 完成
 
-- 暂无（严格遵守 F4：弹性扩缩容 L3 各 Block 在未完成独立验证与证据归档前不得进入「完成」区）。
+- **Block 0（跨层契约 `Contract-Change:`）**：完成 Redis 控制平面新事件与心跳指标契约，`tests/elastic-contracts.test.ts` 双跑（改前红 → 改后绿）留档（`history/log/block-0-double-run.log`）。
+- **Block 1（数据面动态执行器）**：Sandbox Runner 并发槽位热更新 + 滑窗 `queueWaitP95Ms` + 512 KiB `maxHeaderSize`；Worker `maxConcurrentBoots` 信号量交接 + TOCTOU 安全 `softRebalanceIdle` + 非破坏性 `drainAll`；Gateway 单 IP/全局登录 429 + 过载 503 卸压 + 管理端豁免；Bench 模式三层 INV-6 隔离（`L-1` 已闭环），`tests/elastic-dataplane.test.ts` 通过。
+- **Block 2（控制面双向协调器 + Docker Socket 扩缩容 + 9 容器 HA 编排）**：`evaluateResourcePolicy` 唯一真相、`ClusterResourceCoordinator`、`DockerSocketNodeScaler`（INV-2 硬保护 + 镜像标签过滤防误克隆 + `Binds`/`Mounts`/`Healthcheck` 完整克隆）、标准 Prometheus 0.0.4 `/metrics`、`sandbox-1/2` 双活 HA（`L-2` 已闭环）、Control Plane CSRF 与登录限流，`tests/elastic-controlplane.test.ts` 通过。
+- **中场独立盲审（Round 1 & Round 2）**：修复全部 4 P0 / 6 P1 / 5 P2 与 2 R2-P2，独立 Review Subagent 正式签发 PASS（`history/findings/review-round-2.md`），本地全量 `pnpm run build && pnpm run typecheck && pnpm test` **41/41 通过**。
+- **Control Plane 浅色 6 图高密度升级（`8563ef4`）**：默认浅色/亮色主题 + 暗色一键切换、统一 6px 细圆角滚动条、按 30s 桶聚合的 **2×3 六张无锯齿核心图表**（Cordis/Session/WS、CPU/归一化负载、RAM/Worker RSS、EL p99/Worker 数、沙盒并发/槽位、LLM 吞吐/PG 连接）、右上角**活跃用户统计与实时列表**、修复缩容后 PG `cluster_nodes` 幽灵离线告警。
+- **Block 3（LA 8C16G 实机验收、C5 自证伪、全套压测与纯净生产复原）**：
+  - C5 自证伪实跑归档（`history/evidence/falsification.log`：错密 0/1 exit=1，坏代码 `AssertionError` exit=1）；
+  - Scenario C 24 路重型 NumPy 沙盒突发 **24/24 通过**，槽位 `6→8→10→12→6` 动态闭环，全程 0 误扩 Worker（INV-3/INV-4 实证）；
+  - 30 → 60 → 100 → 200 → 500 并发阶梯实跑完成：60 并发非配额 **57/57 (100%)** + 自动扩缩 `worker-3` 闭环 + 0 PG 幽灵行；500 并发 **457/500 (91.4%)**、峰值 463 并发 / 419 WS / 27,885 tok/s、峰值内存仅 37.6%、0 OOM；
+  - `L-1`（INV-6 `deepseek-official` 增量 = `0`）与 `L-4`（PG `session_events` 实增至 `90,681` 行）线上实证通过；
+  - 压测报告归档至 `history/evidence/benchmark-report-8c16g.md` 与 `docs/BENCHMARK_REPORT.md`；
+  - 线上已彻底恢复为纯净 9 容器生产环境（`https://dsh.dongdesign.uk` `HTTP/2 200`、6/6 节点健康、0 告警、`mock-llm=0`、`autoscaled=0`、Worker 零测试环境变量、原有 12 账号与 2 把 DeepSeek Key 完好）。
 
 ---
 
 ## 6. 执行规则与安全红线
 
-| 原则 | 本任务执行方式 | 验收证据位置 |
+| 原则 | 本任务验收结果 | 验收证据位置 |
 | :--- | :--- | :--- |
-| **A2 / B1 / B3** | 全部不变量（INV-1~8）写死在 `plan.md`，策略函数只在 `resource-coordinator.ts` 唯一定义 | `plan.md` + `resource-coordinator.ts` |
-| **A4 / A3 / B7** | 每块清空对应「必删旧假设/旧结构清单」，禁止双轨或影子状态 | 各块 commit diff + D7 审计报告 |
-| **A5** | Block 0 单独提交 `Contract-Change:`，拍板前不展开跨层编码 | Block 0 commit + `tests/elastic-contracts.test.ts` |
-| **C1 / C2 / C3 / E1** | 每块先写行为级改前必败用例，在基线/改前 commit 跑红、在实现 commit 跑绿并留日志 | `history/log/block-*-double-run.log` |
-| **D2 / D7 / E2–E5** | Block 2 完成后派发干净上下文、同级强模型独立 Review Subagent（纯只读/隔离跑测试），每条结论标「（跑）」/「（读）」，最多 3 轮熔断 | `history/findings/review-round-*.md` |
-| **C5** | 8C16G 实机验收脚本必须先故意注入故障证明必红（自证伪），再无补丁重跑出正式压测报告 | `history/evidence/falsification.log` + `history/evidence/benchmark-report-8c16g.md` |
-| **安全红线** | 不覆盖生产 `.env` / 定制 `Caddyfile`；不清空生产 PG；压测后必拆 `mock-llm` 并关闭 `DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS`；`scaleDown` 绝不删基础 HA 容器 | 终验生产核查命令输出归档至 `history/evidence/` |
+| **A2 / B1 / B3** | INV-1~8 全部落地并通过单测与实机验证 | `plan.md` + `resource-coordinator.ts` |
+| **A4 / A3 / B7** | 双轨与幽灵节点已清零 | Round 2 审查报告 + `8563ef4` |
+| **A5** | Block 0 契约独立提交并由用户拍板 | `tests/elastic-contracts.test.ts` |
+| **C1 / C2 / C3 / E1** | 41/41 行为级测试全绿，含 Round 1 与 LA 实机全部回归 | `tests/*.test.ts` + `history/log/` |
+| **D2 / D7 / E2–E5** | 独立 Review Subagent Round 2 正式 PASS（0 P0 / 0 P1） | `history/findings/review-round-2.md` |
+| **C5** | LA 8C16G 实机双反例均以非零码显性失败 | `history/evidence/falsification.log` |
+| **安全红线** | 生产 `.env` / `Caddyfile` / 账号 / DeepSeek Key 零破坏，压测容器与测试 env 100% 清除 | `history/evidence/benchmark-report-8c16g.md` |

@@ -1,76 +1,55 @@
-# `dsh-server` 压力测试与性能调优报告
+# `dsh-server` 压力测试与双向弹性容量报告（8C16G 分布式集群版）
 
-## 1. 测试环境（实测云端 VM 硬件配置）
+> **最新实机压测日期**：2026-12-30（GCP 洛杉矶 `e2-custom-8-16384` · 8 vCPU / 16 GiB RAM · 9 容器 HA + 2~5 弹性 Worker + 双活 `bwrap` Sandbox 池）  
+> **详细逐轮实测原始归档**：[`tasks/20261230-elastic-autoscaling/history/evidence/benchmark-report-8c16g.md`](../tasks/20261230-elastic-autoscaling/history/evidence/benchmark-report-8c16g.md)
+
+---
+
+## 1. 线上 8C16G 分布式集群压测环境
 
 | 项目 | 实测配置 |
-|---|---|
-| **CPU** | 4 vCPU (`Intel(R) Xeon(R) CPU @ 2.30GHz`) |
-| **内存** | 15 GiB RAM (+ 8 GiB Swap) |
-| **磁盘** | 98 GB Overlay SSD（可用 85 GB） |
-| **运行时** | Node.js `v24.24.0` + `@deepseek-ai/dsh@0.4.0-rc.2` |
-| **数据库** | PostgreSQL `16-alpine` (`max_connections=250`, `shared_buffers=512MB`, `effective_cache_size=2GB`, `wal_buffers=16MB`) |
-| **沙箱内核** | Linux `bubblewrap 0.9.0` (`--unshare-pid`, `--unshare-net`, `--tmpfs`, `--clearenv`, `prlimit`) |
+| :--- | :--- |
+| **宿主规格** | GCP `e2-custom-8-16384`（**8 vCPU / 16 GiB RAM**，`us-west2-b` 洛杉矶，公网 `https://dsh.dongdesign.uk`） |
+| **核心拓扑（9 容器 HA）** | `postgres` (PG 16, `max_connections=250`) · `redis` (Redis 7) · `sandbox-1` · `sandbox-2` · `worker-1` · `worker-2` · `gateway` · `control-plane` · `caddy` |
+| **动态弹性范围** | Worker 池 **`2 ~ 5` 台**（Docker Socket 自动扩缩 `worker-3..5`）；Sandbox 池每节点动态 **`3 ~ 12` 槽**（双节点合计 **`6 ~ 24`** 路并发 `bwrap`） |
+| **CPU / 内存分配模型** | 底座服务 `cpu_shares: 2048` 优先保活；Worker（`mem_limit: 2g`, `cpu_shares: 1024`）与 Sandbox（`mem_limit: 6g`, `cpu_shares: 1024`）共享宿主机 8 核并由 Control Plane 每 5 秒双向动态调度 |
+| **测试负载** | 统一 8 大官方基准集（**2,770 题索引 / 960 题 `verified-native`**，含 Alibaba Terminal-Bench Pro、Harbor TB-3.0/2.0、HumanEval+、MBPP+、Aider Polyglot、BigCodeBench）+ 严格 **200 tok/s** 流式推理/工具调用 + 真实 `bwrap` 白名单沙箱单测验收 |
 
 ---
 
-## 2. 性能优化措施（Before → After 对比）
+## 2. 并发阶梯实测结果（30 → 60 → 100 → 200 → 500 并发 Session）
 
-基于首轮压测定位到的三个热点瓶颈，我们实施了针对性调优：
-
-1. **PostgreSQL Session 持久化单语句 CTE 原子提交**：将 `flushSession()` 原先的 4 次数据库往返（`BEGIN` → `INSERT UNNEST` → `UPDATE session_meta` → `COMMIT`）合并为单条 `WITH ins AS (INSERT ...) UPDATE ...` 原子 CTE 语句，免除跨 await 持有池连接并保持完整 ACID 持久性。
-2. **AES-256-GCM 主密钥内存缓存（BYOK Key Vault）**：缓存从主密钥经 `scryptSync` 派生的 32 字节 AES-256 密钥，消除每次加解密 ~20ms 的重复 CPU 开销（密钥解析提速 ~2000x）。
-3. **每用户日用量 5 秒热缓存**：为 `/api/dsh-server/me` 与配额准入复用内存热缓存（写入时实时自增），避免高频轮询打穿 `usage_logs` 聚合查询。
-4. **零驻留 `exec` 沙箱入口（`packages/sandbox/scripts/bwrap-runner.sh`）**：将 Linux 上 DSH 原生 `runnerCommand` 默认包装器从常驻 Node.js 子进程优化为直接 `exec bwrap` 替换进程镜像的 POSIX 入口，100 个同时存活的持久化用户 Bash 沙箱总内存增量从 **`1,250 MB` 降至 `28 MB`（节省 44.6 倍内存）**。
-
-### 实测前后对比数据
-
-| 压测维度 | 调优前 (Baseline) | 调优后 (Tuned) | 提升幅度 |
-|---|---|---|---|
-| **实时 DSH 0.4.0 HTTP 突发**（30 并发 × 20 = 600 req） | `503 req/s` · P95 `93.39ms` · P99 `271.86ms` | **`879 req/s`** · P95 **`55.79ms`** · P99 **`64.20ms`** | **吞吐 +74.8%，P99 延迟 -76.4%** |
-| **PG 16 并发 Agent 流式落盘 — 20 活跃 Agent**（800 事件） | `4,240 ev/s` · P95 `187.79ms` · 0 错误 | **`4,791 ev/s`** · P95 **`165.34ms`** · 0 错误 | 吞吐 +13.0%，延迟 -12.0% |
-| **PG 16 并发 Agent 流式落盘 — 50 活跃 Agent**（2,000 事件） | `4,867 ev/s` · P95 `403.75ms` · 0 错误 | **`6,881 ev/s`** · P95 **`282.51ms`** · 0 错误 | **吞吐 +41.4%，P95 延迟 -30.0%** |
-| **PG 16 并发 Agent 流式落盘 — 100 活跃 Agent**（4,000 事件） | `5,668 ev/s` · P95 `695.70ms` · 0 错误 | **`7,083 ev/s`** · P95 **`556.82ms`** · 0 错误 | **吞吐 +25.0%，P95 延迟 -20.0%** |
-| **Auth + RBAC 网关热路径**（50 并发 × 100 = 5,000 次校验） | `18,045 req/s` · P95 `0.02ms` | **`18,825 req/s`** · P95 **`0.01ms`** | 稳定 1.88w+ req/s |
-| **并发 Linux `bwrap` 每用户沙箱 — 32 路并行** | `149.1 sandboxes/s` · P95 `200ms` · 0 失败 | **`156.0 sandboxes/s`** · P95 **`189ms`** · 0 失败 | 32 路同时执行 0 失败 |
-| **10 用户 × 10 并发沙箱（100 路并行 Shell + 跨用户隔离验证）** | — | **总耗时 `677ms` · P95 `645ms` · 0 失败 · 0 越权泄露** | 100 路并行隔离全通过 |
-| **10 用户 × 10 并发沙箱（100 路并行 Python3 计算）** | — | **总耗时 `1,313ms` · P95 `1,179ms` · 0 失败** | 4 核满载排程稳定完成 |
-| **100 个同时存活持久化 Bash 沙箱内存增量** | `1,250 MB`（Node 包装器） | **`28 MB`（`exec bwrap-runner.sh`）** | **内存占用降低 44.6 倍** |
+| 并发阶梯 | 负载规模 | 实测通过率 | 峰值并发 Session / WS | 每流 / 聚合吐字 | TTFT p50 / p95 | 峰值 CPU / RAM | Worker 峰值 RSS | EL p99 | Sandbox 运行 / 排队 | 弹性伸缩与过载保护 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **30 并发** | 10u × 3s × 2t = 60 | **59/60 (98.3%)** *(补包前缺 `python` 软链)* | 30 / 29 | 200.2 / **17,497 tok/s** | 0.27s / 1.17s | 48.5% / **17.0%** | 438 MB | 264 ms | Run 4 / Q 0 | 2 基线 Worker · 0 503 |
+| **60 并发** | 20u × 3s × 1t = 60 | **57/57 非配额题 (100.0%)** *(3 题触发 2M 日配额)* | 58 / 57 | 200.2 / **19,613 tok/s** | 1.89s / 2.91s | 76.7% / **22.3%** | 550 MB | 261 ms | Run 11 / Q 1 | 自动扩 `worker-3`，空闲 45s 自动缩回 0（0 幽灵节点） |
+| **100 并发** | 25u × 4s × 1t = 100 | **81/100 (非配额 87.1%)** | 93 / 93 | 200.2 / **19,907 tok/s** | 3.98s / 5.10s | 92.7% / **25.0%** | 595 MB | 533 ms | Run 12 / Q 0 | 自动扩 `worker-3` · 0 503 |
+| **200 并发（热池）** | 40u × 5s × 1t = 200 | **159/200 (79.5%)** *(~40 题旧号日配额)* | 181 / 181 | 200.2 / **27,395 tok/s** | 5.60s / 10.77s | 98.9% / **33.2%** | 653 MB | 536 ms | Run 6 / Q 22 | 自动扩至 `worker-3/4/5`（5 台满编） |
+| **200 并发（2 Worker 冷突发）** | 40u × 5s × 1t = 200 | 43/200 *(157 次由 Gateway `503` 主动卸压)* | 105 / 51 | 200.1 / 11,101 tok/s | 5.79s / 8.67s | **73.3%** / **25.5%** | 659 MB | 368 ms | Run 9 / Q 0 | **Gateway 503=`157`** 保护活体会话并触发扩容 |
+| **500 并发（纯净零配额）** | 50 新用户 × 10s = 500 | **457/500 (91.4%)** *(0 崩溃 / 0 OOM / 0 503)* | **463 / 419** | 200.1 / **27,885 tok/s** *(2.93M tok)* | 19.06s / 34.35s | 99.0% / **37.6%** | **846 MB** *(5 节点 267–846M)* | 1,539 ms | Run 6 / **Q 41** | 5 台全员均衡 (`w1:140, w2:170, w3:150, w4:40`) · **0 OOM** |
 
 ---
 
-## 3. 测试方法说明与并发容量推导（4 vCPU / 15 GiB RAM）
+## 3. 双向弹性沙盒突发实证（Scenario C）
 
-### 测试怎么做的（边界透明说明）
-- **控制面 / 数据库 / 沙箱微基准（`benchmarks/load-test.ts`）**：直接驱动真实 PostgreSQL 16 连接池、真实 RBAC/Auth 逻辑、真实 `bwrap` 内核隔离进程（不调用付费外部 LLM API）。
-- **真实 DSH 0.4.0 端到端压测（`tests/e2e-live.ts`）**：完整拉起 `@deepseek-ai/dsh@0.4.0-rc.2` + `cordis.patch.yml`，对活体服务发起 30 并发 × 20 = 600 次真实 HTTP 请求与跨站代理/RBAC/沙箱/BYOK 校验。
-- **尚未包含的外部变量**：真实外部 LLM API 的上游限流（RPM/TPM）与用户沙箱内主动运行的重型编译/训练任务（如 `cargo build`、大型 `webpack`、PyTorch 推理）需要按实际业务内存/CPU 另行折算。
-
-### 并发估算逻辑（若每个用户同时跑 10 个 Session）
-在这台 **4 vCPU / 15 GiB RAM** 机器上（常驻基线约 1.1 GiB：OS + PG 16 + DSH 进程，净可用内存约 **13.5 GiB**）：
-
-| 场景类型 | 每并发 Session 估算开销 | 4C/15G 单机瓶颈 | 若每用户同时跑 10 个 Session，可同时支持用户数 |
-|---|---|---|---|
-| **A. 纯 LLM 对话 + 轻量文件/Shell 命令**（主要在等 LLM API 流式返回） | ~30–60 MB 状态/事件缓存 + ~0.3 MB 持久化 bash 沙箱，几乎不占 CPU | Node 单线程事件循环 + 内存 + PG 写流 | 约 **10–15 个并发用户**（100–150 活跃 Session；需调大 `DSH_GLOBAL_MAX_ACTIVE_AGENTS` 与单用户配额） |
-| **B. 混合写代码 + 运行脚本/单测（常规开发节奏，约 20–30% Session 同时跑命令）** | 活跃计算命令占 100–300 MB RAM + 争抢 4 vCPU | **4 vCPU 算力**优先打满，内存其次 | 约 **4–6 个并发用户**（40–60 活跃 Session，峰值 15–20 个沙箱同时计算） |
-| **C. 极端重度：所有 Session 同时运行 Python/Node/编译任务** | 每重型进程 150–500 MB + 100% 占满 1 vCPU | **4 vCPU 排队延迟**与 13.5 GiB 内存上限 | 约 **2–3 个并发用户**（20–30 个重度计算进程同时跑，再多会明显排队变慢） |
-
-- **默认保守生产上限**（已在 `.env.example` 与 `deploy/docker-compose.yml` 中配置，可在 `/admin` 实时调整）：
-  - `PG_POOL_MAX=40`（PostgreSQL `max_connections=250`）
-  - `DSH_GLOBAL_MAX_ACTIVE_AGENTS=48`（默认保守甜点区；若主打轻量 LLM 对话且单用户要开 10 个会话，可在 `/admin` 放宽到 `100–150`）
-  - `DSH_DEFAULT_MAX_ACTIVE_SESSIONS=2` / `DSH_DEFAULT_MAX_SUBAGENTS_PER_TREE=3` / `DSH_DEFAULT_MAX_TOTAL_AGENTS_PER_USER=4`
-  - `DSH_GLOBAL_MAX_WS_CONNECTIONS=300`（生产容器必须配置 `ulimit -n 65535`，`deploy/docker-compose.yml` 已内置）
+24 路重型 Python/NumPy `bwrap` 作业并发压入 `sandbox-1` + `sandbox-2`（Worker 空闲 `EL p99 ≈ 20ms`）：
+- **24/24 全通过**；
+- 双节点并发槽位自动按 **`6 → 8 → 10 → 12`**（合计 **12 → 24**）扩容消化排队，空闲后自动 **`12 → 10 → 8 → 6`** 回落；
+- 即使 `t=+5s` CPU 冲至 **99.5%**，因 Worker 事件循环健康，**全程 0 次误扩 Worker（INV-3）**。
 
 ---
 
-## 4. 安全渗透与功能验收清单
+## 4. 关键架构收益与单机/集群建议
 
-全部单元测试 + 真实 DSH `0.4.0-rc.2` 端到端测试均已通过（`pnpm test` & `pnpm run test:e2e`）：
+- **原生 C 沙盒代理（`dsh-sandbox-proxy`, ~0.66 MB RSS）** 替代 Node.js 子进程包装器，50 个并发 Cordis 实例 + 500 并发会话总内存仅占 **37.6%（~6.0 GB / 16 GB）**。
+- **PostgreSQL 16 实时落盘 + INV-6 隔离**：全部 1,000+ 道压测任务累计落盘 **`90,681`** 条 `session_events`，同时验证 `usage_logs` 对生产 `deepseek-official` 调用增量严格为 **`0`**。
+- **单机 8C16G 推荐生产水位**：**≤ 60 并发活跃会话**可维持高通过率与低 TTFT；**100–200 并发**依赖弹性扩至 4–5 台 Worker 承接；若需长期稳定承接 **500+ 并发并保持低延迟**，推荐水平拆分为独立 Worker 宿主机组与高核 Sandbox 宿主机组（由 Control Plane `/metrics` 对接 K8s HPA / GCP MIG 自动扩缩）。
 
-- ✅ 首个管理员 `/setup` 初始化 + 账号密码 scrypt 哈希 + HttpOnly Cookie（HTTPS 自动启用 `SameSite=None; Secure; Partitioned` 兼容跨站预览 iframe，并在极端禁 Cookie 场景自动回退）
-- ✅ 邀请码并发防超发（10 并发争抢 `maxUses=1` 邀请码，严格 1 成功 9 拒绝）
-- ✅ 禁用用户/改密后会话即时吊销（401）
-- ✅ 普通用户访问 `/admin`、`/api/dsh-server/admin/*` 返回 403
-- ✅ 普通用户调用 `pluginManager.*`、`credentials.*`、`settings.mutate` 等全部 Cordis 敏感接口拦截返回标准 `server-response` `forbidden`
-- ✅ 普通用户切换 `danger-full-access` / `auto` 或执行 `/permission danger-full-access` 被硬拒绝；`workspace-auto`（沙箱内完全授权）按用户配额受控放行
-- ✅ Real Linux `bwrap`（及 `exec bwrap-runner.sh`）沙箱内：10 用户 × 10 并发（100 路）同时运行 0 失败 0 泄露；跨用户读取、读取 `DSH_HOME`、读取宿主机 `DEEPSEEK_API_KEY` 环境变量、跨用户 `--bind`、符号链接逃逸、只读模式写入全部拦截成功
-- ✅ 每用户 BYOK（DeepSeek / Claude / Gemini / OpenAI）AES-256-GCM 静态加密、跨用户修改/删除拒绝、运行时「个人 Key 优先 → 平台共享 Key 回退」验证通过
+---
+
+## 5. 历史微基准参考（4 vCPU / 15 GiB RAM 组件调优）
+
+- **PG 16 单语句 CTE 原子落盘（100 活跃 Agent）**：`7,083 ev/s` · P95 `556.82ms` · 0 错误。
+- **Auth + RBAC 热路径**：`18,825 req/s` · P95 `0.01ms`。
+- **并发 `bwrap` 沙箱隔离（10 用户 × 10 并发 = 100 路）**：总耗时 `677ms` · 0 失败 · 0 跨用户越权泄露。
+- **安全与权限验收**：`pnpm run typecheck && pnpm test` 全部 **41/41** 自动化测试通过（覆盖防伪造头、双网关 Token 吊销、RBAC 默认拒绝、C5 自证伪、双向弹性策略、Docker Socket 保护、Control Plane CSRF 与登录限流）。

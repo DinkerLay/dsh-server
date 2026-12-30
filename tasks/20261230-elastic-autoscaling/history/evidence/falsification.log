@@ -1,0 +1,33 @@
+=== C5 FALSIFICATION LOG (LA 8C16G VM: dsh-server-vm 34.94.211.6) ===
+Timestamp: Wed Dec 30 07:11:05 PM UTC 2026
+Target: http://gateway:3080 (9-container HA stack + mock-llm overlay)
+
+--- Falsification Probe 1: Invalid user password must fail 0/1 (never rubber-stamp) ---
+Command:
+  docker run --rm --network=deploy_default dsh-server:v2 ./node_modules/.bin/tsx benchmarks/cluster-e2e-load.ts \
+    --url=http://gateway:3080 --ops-url=http://control-plane:3090 --mock-url=http://mock-llm:4900/v1 \
+    --admin-user=admin --admin-pass=ding1032 --user-prefix=user --user-pass=WRONG_PASS_C5 \
+    --users=1 --sessions-per-user=1 --tasks-per-session=1 --suite=all --seed=20261230 --cleanup
+
+Output:
+=== DSH Server v2 Realistic Multi-User × Multi-Session Multi-Benchmark Simulator ===
+Unified Catalog: 2770 official tasks across 8 suites | 960 verified-native runnable across 7 suites | 1819 heavy-sandbox indexed
+Workload: 1 users × 1 concurrent sessions/user = 1 parallel sessions (1 total tasks, seed=20261230)
+[setup] Registered temporary platform mock key id=pk_9bc025d4d0e1479a (model=tbench-replay-v1)
+[cleanup] Restoring original user quotas & removing temporary mock key / ephemeral accounts...
+[cleanup] Done. Original quotas, users, sessions, and DeepSeek key untouched.
+
+=== REALISTIC MULTI-BENCHMARK SIMULATION SUMMARY ===
+Result: 0/1 PASSED (0%) in 0.51s | Peak Concurrent Sessions=0/1
+| user0 | - | 0/1 | terminal-bench-pro:advanced-json-to-rfc4180-csv-converter |
+Errors:
+  - user0[S0]/terminal-bench-pro:advanced-json-to-rfc4180-csv-converter: Login failed HTTP 401
+Falsification Probe 1 exitCode=1 (EXPECTED: NON-ZERO)
+
+--- Falsification Probe 2: Broken HumanEval+ code inside real sandbox bwrap must fail assert (exit != 0) ---
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+AssertionError
+Falsification Probe 2 exitCode=1 (EXPECTED: NON-ZERO)
+
+=== C5 SELF-FALSIFICATION VERDICT: PASS (both negative probes failed loudly with exitCode=1) ===
