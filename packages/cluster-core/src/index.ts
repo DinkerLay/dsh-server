@@ -2,13 +2,16 @@ export {
   buildInternalUserHeaders,
   buildServiceAuthHeaders,
   getInternalSecret,
+  stripClientInternalHeaders,
   verifyInternalUserHeaders,
   verifyServiceAuthHeaders,
 } from './internal-auth.js'
 export type { TrustedIdentityHeaders } from './internal-auth.js'
+export { formatErr, logError, logWarn } from './logger.js'
 export { RedisClusterBus } from './redis-bus.js'
 export type {
   ClusterControlEvent,
+  ClusterControlEventInput,
   LiveNodeHeartbeat,
   LiveSandboxExecRecord,
   StickyUserRoute,

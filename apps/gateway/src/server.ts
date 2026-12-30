@@ -8,10 +8,13 @@ import { fileURLToPath } from 'node:url'
 import {
   buildInternalUserHeaders,
   ClusterNodeReporter,
+  getInternalSecret,
+  logWarn,
   RedisClusterBus,
+  stripClientInternalHeaders,
   verifyServiceAuthHeaders,
 } from '@dsh-server/cluster-core'
-import { createPgPool, DshServerStore, type ClusterNodeStatus, type UserRecord } from '@dsh-server/storage-pg'
+import { createPgPool, DshServerStore, sha256Hex, type ClusterNodeStatus, type UserRecord } from '@dsh-server/storage-pg'
 
 const COOKIE_NAME = 'dsh_session'
 
@@ -70,6 +73,9 @@ export interface GatewayServerOptions {
  * 5. Global WS connection governance & instant cross-node kick/reroute via Redis Pub/Sub
  */
 export async function startGatewayServer(opts: GatewayServerOptions) {
+  // Fail fast in production if internal HMAC secret is unconfigured
+  getInternalSecret()
+
   const pool = createPgPool({ connectionString: opts.databaseUrl, max: 16 })
   const store = new DshServerStore(pool, process.env.DSH_USERS_ROOT ?? '/var/lib/dsh-server/users')
   const bus = new RedisClusterBus(opts.redisUrl)
@@ -109,8 +115,8 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
       try {
         sock.destroy()
         count++
-      } catch {
-        // ignore
+      } catch (err) {
+        logWarn('gateway', `Failed destroying socket for user=${userId}`, err)
       }
     }
     return count
@@ -160,7 +166,11 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
   ): Promise<{ ok: boolean; networkError?: boolean; statusCode?: number }> => {
     return new Promise((resolve) => {
       const target = new URL(req.url ?? '/', targetBase)
-      const headers: http.OutgoingHttpHeaders = { ...req.headers, ...extraHeaders }
+      // CRITICAL: Strip ALL client-supplied `x-dsh-*` headers before attaching Gateway-signed headers!
+      const headers: http.OutgoingHttpHeaders = {
+        ...stripClientInternalHeaders(req.headers),
+        ...extraHeaders,
+      }
       // Preserve external Host header so DSH's trustedHosts validation sees the public domain
       if (req.headers.host) headers['x-forwarded-host'] = req.headers.host
       if (!headers['x-forwarded-proto']) headers['x-forwarded-proto'] = 'https'
@@ -192,7 +202,8 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
       proxyReq.on('timeout', () => {
         proxyReq.destroy(new Error('Upstream worker timeout'))
       })
-      proxyReq.on('error', () => {
+      proxyReq.on('error', (err) => {
+        logWarn('gateway', `Upstream HTTP proxy error (${targetBase}${target.pathname})`, err)
         resolve({ ok: false, networkError: true })
       })
 
@@ -239,13 +250,10 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
         settled = true
         upstream.off('error', fail)
 
-        // Rebuild exact HTTP/1.1 Upgrade request with signed internal identity headers
-        const mergedHeaders: Record<string, string | string[]> = {}
-        for (const [k, v] of Object.entries(req.headers)) {
-          if (v !== undefined) mergedHeaders[k] = v
-        }
-        for (const [k, v] of Object.entries(extraHeaders)) {
-          mergedHeaders[k] = v
+        // Rebuild exact HTTP/1.1 Upgrade request with stripped external `x-dsh-*` + Gateway-signed identity headers
+        const mergedHeaders: Record<string, string | string[]> = {
+          ...stripClientInternalHeaders(req.headers),
+          ...extraHeaders,
         }
         let rawReq = `${req.method ?? 'GET'} ${target.pathname}${target.search} HTTP/1.1\r\n`
         for (const [k, v] of Object.entries(mergedHeaders)) {
@@ -345,10 +353,14 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
         // Authenticate user cookie/token at Gateway boundary
         const token = extractSessionToken(req, url)
         let user: UserRecord | null = null
+        let authSessionId: string | undefined
+        let tokenHash: string | undefined
         if (token) {
           const verified = await store.verifyAuthToken(token)
           if (verified && verified.user.status === 'active') {
             user = verified.user
+            authSessionId = verified.sessionId
+            tokenHash = sha256Hex(token)
           }
         }
 
@@ -357,6 +369,8 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
               userId: user.id,
               username: user.username,
               role: user.role,
+              sessionId: authSessionId,
+              sessionTokenHash: tokenHash,
             })
           : {}
 
@@ -387,10 +401,20 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
           }
         }
 
+        // Immediately evict local Gateway authCache on logout or password change
+        if (attempt.ok) {
+          if (tokenHash && (pathname === '/logout' || pathname === '/api/dsh-server/auth/logout')) {
+            store.invalidateAuthTokenHash(tokenHash)
+          } else if (pathname === '/api/dsh-server/account/password') {
+            store.invalidateAuthCache()
+          }
+        }
+
         if (!attempt.ok && !res.headersSent) {
           sendJson(res, 502, { error: 'Worker 节点暂时不可达，正在自动切换健康节点，请重试' })
         }
       } catch (err) {
+        logWarn('gateway', 'Unhandled HTTP request error', err)
         if (!res.headersSent) {
           sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) })
         }
@@ -413,6 +437,7 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
           return
         }
         const user = verified.user
+        const tokenHash = sha256Hex(token)
 
         // Global & per-user WS admission guard
         if (allSockets.size >= maxWsConnections && user.role !== 'admin') {
@@ -429,6 +454,8 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
           userId: user.id,
           username: user.username,
           role: user.role,
+          sessionId: verified.sessionId,
+          sessionTokenHash: tokenHash,
         })
 
         let target = await resolveWorkerForRequest(user)
@@ -452,7 +479,8 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
         } else if (!socket.destroyed) {
           socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\nworker unreachable')
         }
-      } catch {
+      } catch (err) {
+        logWarn('gateway', 'Unhandled WS upgrade error', err)
         if (!socket.destroyed) {
           socket.end('HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\ninternal error')
         }
@@ -463,10 +491,21 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
   bus.onControl((ev) => {
     if (ev.type === 'kick_user') {
       closeUserSockets(ev.userId)
-      void bus.deleteUserRoute(ev.userId)
+      store.invalidateAuthCache()
+      void bus
+        .deleteUserRoute(ev.userId)
+        .catch((err) => logWarn('gateway', `Failed deleting route on kick_user=${ev.userId}`, err))
     } else if (ev.type === 'reroute_user') {
       closeUserSockets(ev.userId)
-      void bus.deleteUserRoute(ev.userId)
+      void bus
+        .deleteUserRoute(ev.userId)
+        .catch((err) => logWarn('gateway', `Failed deleting route on reroute_user=${ev.userId}`, err))
+    } else if (ev.type === 'revoke_token') {
+      if (ev.tokenHash) {
+        store.invalidateAuthTokenHash(ev.tokenHash)
+      } else {
+        store.invalidateAuthCache()
+      }
     } else if (ev.type === 'drain_node' && ev.nodeId === opts.nodeId) {
       nodeStatus = 'draining'
     } else if (ev.type === 'resume_node' && ev.nodeId === opts.nodeId) {

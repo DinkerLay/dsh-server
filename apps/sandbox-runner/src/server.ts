@@ -9,6 +9,7 @@ import type { Duplex } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import {
   ClusterNodeReporter,
+  getInternalSecret,
   RedisClusterBus,
   verifyServiceAuthHeaders,
   type LiveSandboxExecRecord,
@@ -49,6 +50,7 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
 }
 
 export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions) {
+  getInternalSecret()
   const bwrapScript = opts.bwrapScript ?? DEFAULT_BWRAP_SCRIPT
   const bwrapOk = isBwrapAvailable()
   const maxConcurrentGlobal = opts.maxConcurrentGlobal ?? Number(process.env.DSH_SANDBOX_MAX_CONCURRENT_EXEC ?? 8)

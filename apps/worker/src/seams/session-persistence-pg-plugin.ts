@@ -36,6 +36,7 @@ import {
   type SessionSearchWithinResult,
 } from '@deepseek-ai/dsh-session-search'
 import type { SessionEvent, SessionHeader, SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
+import { logWarn } from '@dsh-server/cluster-core'
 import {
   PgSessionLogStore,
   type PgStoredEvent,
@@ -109,21 +110,41 @@ class TenantPgSessionHandle implements SessionHandle {
  * session query, creation, write, and failover takeover is strictly partitioned
  * to `user_id = tenantId`.
  */
+export interface TenantPersistenceOptions {
+  /** Optional cluster liveness probe used to decide whether a remote owner node died/drained before force-taking its fence. */
+  isNodeAlive?: (nodeId: string) => Promise<boolean>
+}
+
 export class TenantPgSessionPersistenceService extends SessionPersistence {
   readonly logStore: PgSessionLogStore
   private leaseTimer: NodeJS.Timeout | null = null
+  private readonly isNodeAlive?: (nodeId: string) => Promise<boolean>
 
   constructor(
     ctx: Context,
     pool: pg.Pool,
     private readonly tenantId: string,
     nodeId: string,
+    options?: TenantPersistenceOptions,
   ) {
     super(ctx, { kind: 'postgres', root: `pg://${nodeId}/${tenantId}` })
+    this.isNodeAlive = options?.isNodeAlive
     this.logStore = new PgSessionLogStore(pool, { nodeId })
     ctx.effect(() => {
       this.leaseTimer = setInterval(() => {
-        void this.logStore.renewLeases().catch(() => {})
+        void this.logStore
+          .renewLeases()
+          .then(({ lostSessionIds }) => {
+            if (lostSessionIds.length > 0) {
+              logWarn(
+                'session-persistence',
+                `Lost owner_fence for ${lostSessionIds.length} session(s) on node=${nodeId}: ${lostSessionIds.join(',')}`,
+              )
+            }
+          })
+          .catch((err) => {
+            logWarn('session-persistence', `Lease renewal failed on node=${nodeId}`, err)
+          })
       }, 30_000)
       this.leaseTimer.unref()
       return async () => {
@@ -168,16 +189,40 @@ export class TenantPgSessionPersistenceService extends SessionPersistence {
   }
 
   async open(id: SessionId, access: SessionAccess, _options?: SessionPersistenceOpenOptions): Promise<SessionHandle> {
-    const snap = await this.logStore.statSession(String(id), this.tenantId)
+    const sid = String(id)
+    const snap = await this.logStore.statSession(sid, this.tenantId)
     if (!snap) throw new SessionPersistenceNotFoundError(id)
     if (access === 'write') {
+      if (this.logStore.isWriterHeld(sid)) {
+        throw new SessionAlreadyOwnedError(id)
+      }
       try {
-        await this.logStore.acquireFence(String(id), { forceTakeover: true })
+        await this.logStore.acquireFence(sid, { forceTakeover: false })
       } catch (err) {
-        if ((err as { code?: string }).code === 'SESSION_ALREADY_OWNED') {
+        if ((err as { code?: string }).code !== 'SESSION_ALREADY_OWNED') {
+          throw err
+        }
+        // Only force-take over an unexpired remote lease when cluster liveness confirms the previous owner died/drained.
+        const latest = await this.logStore.statSession(sid, this.tenantId)
+        const remoteOwner = latest?.ownerNodeId
+        if (!remoteOwner || !this.isNodeAlive) {
           throw new SessionAlreadyOwnedError(id)
         }
-        throw err
+        const ownerAlive = await this.isNodeAlive(remoteOwner).catch((probeErr) => {
+          logWarn('session-persistence', `Failed checking liveness of owner node ${remoteOwner}`, probeErr)
+          return true
+        })
+        if (ownerAlive) {
+          throw new SessionAlreadyOwnedError(id)
+        }
+        try {
+          await this.logStore.acquireFence(sid, { forceTakeover: true })
+        } catch (takeoverErr) {
+          if ((takeoverErr as { code?: string }).code === 'SESSION_ALREADY_OWNED') {
+            throw new SessionAlreadyOwnedError(id)
+          }
+          throw takeoverErr
+        }
       }
     }
     return new TenantPgSessionHandle(
@@ -186,7 +231,7 @@ export class TenantPgSessionPersistenceService extends SessionPersistence {
       snap.inheritedEventCount as SessionLogOffset,
       access,
       this.logStore,
-      (sid) => this.notifyFlushed(sid),
+      (sidArg) => this.notifyFlushed(sidArg),
     )
   }
 

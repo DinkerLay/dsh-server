@@ -62,6 +62,7 @@ export type ClusterControlEvent =
   | { type: 'drain_node'; nodeId: string; ts: number }
   | { type: 'resume_node'; nodeId: string; ts: number }
   | { type: 'kill_sandbox'; execId: string; sandboxNodeId?: string; ts: number }
+  | { type: 'revoke_token'; tokenHash?: string; userId?: string; ts: number }
 
 export type ClusterControlEventInput =
   | { type: 'kick_user'; userId: string; reason?: string }
@@ -69,6 +70,7 @@ export type ClusterControlEventInput =
   | { type: 'drain_node'; nodeId: string }
   | { type: 'resume_node'; nodeId: string }
   | { type: 'kill_sandbox'; execId: string; sandboxNodeId?: string }
+  | { type: 'revoke_token'; tokenHash?: string; userId?: string }
 
 const CONTROL_CHANNEL = 'dsh:control:events'
 const NODES_INDEX_KEY = 'dsh:nodes:index'

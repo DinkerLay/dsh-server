@@ -6,14 +6,39 @@ export interface TrustedIdentityHeaders {
   username: string
   role: 'admin' | 'user'
   sessionId?: string
+  sessionTokenHash?: string
+}
+
+const INTERNAL_HEADER_PREFIX = 'x-dsh-'
+
+/**
+ * Strip all external client-supplied `x-dsh-*` headers at the Gateway boundary
+ * so unauthenticated or low-privilege callers can never spoof internal identity
+ * or service trust headers.
+ */
+export function stripClientInternalHeaders(headers: IncomingHttpHeaders): Record<string, string | string[]> {
+  const clean: Record<string, string | string[]> = {}
+  for (const [k, v] of Object.entries(headers)) {
+    if (v === undefined) continue
+    if (k.toLowerCase().startsWith(INTERNAL_HEADER_PREFIX)) continue
+    clean[k] = v
+  }
+  return clean
 }
 
 export function getInternalSecret(): string {
-  return (
+  const configured = (
     process.env.DSH_INTERNAL_SECRET ??
     process.env.DSH_SERVER_KEY_ENCRYPTION_SECRET ??
-    'dsh-cluster-internal-dev-secret-v2'
-  )
+    ''
+  ).trim()
+  if (configured.length >= 16) return configured
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(
+      'DSH_INTERNAL_SECRET (or DSH_SERVER_KEY_ENCRYPTION_SECRET) must be set to at least 16 characters when NODE_ENV=production',
+    )
+  }
+  return configured || 'dsh-cluster-internal-dev-secret-v2'
 }
 
 function hmacSign(payload: string, secret: string): string {
@@ -35,12 +60,15 @@ export function buildInternalUserHeaders(
   secret = getInternalSecret(),
 ): Record<string, string> {
   const ts = String(Date.now())
-  const canonical = `${identity.userId}|${identity.username}|${identity.role}|${identity.sessionId ?? ''}|${ts}`
+  const sessionId = identity.sessionId ?? ''
+  const sessionTokenHash = identity.sessionTokenHash ?? ''
+  const canonical = `${identity.userId}|${identity.username}|${identity.role}|${sessionId}|${sessionTokenHash}|${ts}`
   return {
     'x-dsh-user-id': identity.userId,
     'x-dsh-username': identity.username,
     'x-dsh-user-role': identity.role,
-    'x-dsh-session-id': identity.sessionId ?? '',
+    'x-dsh-session-id': sessionId,
+    'x-dsh-session-hash': sessionTokenHash,
     'x-dsh-internal-ts': ts,
     'x-dsh-internal-sig': hmacSign(canonical, secret),
   }
@@ -56,6 +84,7 @@ export function verifyInternalUserHeaders(
   const username = String(headers['x-dsh-username'] ?? '').trim()
   const roleRaw = String(headers['x-dsh-user-role'] ?? '').trim()
   const sessionId = String(headers['x-dsh-session-id'] ?? '').trim()
+  const sessionTokenHash = String(headers['x-dsh-session-hash'] ?? '').trim()
   const tsStr = String(headers['x-dsh-internal-ts'] ?? '').trim()
   const sig = String(headers['x-dsh-internal-sig'] ?? '').trim()
 
@@ -66,7 +95,7 @@ export function verifyInternalUserHeaders(
   if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > maxSkewMs) {
     return null
   }
-  const canonical = `${userId}|${username}|${roleRaw}|${sessionId}|${tsStr}`
+  const canonical = `${userId}|${username}|${roleRaw}|${sessionId}|${sessionTokenHash}|${tsStr}`
   const expected = hmacSign(canonical, secret)
   if (!safeEqualHex(sig, expected)) return null
   return {
@@ -74,6 +103,7 @@ export function verifyInternalUserHeaders(
     username,
     role: roleRaw,
     sessionId: sessionId || undefined,
+    sessionTokenHash: sessionTokenHash || undefined,
   }
 }
 

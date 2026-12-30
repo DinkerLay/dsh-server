@@ -206,11 +206,22 @@ export class PgSessionLogStore {
 
   /**
    * Atomically claim or take over DB-level write ownership on a session by incrementing
-   * `owner_fence`. Any previous zombie Worker holding a lower fence will have its next
-   * write rejected with `SESSION_FENCE_STALE`.
+   * `owner_fence`.
+   *
+   * State-machine invariants:
+   * 1. Rejects duplicate local open if this process already holds the writer (`SESSION_ALREADY_OWNED`).
+   * 2. Defaults to `forceTakeover = false`: only acquires when unowned, same-node crash recovery,
+   *    or remote lease expired.
+   * 3. `forceTakeover = true` is reserved for verified dead/draining owner takeover and increments
+   *    `owner_fence`, causing any zombie worker's next write or lease renewal to fail cleanly.
    */
   async acquireFence(sessionId: string, options?: { forceTakeover?: boolean }): Promise<number> {
-    const force = options?.forceTakeover ?? true
+    if (this.activeWriters.has(sessionId)) {
+      throw Object.assign(new Error(`Session already owned by this worker: ${sessionId}`), {
+        code: 'SESSION_ALREADY_OWNED',
+      })
+    }
+    const force = options?.forceTakeover ?? false
     const { rows } = await this.pool.query<{ owner_fence: string }>(
       force
         ? `UPDATE session_meta
@@ -241,15 +252,36 @@ export class PgSessionLogStore {
     return fence
   }
 
-  async renewLeases(): Promise<void> {
-    if (this.activeFences.size === 0) return
-    const ids = [...this.activeFences.keys()]
-    await this.pool.query(
-      `UPDATE session_meta
+  /**
+   * Renew leases strictly for sessions whose `(owner_node_id, owner_fence)` still match PG.
+   * Any session whose fence was superseded by another Worker is immediately evicted from local
+   * writer maps and returned in `lostSessionIds`.
+   */
+  async renewLeases(): Promise<{ renewed: number; lostSessionIds: string[] }> {
+    if (this.activeFences.size === 0) return { renewed: 0, lostSessionIds: [] }
+    const entries = [...this.activeFences.entries()]
+    const ids = entries.map(([sid]) => sid)
+    const fences = entries.map(([, fence]) => fence)
+    const { rows } = await this.pool.query<{ session_id: string }>(
+      `UPDATE session_meta m
        SET lease_expires_at = NOW() + ($3::bigint * INTERVAL '1 millisecond')
-       WHERE session_id = ANY($1::text[]) AND owner_node_id = $2`,
-      [ids, this.nodeId, this.leaseMs],
+       FROM UNNEST($1::text[], $2::bigint[]) AS u(session_id, expected_fence)
+       WHERE m.session_id = u.session_id
+         AND m.owner_node_id = $4
+         AND m.owner_fence = u.expected_fence
+       RETURNING m.session_id`,
+      [ids, fences, this.leaseMs, this.nodeId],
     )
+    const renewedSet = new Set(rows.map((r) => r.session_id))
+    const lostSessionIds: string[] = []
+    for (const [sid, expectedFence] of entries) {
+      if (!renewedSet.has(sid) && this.activeFences.get(sid) === expectedFence) {
+        this.activeWriters.delete(sid)
+        this.activeFences.delete(sid)
+        lostSessionIds.push(sid)
+      }
+    }
+    return { renewed: renewedSet.size, lostSessionIds }
   }
 
   async releaseWriter(sessionId: string): Promise<void> {

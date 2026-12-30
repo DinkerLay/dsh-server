@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import {
   buildServiceAuthHeaders,
   ClusterNodeReporter,
+  getInternalSecret,
   RedisClusterBus,
   type LiveNodeHeartbeat,
 } from '@dsh-server/cluster-core'
@@ -153,6 +154,7 @@ export interface ControlPlaneServerOptions {
  * accurately reports outages even when ALL Gateway & Worker containers are down.
  */
 export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
+  getInternalSecret()
   const pool = createPgPool({ connectionString: opts.databaseUrl, max: 12 })
   await runMigrations(pool, MIGRATIONS_DIR)
 

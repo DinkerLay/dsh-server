@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url'
 import type { IndexInjection } from '@deepseek-ai/dsh-host-webserver'
 import {
   ClusterNodeReporter,
+  getInternalSecret,
+  logWarn,
   RedisClusterBus,
   verifyInternalUserHeaders,
   verifyServiceAuthHeaders,
@@ -37,6 +39,7 @@ import {
   PgStorageRepository,
   runMigrations,
   sanitizePluginSlug,
+  sha256Hex,
   SUPPORTED_LLM_PROVIDERS,
   type ClientPluginIsolationMode,
   type ClusterNodeStatus,
@@ -166,6 +169,7 @@ export interface WorkerServerOptions {
 }
 
 export async function startWorkerServer(opts: WorkerServerOptions) {
+  getInternalSecret()
   await fsp.mkdir(opts.dshHome, { recursive: true, mode: 0o750 })
   await fsp.mkdir(opts.usersRoot, { recursive: true, mode: 0o750 })
 
@@ -290,21 +294,41 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
 
   let nodeStatus: ClusterNodeStatus = 'online'
 
-  // Resolve authenticated user from either Gateway HMAC trust headers OR session cookie
-  const resolveAuth = async (
-    req: IncomingMessage,
-  ): Promise<{ user: UserRecord; quota: UserQuota; token?: string } | null> => {
+  type ResolvedWorkerAuth = { user: UserRecord; quota: UserQuota; token?: string; tokenHash?: string }
+
+  // Resolve authenticated user from either Gateway HMAC trust headers OR session cookie.
+  // Always preserves `tokenHash` (signed by Gateway or computed from cookie) so logout and
+  // password-change session revocation work identically behind Gateway or direct access!
+  const resolveAuth = async (req: IncomingMessage): Promise<ResolvedWorkerAuth | null> => {
+    const cookieToken = parseCookies(req.headers.cookie)[COOKIE_NAME]
     const trusted = verifyInternalUserHeaders(req.headers)
     if (trusted) {
       const found = await store.findUserById(trusted.userId)
       if (!found || found.status !== 'active') return null
-      return { user: found, quota: found.quota }
+      const tokenHash = trusted.sessionTokenHash ?? (cookieToken ? sha256Hex(cookieToken) : undefined)
+      return { user: found, quota: found.quota, token: cookieToken, tokenHash }
     }
-    const token = parseCookies(req.headers.cookie)[COOKIE_NAME]
-    if (!token) return null
-    const verified = await store.verifyAuthToken(token)
+    if (!cookieToken) return null
+    const verified = await store.verifyAuthToken(cookieToken)
     if (!verified || verified.user.status !== 'active') return null
-    return { user: verified.user, quota: verified.quota, token }
+    return {
+      user: verified.user,
+      quota: verified.quota,
+      token: cookieToken,
+      tokenHash: sha256Hex(cookieToken),
+    }
+  }
+
+  const revokeAuthSession = async (auth: ResolvedWorkerAuth | null): Promise<void> => {
+    if (!auth) return
+    const hash = auth.tokenHash ?? (auth.token ? sha256Hex(auth.token) : undefined)
+    if (!hash) return
+    await store.revokeAuthTokenHash(hash)
+    if (bus) {
+      await bus
+        .publishControl({ type: 'revoke_token', tokenHash: hash, userId: auth.user.id })
+        .catch((err) => logWarn('worker', `Failed broadcasting revoke_token for user=${auth.user.id}`, err))
+    }
   }
 
   // Static DSH frontend & plugin combo bundles ONLY — NEVER match `/api/*` or `/dsh-server/*`
@@ -330,7 +354,7 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
     req: IncomingMessage,
     res: ServerResponse,
     url: URL,
-    auth: { user: UserRecord; quota: UserQuota; token?: string } | null,
+    auth: ResolvedWorkerAuth | null,
   ): Promise<boolean> => {
     const pathname = url.pathname
     const method = req.method ?? 'GET'
@@ -479,7 +503,7 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
     }
 
     if (pathname === '/logout' && method === 'GET') {
-      if (auth?.token) await store.revokeAuthToken(auth.token).catch(() => {})
+      await revokeAuthSession(auth).catch((err) => logWarn('worker', 'GET /logout revoke failed', err))
       res.writeHead(302, {
         location: '/login',
         'set-cookie': `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
@@ -586,7 +610,7 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
     }
 
     if (pathname === '/api/dsh-server/auth/logout' && method === 'POST') {
-      if (auth?.token) await store.revokeAuthToken(auth.token).catch(() => {})
+      await revokeAuthSession(auth).catch((err) => logWarn('worker', 'POST /api/dsh-server/auth/logout revoke failed', err))
       sendJson(
         res,
         200,
@@ -944,7 +968,13 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
           String(body.currentPassword ?? ''),
           String(body.newPassword ?? ''),
           auth.token,
+          auth.tokenHash,
         )
+        if (bus) {
+          await bus
+            .publishControl({ type: 'revoke_token', userId: auth.user.id })
+            .catch((err) => logWarn('worker', `Failed broadcasting password-change revoke_token for user=${auth.user.id}`, err))
+        }
         sendJson(res, 200, { ok: true })
         return true
       }

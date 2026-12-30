@@ -708,10 +708,19 @@ export class DshServerStore {
     return verified
   }
 
-  async revokeAuthToken(rawToken: string): Promise<void> {
-    const tokenHash = sha256Hex(rawToken)
+  invalidateAuthTokenHash(tokenHash: string): void {
+    this.authCache.delete(tokenHash)
+  }
+
+  async revokeAuthTokenHash(tokenHash: string): Promise<void> {
+    if (!tokenHash) return
     this.authCache.delete(tokenHash)
     await this.pool.query('UPDATE auth_sessions SET revoked_at = NOW() WHERE token_hash = $1', [tokenHash])
+  }
+
+  async revokeAuthToken(rawToken: string): Promise<void> {
+    const tokenHash = sha256Hex(rawToken)
+    await this.revokeAuthTokenHash(tokenHash)
   }
 
   async revokeAllAuthSessionsForUser(userId: string): Promise<void> {
@@ -1338,6 +1347,7 @@ export class DshServerStore {
     currentPassword: string,
     newPassword: string,
     keepRawToken?: string,
+    keepTokenHash?: string,
   ): Promise<void> {
     if (!newPassword || newPassword.length < 6) {
       throw new Error('新密码长度至少 6 位')
@@ -1360,8 +1370,8 @@ export class DshServerStore {
       [nextHash, userId],
     )
     this.authCache.clear()
-    if (keepRawToken) {
-      const keepHash = sha256Hex(keepRawToken)
+    const keepHash = keepTokenHash?.trim() || (keepRawToken ? sha256Hex(keepRawToken) : '')
+    if (keepHash) {
       await this.pool.query(
         'UPDATE auth_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL AND token_hash <> $2',
         [userId, keepHash],

@@ -107,6 +107,25 @@ function getOrInstallProcessPluginPackages(resolution: RuntimeResolution): Plugi
   return processPluginPackages
 }
 
+const SAFE_ENV_KEYS = ['PATH', 'LANG', 'LC_ALL', 'TERM', 'TZ', 'NODE_ENV', 'COLORTERM', 'FORCE_COLOR'] as const
+
+/**
+ * Build a strictly allowlisted environment snapshot for DSH hosts.
+ * Never leaks cluster credentials (`DATABASE_URL`, `REDIS_URL`, `DSH_INTERNAL_SECRET`,
+ * `DSH_SERVER_KEY_ENCRYPTION_SECRET`, `POSTGRES_PASSWORD`, etc.) into Cordis hosts.
+ */
+function buildSanitizedEnvironment(overrides: Record<string, string>): LaunchEnvironmentSnapshot {
+  const safe: Record<string, string> = {}
+  for (const key of SAFE_ENV_KEYS) {
+    const val = process.env[key]
+    if (typeof val === 'string' && val.length > 0) safe[key] = val
+  }
+  for (const [k, v] of Object.entries(overrides)) {
+    safe[k] = v
+  }
+  return createLaunchEnvironmentSnapshot([{ source: 'process', values: safe }])
+}
+
 /**
  * Resolve the official DSH `web` profile & package dependency graph ONCE per Worker process.
  * Reused across the Process-Shared Shell AND every Per-User `UserHost` Cordis instance.
@@ -148,11 +167,10 @@ export async function prepareDshRuntimeOnce(opts: {
   }
 
   const basePatches = readProfilePatches('dsh-worker', profileContext, profile, () => {})
-  const cleanEnv: Record<string, string> = {}
-  for (const [k, v] of Object.entries(process.env)) {
-    if (typeof v === 'string') cleanEnv[k] = v
-  }
-  const environment = createLaunchEnvironmentSnapshot([{ source: 'process', values: cleanEnv }])
+  const environment = buildSanitizedEnvironment({
+    DSH_HOME: opts.dshHome,
+    HOME: path.join(os.tmpdir(), 'dsh-worker-shell-scratch'),
+  })
 
   return { profile, resolution, profileContext, rootConfig, basePatches, environment, pluginPackages }
 }
@@ -238,7 +256,12 @@ function buildUserHostPatches(opts: {
     disable('authentication-token'),
     disable('harness-dev-context'),
     disable('remote-connection'),
-    // Disabled desktop / single-user / unsafe rows
+    // Disabled host-escape / desktop / single-user / unsafe plugins
+    disable('terminal-controller'),
+    disable('job-controller'),
+    disable('schedule'),
+    disable('mcp-manager'),
+    disable('mcp-account'),
     disable('open-in-app'),
     disable('ui-open-in-app'),
     disable('ui-deliverables'),
@@ -261,6 +284,15 @@ function buildUserHostPatches(opts: {
     disable('attachment-local'),
     disable('fs-sandbox'),
     disable('sandbox'),
+    // Keep ctx.sessionQuery active (required by session-controller & session-reference)
+    // while setting openAt='never' so node:sqlite is NEVER imported or opened; FTS runs in PG via TenantPgSessionSearchService!
+    {
+      id: 'session-query-sqlite',
+      config: {
+        path: ':memory:',
+        openAt: 'never',
+      },
+    } as unknown as CordisPatchLayer,
     // Public internet / Cloudflare WS heartbeat (20s instead of 2s loopback default)
     {
       id: 'typert-gateway',
@@ -517,8 +549,17 @@ export class UserHostManager {
 
   private async createUserHost(user: UserRecord, quota: UserQuota): Promise<UserHostInstance> {
     const workspaceRoot = path.resolve(this.opts.usersRoot, user.id, 'workspace')
+    const userTmpDir = path.resolve(this.opts.usersRoot, user.id, 'tmp')
+    const userDshHome = path.resolve(this.opts.usersRoot, user.id, '.dsh')
     await fsp.mkdir(workspaceRoot, { recursive: true, mode: 0o750 })
-    await fsp.mkdir(path.resolve(this.opts.usersRoot, user.id, 'tmp'), { recursive: true, mode: 0o750 })
+    await fsp.mkdir(userTmpDir, { recursive: true, mode: 0o750 })
+    await fsp.mkdir(userDshHome, { recursive: true, mode: 0o750 })
+
+    const userEnvironment = buildSanitizedEnvironment({
+      HOME: workspaceRoot,
+      TMPDIR: userTmpDir,
+      DSH_HOME: userDshHome,
+    })
 
     const appReady = createAppReady()
     let webServer!: ScopedWebServer
@@ -537,12 +578,19 @@ export class UserHostManager {
       }),
     ]
 
+    const isNodeAlive = async (remoteNodeId: string): Promise<boolean> => {
+      if (!this.opts.bus) return false
+      const hb = await this.opts.bus.getNode(remoteNodeId)
+      return Boolean(hb && hb.status === 'online')
+    }
+
     const ctx = await boot(`dsh-user-${user.id}`, this.opts.runtime.rootConfig, patches, async (hostCtx) => {
       hostCtx.provide('profileContext', {
         ...this.opts.runtime.profileContext,
         cwd: workspaceRoot,
+        home: userDshHome,
       })
-      hostCtx.provide(DSH_LAUNCH_ENVIRONMENT_KEY, this.opts.runtime.environment)
+      hostCtx.provide(DSH_LAUNCH_ENVIRONMENT_KEY, userEnvironment)
       hostCtx.provide('pluginPackages', this.opts.runtime.pluginPackages)
       provideCmdline(hostCtx, {
         args: ['--no-open'],
@@ -563,7 +611,9 @@ export class UserHostManager {
       })
 
       // 2. Seam 1: Tenant-bound PostgreSQL Session Persistence (owner_fence) + PG Full-Text Search
-      persistence = new TenantPgSessionPersistenceService(hostCtx, this.opts.pool, user.id, this.opts.nodeId)
+      persistence = new TenantPgSessionPersistenceService(hostCtx, this.opts.pool, user.id, this.opts.nodeId, {
+        isNodeAlive,
+      })
       new TenantPgSessionSearchService(hostCtx, persistence.logStore, user.id)
 
       // 3. Seam 2: Tenant-bound PostgreSQL KV Storage (`storage-pg` replacing `storage-json`)

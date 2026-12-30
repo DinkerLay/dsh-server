@@ -2,10 +2,12 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol'
+import { logWarn } from '@dsh-server/cluster-core'
 import type { QuotaConcurrencyManager } from '@dsh-server/quota'
 import { assertPathInsideRoot } from '@dsh-server/sandbox'
 import type { DshServerStore, UserQuota, UserRecord } from '@dsh-server/storage-pg'
 import {
+  evaluateMethodPolicy,
   installLlmByokBridge,
   installSsrfGuard,
   runWithUserContext,
@@ -291,24 +293,17 @@ export function mountTenantBridge(ctx: Context, opts: TenantBridgeOptions): { ge
       ...rest: unknown[]
     ) {
       return runWithUserContext(staticUserCtx, () => {
-        // Admin-only endpoints blocked cleanly for ordinary users
-        if (opts.user.role !== 'admin') {
-          if (
-            endpoint === 'pluginManager' ||
-            endpoint.startsWith('pluginManager.') ||
-            endpoint.startsWith('pluginMarket.') ||
-            endpoint.startsWith('credentials.') ||
-            endpoint.startsWith('account.') ||
-            endpoint.startsWith('mcpManager.') ||
-            endpoint.startsWith('execHostOption.')
-          ) {
-            throw Object.assign(new Error(`Forbidden endpoint for standard user: ${endpoint}`), {
-              code: 'FORBIDDEN',
-            })
-          }
-          if (endpoint === 'llm.listConfigurableProviders') {
-            return Promise.resolve([])
-          }
+        // Single-source Default-Deny RBAC (shared canonical policy across the entire server)
+        const decision = evaluateMethodPolicy(opts.user, opts.quota, endpoint, input)
+        if (!decision.allowed) {
+          throw Object.assign(new Error(decision.reason ?? `Forbidden endpoint: ${endpoint}`), {
+            code: 'FORBIDDEN',
+            statusCode: 403,
+          })
+        }
+
+        if (opts.user.role !== 'admin' && endpoint === 'llm.listConfigurableProviders') {
+          return Promise.resolve([])
         }
 
         // Clamp workspace / session cwd & path inside this user's own sandbox workspace
@@ -328,22 +323,69 @@ export function mountTenantBridge(ctx: Context, opts: TenantBridgeOptions): { ge
             string,
             unknown
           >
-          const sessionId = typeof rec.sessionId === 'string' ? rec.sessionId : undefined
-          opts.onTurnStart()
-          void opts.store.recordUsage({ userId: opts.user.id, sessionId, action: 'prompt' }).catch(() => {})
-          opts.quotaManager.bumpCachedUsage(opts.user.id, 1, 0)
+          const sessionId =
+            typeof rec.sessionId === 'string' && rec.sessionId.trim()
+              ? rec.sessionId.trim()
+              : `pending_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+          return (async () => {
+            const admission = await opts.quotaManager.admitRootSession(opts.user, opts.quota, sessionId)
+            if (!admission.allowed) {
+              throw Object.assign(new Error(admission.message ?? 'Quota or concurrency limit exceeded'), {
+                code: admission.code ?? 'QUOTA_EXCEEDED',
+                statusCode: 429,
+              })
+            }
+            opts.onTurnStart()
+            void opts.store
+              .recordUsage({ userId: opts.user.id, sessionId, action: 'prompt' })
+              .catch((err) => logWarn('tenant-bridge', `recordUsage failed for user=${opts.user.id}`, err))
+            opts.quotaManager.bumpCachedUsage(opts.user.id, 1, 0)
+            try {
+              return await runWithUserContext(staticUserCtx, () => origDispatch(endpoint, input, ...rest))
+            } finally {
+              opts.onTurnEnd()
+              opts.quotaManager.releaseRootSession(opts.user.id, sessionId)
+            }
+          })()
+        }
+
+        if (endpoint === 'subagents.prompt') {
+          const rec = (input && typeof input === 'object' ? (input as Record<string, unknown>) : {}) as Record<
+            string,
+            unknown
+          >
+          const rootId =
+            typeof rec.parentSessionId === 'string'
+              ? rec.parentSessionId
+              : typeof rec.rootSessionId === 'string'
+                ? rec.rootSessionId
+                : typeof rec.sessionId === 'string'
+                  ? rec.sessionId
+                  : 'root'
+          const childId =
+            typeof rec.childId === 'string'
+              ? rec.childId
+              : typeof rec.subagentId === 'string'
+                ? rec.subagentId
+                : `sub_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+          const admission = opts.quotaManager.admitSubagent(opts.user, opts.quota, rootId, childId)
+          if (!admission.allowed) {
+            throw Object.assign(new Error(admission.message ?? 'Subagent concurrency limit exceeded'), {
+              code: admission.code ?? 'QUOTA_EXCEEDED',
+              statusCode: 429,
+            })
+          }
           try {
             const out = origDispatch(endpoint, input, ...rest)
             if (out && typeof (out as Promise<unknown>).finally === 'function') {
               return (out as Promise<unknown>).finally(() => {
-                opts.onTurnEnd()
-                if (sessionId) opts.quotaManager.releaseRootSession(opts.user.id, sessionId)
+                opts.quotaManager.releaseSubagent(opts.user.id, rootId, childId)
               })
             }
-            opts.onTurnEnd()
+            opts.quotaManager.releaseSubagent(opts.user.id, rootId, childId)
             return out
           } catch (err) {
-            opts.onTurnEnd()
+            opts.quotaManager.releaseSubagent(opts.user.id, rootId, childId)
             throw err
           }
         }
@@ -363,16 +405,50 @@ export function mountTenantBridge(ctx: Context, opts: TenantBridgeOptions): { ge
     }
   })
 
-  // 7. Mount LLM BYOK & Platform Allowed-Models Bridge permanently scoped to this user
+  // 7. Track internal Cordis subagent & turn lifecycle events for QuotaConcurrencyManager accounting
+  const onEvent = (ctx as unknown as { on?: (event: string, cb: (...args: unknown[]) => unknown) => () => void }).on
+  if (typeof onEvent === 'function') {
+    onEvent.call(ctx, 'subagent/start', (info: unknown) => {
+      if (!info || typeof info !== 'object') return
+      const rec = info as { rootSessionId?: string; parentSessionId?: string; childId?: string }
+      const rootId = rec.rootSessionId ?? rec.parentSessionId
+      const childId = rec.childId
+      if (!rootId || !childId) return
+      const admission = opts.quotaManager.admitSubagent(opts.user, opts.quota, rootId, childId)
+      if (!admission.allowed) {
+        logWarn(
+          'tenant-bridge',
+          `Subagent quota exceeded for user=${opts.user.id} root=${rootId} child=${childId}: ${admission.message ?? admission.code}`,
+        )
+      }
+    })
+    onEvent.call(ctx, 'subagent/end', (info: unknown) => {
+      if (!info || typeof info !== 'object') return
+      const rec = info as { rootSessionId?: string; parentSessionId?: string; childId?: string }
+      const rootId = rec.rootSessionId ?? rec.parentSessionId
+      const childId = rec.childId
+      if (rootId && childId) opts.quotaManager.releaseSubagent(opts.user.id, rootId, childId)
+    })
+    onEvent.call(ctx, 'agent/turn-stopping', (info: unknown) => {
+      if (!info || typeof info !== 'object') return
+      const rec = info as { sessionId?: string; agent?: { session?: { id?: string } } }
+      const sid = rec.sessionId ?? rec.agent?.session?.id
+      if (sid) opts.quotaManager.releaseRootSession(opts.user.id, sid)
+    })
+  }
+
+  // 8. Mount LLM BYOK & Platform Allowed-Models Bridge permanently scoped to this user
   installLlmByokBridge(ctx, opts.store, opts.quotaManager, {
     defaultUserContext: staticUserCtx,
   })
 
-  // 8. Mount dual-layer SSRF guard for `web_fetch` tool inside this UserHost
+  // 9. Mount dual-layer SSRF guard for `web_fetch` tool inside this UserHost
   installSsrfGuard(ctx)
 
-  // 9. Ensure user's default workspace directory exists on disk
-  void fs.mkdir(path.join(opts.workspaceRoot, 'default'), { recursive: true, mode: 0o750 }).catch(() => {})
+  // 10. Ensure user's default workspace directory exists on disk
+  void fs
+    .mkdir(path.join(opts.workspaceRoot, 'default'), { recursive: true, mode: 0o750 })
+    .catch((err) => logWarn('tenant-bridge', `Failed ensuring default workspace dir for user=${opts.user.id}`, err))
 
   return {
     getUserPeer: () => cachedPeer,
