@@ -710,15 +710,15 @@ export function installLlmByokBridge(
     const aux = rawAux ? unwrapCordisService(rawAux) : undefined
     if (!aux) return
 
-    const origSelect = typeof aux.select === 'function' ? aux.select.bind(aux) : undefined
+    const rawSelect = typeof aux.select === 'function' ? aux.select : undefined
     const origPreviewAutomatic =
       typeof aux.previewAutomatic === 'function' ? aux.previewAutomatic.bind(aux) : undefined
 
-    if (origSelect) {
+    if (rawSelect) {
       aux.select = async (task, warn, primary, signal) => {
         const benchMockUrl = (process.env.DSH_MOCK_LLM_URL ?? '').trim()
         if (!benchMockUrl) {
-          return origSelect(task, warn, primary, signal)
+          return rawSelect.call(aux, task, warn, primary, signal)
         }
         const mockModel = (process.env.DSH_MOCK_LLM_MODEL ?? '').trim() || 'tbench-replay-v1'
         const mockRoute = { provider: 'openai-compatible', model: mockModel }
@@ -743,9 +743,9 @@ export function installLlmByokBridge(
           }
           return mockRoute
         }
-        const selected = await origSelect.call(scopedAux, { ...task, defaultModel: 'auxiliary' }, warn, safePrimary, signal)
+        const selected = await rawSelect.call(scopedAux, { ...task, defaultModel: 'auxiliary' }, warn, safePrimary, signal)
         if (selected?.route?.provider !== 'openai-compatible') {
-          return origSelect.call(
+          return rawSelect.call(
             scopedAux,
             { ...task, id: `${task.id}__bench_isolated`, defaultModel: mockRoute },
             warn,
@@ -769,7 +769,7 @@ export function installLlmByokBridge(
     }
 
     auxCtx.effect(() => () => {
-      if (origSelect) aux.select = origSelect
+      if (rawSelect) aux.select = rawSelect
       if (origPreviewAutomatic) aux.previewAutomatic = origPreviewAutomatic
     })
   }

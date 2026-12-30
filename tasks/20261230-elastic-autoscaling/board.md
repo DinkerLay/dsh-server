@@ -26,9 +26,9 @@
 
 ## 3. 进行中
 
-- **当前状态**：Round 1 独立盲审（`history/findings/review-round-1.md`）检出的 **4 项 P0 + 6 项 P1 + 5 项 P2** 已全部修复，并将全部反例探针（Probe 1~9B）沉淀为 C5 回归用例；新增 `tsconfig.test.json` 将全部 5 个测试文件纳入 `pnpm run typecheck`，实跑 `pnpm run build && pnpm run typecheck && pnpm test` 零报错 **40/40 全绿**（日志已归档 `history/log/review-r1-fixes.log`）。正在续聊同一独立 Review Subagent 执行 **Round 2 复查（D7 / E3 / E4）**。
-- **负责会话**：主会话 + 独立 Review Subagent（同一会话续聊复查，纯只读验证）
-- **阻塞依赖**：待 Round 2 复查出具通过判定（`history/findings/review-round-2.md`）后再推送 GitHub 并部署 LA 8C16G 实机压测
+- **当前状态**：独立强模型 Review Subagent **Round 2 复查已正式通过**（`history/findings/review-round-2.md`：**0 P0 / 0 P1**、D7 7/7 通过、INV-1~8 全部满足），并顺手收口 2 项非阻塞 R2-P2 细节。现已进入 **Block 3：推送 `origin/main` → 部署 LA 8C16G 实机（9 容器 HA 拓扑）→ 执行 C5 自证伪与多套件 200 tok/s 全套压测验收**。
+- **负责会话**：主会话
+- **阻塞依赖**：无（待 LA 8C16G 实机压测与生产核查归档后将已验项移入「完成」区）
 
 ---
 

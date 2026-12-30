@@ -918,6 +918,10 @@ export class ClusterResourceCoordinator {
         latestCounts = await this.queryLiveWorkerCounts(targetNodeId, hb?.endpointUrl)
       }
 
+      if (this.stopCtrl.signal.aborted) {
+        return { ok: false, nodeId: targetNodeId, error: 'COORDINATOR_STOPPED' }
+      }
+
       // 3. INV-1 HARD GATE: NEVER destroy a container that still has active streaming turns after drain timeout!
       if (latestCounts && latestCounts.activeAgents > 0) {
         if (hb?.endpointUrl) {
