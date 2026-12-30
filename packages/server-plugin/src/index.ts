@@ -166,6 +166,8 @@ function extractCreatedId(payload: unknown): string | undefined {
   if (typeof rec.id === 'string' && rec.id.length > 0) return rec.id
   if (typeof rec.sessionId === 'string' && rec.sessionId.length > 0) return rec.sessionId
   if (typeof rec.workspaceId === 'string' && rec.workspaceId.length > 0) return rec.workspaceId
+  if (rec.workspace && typeof rec.workspace === 'object') return extractCreatedId(rec.workspace)
+  if (rec.session && typeof rec.session === 'object') return extractCreatedId(rec.session)
   if (rec.result && typeof rec.result === 'object') return extractCreatedId(rec.result)
   if (rec.value && typeof rec.value === 'object') return extractCreatedId(rec.value)
   return undefined
@@ -247,6 +249,88 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
   } catch {
     // ignore if already provided
   }
+
+  // Disable `tool-plugin-manager` inside all mounted and future agent presets when
+  // host-level `plugin-manager` is disabled (prevents `waiting for pluginManager` from
+  // breaking `session/create` on `standard`, `ptc`, and `cordis` presets).
+  const isBlockedPresetPlugin = (row: Record<string, unknown>): boolean =>
+    row.id === 'tool-plugin-manager' || row.name === '@deepseek-ai/dsh-plugin-manager/tools'
+
+  const stripBlockedPresetRows = (rows: unknown): unknown => {
+    if (!Array.isArray(rows)) return rows
+    return rows.map((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return item
+      const rec = item as Record<string, unknown>
+      if (isBlockedPresetPlugin(rec)) {
+        return { ...rec, disabled: true }
+      }
+      if (rec.group === true && Array.isArray(rec.config)) {
+        return { ...rec, config: stripBlockedPresetRows(rec.config) }
+      }
+      return rec
+    })
+  }
+
+  ctx.inject(['agentPresets'], (presetCtx) => {
+    const registry = (presetCtx as unknown as {
+      agentPresets?: {
+        register?: (def: Record<string, unknown>) => Promise<unknown>
+        definitions?: Map<
+          string,
+          {
+            config: Record<string, unknown>
+            ready?: Promise<void>
+            generation?: {
+              mount?: {
+                tree?: {
+                  entries: () => Iterable<{
+                    id: string
+                    options: Record<string, unknown>
+                    disabled?: boolean
+                    update?: (opts: Record<string, unknown>, ...rest: unknown[]) => Promise<void>
+                  }>
+                }
+              }
+            }
+          }
+        >
+      }
+    }).agentPresets
+    if (!registry) return
+
+    if (typeof registry.register === 'function') {
+      const origRegister = registry.register.bind(registry)
+      registry.register = async (def: Record<string, unknown>) => {
+        const sanitized = { ...def, plugins: stripBlockedPresetRows(def.plugins) }
+        return origRegister(sanitized)
+      }
+      presetCtx.effect(() => () => {
+        registry.register = origRegister
+      })
+    }
+
+    const sanitizeMounted = async (): Promise<void> => {
+      if (!(registry.definitions instanceof Map)) return
+      for (const record of registry.definitions.values()) {
+        try {
+          if (record.ready) await record.ready
+          record.config.plugins = stripBlockedPresetRows(record.config.plugins)
+          const tree = record.generation?.mount?.tree
+          if (!tree) continue
+          for (const entry of tree.entries()) {
+            if (!entry.disabled && entry.options && isBlockedPresetPlugin(entry.options)) {
+              if (typeof entry.update === 'function') {
+                await entry.update({ ...entry.options, disabled: true }, true, true)
+              }
+            }
+          }
+        } catch {
+          // best-effort preset sanitization
+        }
+      }
+    }
+    void sanitizeMounted()
+  })
 
   // Peer cache: maps live session token -> { peer, auth }
   const peerByToken = new Map<string, { peer: PeerScopeLike; auth: VerifiedAuthSession }>()
@@ -2233,16 +2317,104 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
       const shouldFilter = user.role !== 'admin' && OWNERSHIP_FILTER_METHODS.has(endpoint)
 
       if (shouldRecord || shouldFilter) {
+        const toChunkBuffer = (chunk: unknown, encoding?: BufferEncoding): Buffer => {
+          if (Buffer.isBuffer(chunk)) return chunk
+          if (chunk instanceof Uint8Array) {
+            return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+          }
+          if (typeof chunk === 'string') return Buffer.from(chunk, encoding ?? 'utf8')
+          return Buffer.from(String(chunk), 'utf8')
+        }
+
         const chunks: Buffer[] = []
+        let pendingStatus: number | undefined
+        let pendingStatusMessage: string | undefined
+        let pendingHeaders: Record<string, string | number | string[]> | undefined
+        const origWriteHead = res.writeHead.bind(res)
         const origWrite = res.write.bind(res)
         const origEnd = res.end.bind(res)
-        res.write = ((chunk: unknown) => {
-          if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)))
+
+        res.writeHead = ((
+          statusCode: number,
+          statusMessageOrHeaders?: unknown,
+          maybeHeaders?: unknown,
+        ) => {
+          pendingStatus = statusCode
+          let hdrs: unknown = maybeHeaders
+          if (typeof statusMessageOrHeaders === 'string') {
+            pendingStatusMessage = statusMessageOrHeaders
+          } else {
+            hdrs = statusMessageOrHeaders
+          }
+          if (hdrs && typeof hdrs === 'object' && !Array.isArray(hdrs)) {
+            const copy: Record<string, string | number | string[]> = {}
+            for (const [k, v] of Object.entries(hdrs as Record<string, unknown>)) {
+              if (Array.isArray(v)) copy[k] = v.map(String)
+              else if (typeof v === 'string' || typeof v === 'number') copy[k] = v
+            }
+            pendingHeaders = copy
+          }
+          return res
+        }) as typeof res.writeHead
+
+        res.write = ((chunk: unknown, encoding?: unknown) => {
+          if (chunk != null) {
+            chunks.push(toChunkBuffer(chunk, typeof encoding === 'string' ? (encoding as BufferEncoding) : undefined))
+          }
           return true
         }) as typeof res.write
-        res.end = ((chunk?: unknown) => {
-          if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)))
+
+        res.end = ((chunk?: unknown, encodingOrCb?: unknown, maybeCb?: unknown) => {
+          if (chunk != null && typeof chunk !== 'function') {
+            chunks.push(
+              toChunkBuffer(
+                chunk,
+                typeof encodingOrCb === 'string' ? (encodingOrCb as BufferEncoding) : undefined,
+              ),
+            )
+          }
+          const cb =
+            typeof chunk === 'function'
+              ? (chunk as () => void)
+              : typeof encodingOrCb === 'function'
+                ? (encodingOrCb as () => void)
+                : typeof maybeCb === 'function'
+                  ? (maybeCb as () => void)
+                  : undefined
           const full = Buffer.concat(chunks)
+
+          const flush = (body: Buffer): void => {
+            if (pendingStatus !== undefined) {
+              if (pendingHeaders) {
+                const nextHeaders: Record<string, string | number | string[]> = {}
+                for (const [k, v] of Object.entries(pendingHeaders)) {
+                  if (k.toLowerCase() === 'content-length') continue
+                  nextHeaders[k] = v
+                }
+                nextHeaders['content-length'] = body.length
+                if (pendingStatusMessage !== undefined) {
+                  origWriteHead(pendingStatus, pendingStatusMessage, nextHeaders)
+                } else {
+                  origWriteHead(pendingStatus, nextHeaders)
+                }
+              } else {
+                res.setHeader('content-length', body.length)
+                if (pendingStatusMessage !== undefined) {
+                  origWriteHead(pendingStatus, pendingStatusMessage)
+                } else {
+                  origWriteHead(pendingStatus)
+                }
+              }
+            } else if (!res.headersSent) {
+              res.setHeader('content-length', body.length)
+            }
+            if (cb) {
+              origEnd(body, cb)
+            } else {
+              origEnd(body)
+            }
+          }
+
           void (async () => {
             try {
               const json = JSON.parse(full.toString('utf8')) as unknown
@@ -2256,15 +2428,14 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
               if (shouldFilter) {
                 const kind = endpoint === 'workspace.list' ? 'workspace' : 'session'
                 const owned = await store.listOwnedResourceIds(kind, user.id)
-                const filtered = Buffer.from(JSON.stringify(filterListPayload(endpoint, json, owned)))
-                res.setHeader('content-length', filtered.length)
-                origEnd(filtered)
+                const filtered = Buffer.from(JSON.stringify(filterListPayload(endpoint, json, owned)), 'utf8')
+                flush(filtered)
                 return
               }
             } catch {
               // Non-JSON or streaming payload: pass through untouched
             }
-            origEnd(full)
+            flush(full)
           })()
           return res
         }) as typeof res.end
