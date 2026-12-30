@@ -72,6 +72,8 @@ export function buildHardenedBwrapArgs(opts: HardenedBwrapOptions): string[] {
     '--unshare-pid',
     '--proc', '/proc',
     '--die-with-parent',
+    '--cap-drop', 'ALL',
+    '--new-session',
   ]
 
   if (!opts.allowNetwork) {

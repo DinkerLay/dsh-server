@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     util-linux \
   && rm -rf /var/lib/apt/lists/*
 
-RUN corepack enable && corepack prepare pnpm@12.21.0 --activate
+RUN npm install -g pnpm@12.21.0
 
 WORKDIR /app
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./

@@ -36,10 +36,15 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    # Required for Linux bubblewrap user/pid/mount namespaces inside container
+    # Required for Linux bubblewrap mount/pid/net namespaces inside container;
+    # bwrap immediately drops ALL capabilities (--cap-drop ALL) before execing user code.
     security_opt:
       - apparmor:unconfined
       - seccomp:unconfined
+      - systempaths:unconfined
+    cap_add:
+      - SYS_ADMIN
+      - NET_ADMIN
     ulimits:
       nofile:
         soft: 65535
