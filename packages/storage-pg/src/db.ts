@@ -16,7 +16,7 @@ export function createPgPool(config: DbConfig): pg.Pool {
     connectionString: config.connectionString,
     max: config.max ?? Number(process.env.PG_POOL_MAX ?? 40),
     idleTimeoutMillis: config.idleTimeoutMillis ?? 30_000,
-    connectionTimeoutMillis: config.connectionTimeoutMillis ?? 5_000,
+    connectionTimeoutMillis: config.connectionTimeoutMillis ?? Number(process.env.PG_CONNECT_TIMEOUT_MS ?? 15_000),
     allowExitOnIdle: true,
   })
 }

@@ -188,6 +188,24 @@ export class RedisClusterBus {
    * all users onto `worker-1`.
    */
   private rrCounter = 0
+  private readonly recentAssignments = new Map<string, number[]>()
+
+  private countRecentAssignments(nodeId: string, now: number): number {
+    const list = this.recentAssignments.get(nodeId)
+    if (!list || list.length === 0) return 0
+    const cutoff = now - 6_000
+    const fresh = list.filter((ts) => ts >= cutoff)
+    if (fresh.length === 0) this.recentAssignments.delete(nodeId)
+    else this.recentAssignments.set(nodeId, fresh)
+    return fresh.length
+  }
+
+  private recordAssignment(nodeId: string): void {
+    const now = Date.now()
+    const list = this.recentAssignments.get(nodeId) ?? []
+    list.push(now)
+    this.recentAssignments.set(nodeId, list)
+  }
 
   pickLeastLoadedNode(
     nodes: readonly LiveNodeHeartbeat[],
@@ -199,8 +217,12 @@ export class RedisClusterBus {
       .sort((a, b) => a.nodeId.localeCompare(b.nodeId))
     if (candidates.length === 0) return null
 
+    const now = Date.now()
     const scoreOf = (n: LiveNodeHeartbeat) =>
-      n.activeUsers * 12 + n.activeAgents * 25 + n.activeSandboxes * 20 + Math.floor(n.cpuPct / 15) * 5
+      (n.activeUsers + this.countRecentAssignments(n.nodeId, now)) * 12 +
+      n.activeAgents * 25 +
+      n.activeSandboxes * 20 +
+      Math.floor(n.cpuPct / 15) * 5
 
     let minScore = Infinity
     for (const c of candidates) {
@@ -270,6 +292,7 @@ export class RedisClusterBus {
 
     const chosen = this.pickLeastLoadedNode(workers, opts?.excludeNodeId, userId)
     if (!chosen) return null
+    this.recordAssignment(chosen.nodeId)
 
     const now = new Date().toISOString()
     const desired: StickyUserRoute = {

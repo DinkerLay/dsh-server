@@ -831,12 +831,44 @@ async function main() {
         if (!token) throw new Error(`Missing token for ${plan.user.username}`)
 
         // Initialize user's default workspace ONCE before opening K parallel sessions
-        const wsInit = await callDshRpc(args.url, token, 'workspace/initializeDefault', {})
-        if (!wsInit.ok) {
-          throw new Error(`workspace/initializeDefault failed for ${plan.user.username}: ${JSON.stringify(wsInit.error)}`)
+        let workspaceId: string | undefined
+        try {
+          const wsInit = await callDshRpc(args.url, token, 'workspace/initializeDefault', {})
+          if (!wsInit.ok) {
+            throw new Error(`workspace/initializeDefault failed: ${JSON.stringify(wsInit.error)}`)
+          }
+          workspaceId = (wsInit.value as { workspace?: { workspaceId?: string } })?.workspace?.workspaceId
+          if (!workspaceId) throw new Error('Missing workspaceId')
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          for (let s = 0; s < plan.sessions.length; s++) {
+            for (let t = 0; t < plan.sessions[s]!.length; t++) {
+              const traj = plan.sessions[s]![t]!
+              allResults.push({
+                username: plan.user.username,
+                sessionSlot: s,
+                taskIndex: t,
+                taskId: traj.id,
+                sourceUrl: traj.sourceUrl,
+                category: traj.category,
+                difficulty: traj.difficulty,
+                execMode: traj.execMode,
+                runId: 'init-err',
+                workerNode: null,
+                sessionCreateMs: 0,
+                wsReadyMs: 0,
+                ttftMs: null,
+                totalTaskMs: 0,
+                toolCallsObserved: 0,
+                streamFramesObserved: 0,
+                passed: false,
+                verifiedMarker: false,
+                error: msg,
+              })
+            }
+          }
+          return
         }
-        const workspaceId = (wsInit.value as { workspace?: { workspaceId?: string } })?.workspace?.workspaceId
-        if (!workspaceId) throw new Error(`Missing workspaceId for ${plan.user.username}`)
 
         // Launch K concurrent parallel sessions for this user with slight human-like tab-open stagger!
         await Promise.all(

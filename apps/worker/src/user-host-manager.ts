@@ -480,15 +480,37 @@ export class UserHostManager {
   private readonly hosts = new Map<string, UserHostInstance>()
   private readonly booting = new Map<string, Promise<UserHostInstance>>()
   private readonly idleTtlMs: number
+  private readonly maxConcurrentBoots: number
+  private activeBoots = 0
+  private readonly bootWaiters: Array<() => void> = []
   private reaperTimer: NodeJS.Timeout | null = null
   private draining = false
 
   constructor(private readonly opts: UserHostManagerOptions) {
     this.idleTtlMs = opts.idleTtlMs ?? Number(process.env.DSH_USER_HOST_IDLE_MS ?? 10 * 60_000)
+    const autoBoots = Math.max(1, Math.min(2, Math.floor(os.cpus().length / 2)))
+    this.maxConcurrentBoots = Math.max(1, Number(process.env.DSH_MAX_CONCURRENT_BOOTS ?? autoBoots))
     this.reaperTimer = setInterval(() => {
       void this.reapIdleHosts().catch((err) => logWarn('user-host-manager', 'reapIdleHosts failed', err))
     }, 60_000)
     this.reaperTimer.unref()
+  }
+
+  private async acquireBootSlot(): Promise<void> {
+    if (this.activeBoots < this.maxConcurrentBoots) {
+      this.activeBoots++
+      return
+    }
+    await new Promise<void>((resolve) => {
+      this.bootWaiters.push(resolve)
+    })
+    this.activeBoots++
+  }
+
+  private releaseBootSlot(): void {
+    this.activeBoots = Math.max(0, this.activeBoots - 1)
+    const next = this.bootWaiters.shift()
+    if (next) next()
   }
 
   get isDraining(): boolean {
@@ -552,6 +574,17 @@ export class UserHostManager {
   }
 
   private async createUserHost(user: UserRecord, quota: UserQuota): Promise<UserHostInstance> {
+    await this.acquireBootSlot()
+    // Yield once so pending heartbeats, health probes, and PG TCP handshakes are never starved during cold-boot bursts.
+    await new Promise<void>((r) => setImmediate(r))
+    try {
+      return await this.createUserHostInner(user, quota)
+    } finally {
+      this.releaseBootSlot()
+    }
+  }
+
+  private async createUserHostInner(user: UserRecord, quota: UserQuota): Promise<UserHostInstance> {
     const workspaceRoot = path.resolve(this.opts.usersRoot, user.id, 'workspace')
     const userTmpDir = path.resolve(this.opts.usersRoot, user.id, 'tmp')
     const userDshHome = path.resolve(this.opts.usersRoot, user.id, '.dsh')
@@ -663,15 +696,39 @@ export class UserHostManager {
       appReady.commit()
     }
 
-    // Wait briefly for core async Cordis services (`shell` capability probe ->
-    // `permissionPresets` -> `api-gateway` WS `/api/remote.mux`) to finish
-    // `[Service.init]()` so concurrent cold boots never serve transient 404s.
-    const readyDeadline = Date.now() + 5_000
+    // Wait briefly for core async Cordis services (`workspace` -> `workspaceController` +
+    // `sessionController` + `permissionPresets` + `api-gateway` WS `/api/remote.mux`) to
+    // finish `[Service.init]()`. If any core service failed to activate (e.g. transient DB timeout),
+    // dispose immediately instead of caching a broken zombie UserHost!
+    const readyDeadline = Date.now() + 10_000
     while (
       Date.now() < readyDeadline &&
-      (!webServer.hasUpgrade('/api/remote.mux') || !ctx.get('sessionController') || !ctx.get('permissionPresets'))
+      (!webServer.hasUpgrade('/api/remote.mux') ||
+        !ctx.get('workspaceController') ||
+        !ctx.get('sessionController') ||
+        !ctx.get('permissionPresets'))
     ) {
-      await new Promise((r) => setTimeout(r, 15))
+      await new Promise((r) => setTimeout(r, 20))
+    }
+
+    const missingCore: string[] = []
+    if (!webServer.hasUpgrade('/api/remote.mux')) missingCore.push('/api/remote.mux')
+    if (!ctx.get('workspaceController')) missingCore.push('workspaceController')
+    if (!ctx.get('sessionController')) missingCore.push('sessionController')
+    if (!ctx.get('permissionPresets')) missingCore.push('permissionPresets')
+
+    if (missingCore.length > 0) {
+      logWarn(
+        'user-host-manager',
+        `UserHost for user=${user.id} booted incomplete (missing: ${missingCore.join(', ')}); disposing instead of caching`,
+      )
+      await webServer.closeAllUpgradedSockets().catch(() => {})
+      await persistence.flushAndReleaseAll().catch(() => {})
+      await Promise.race([
+        ctx.fiber.dispose().catch(() => {}),
+        new Promise<void>((r) => setTimeout(r, 3000)),
+      ])
+      throw new Error(`UserHost initialization incomplete for ${user.username} (missing ${missingCore.join(', ')})`)
     }
 
     const inst: UserHostInstance = {
