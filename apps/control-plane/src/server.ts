@@ -276,6 +276,11 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
 
         // Standalone Control Plane Login (works even if ALL Workers & Gateway are offline!)
         if (pathname === '/ops/login' && method === 'GET') {
+          if (url.searchParams.get('force') !== '1' && (await verifyAdmin(req))) {
+            res.writeHead(302, { location: '/ops' })
+            res.end()
+            return
+          }
           sendHtml(res, 200, renderOpsLoginHtml())
           return
         }
@@ -758,7 +763,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const port = Number(process.env.CONTROL_PLANE_PORT ?? process.env.PORT ?? 3090)
   const host = process.env.CONTROL_PLANE_HOST ?? '0.0.0.0'
   const nodeId = process.env.DSH_NODE_ID ?? `control-plane-${os.hostname()}`
-  const advertiseUrl = process.env.DSH_NODE_ENDPOINT_URL ?? `http://${nodeId}:${port}`
+  const advertiseUrl = process.env.DSH_NODE_ENDPOINT_URL ?? `http://${os.hostname()}:${port}`
   const databaseUrl = process.env.DATABASE_URL ?? 'postgres://dsh:dsh_dev_password@127.0.0.1:5432/dsh_server'
   const redisUrl = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379'
   const dshHome = process.env.DSH_HOME ?? '/var/lib/dsh-server'

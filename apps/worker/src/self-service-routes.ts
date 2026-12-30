@@ -99,7 +99,7 @@ export async function handleSelfServiceRoutes(
       return true
     }
     if (url.searchParams.get('force') !== '1' && auth) {
-      res.writeHead(302, { location: '/' })
+      res.writeHead(302, { location: auth.user.role === 'admin' ? '/ops' : '/' })
       res.end()
       return true
     }
@@ -144,9 +144,11 @@ export async function handleSelfServiceRoutes(
   }
 
   if (pathname === '/logout' && method === 'GET') {
+    const requestedNext = url.searchParams.get('next')
+    const logoutTarget = requestedNext === '/ops/login' ? '/ops/login' : '/login'
     await deps.revokeAuthSession(auth).catch((err) => logWarn('worker', 'GET /logout revoke failed', err))
     res.writeHead(302, {
-      location: '/login',
+      location: logoutTarget,
       'set-cookie': `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
     })
     res.end()
@@ -203,7 +205,12 @@ export async function handleSelfServiceRoutes(
     sendJson(
       res,
       200,
-      { ok: true, sessionToken: sess.token, capabilities: deriveUserCapabilities(authed, authed.quota) },
+      {
+        ok: true,
+        sessionToken: sess.token,
+        redirectTo: authed.role === 'admin' ? '/ops' : '/',
+        capabilities: deriveUserCapabilities(authed, authed.quota),
+      },
       { 'set-cookie': `${COOKIE_NAME}=${encodeURIComponent(sess.token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${ttl}` },
     )
     return true
@@ -244,7 +251,12 @@ export async function handleSelfServiceRoutes(
     sendJson(
       res,
       201,
-      { ok: true, sessionToken: sess.token, capabilities: deriveUserCapabilities(created, created.quota) },
+      {
+        ok: true,
+        sessionToken: sess.token,
+        redirectTo: created.role === 'admin' ? '/ops' : '/',
+        capabilities: deriveUserCapabilities(created, created.quota),
+      },
       { 'set-cookie': `${COOKIE_NAME}=${encodeURIComponent(sess.token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${ttl}` },
     )
     return true
@@ -278,7 +290,12 @@ export async function handleSelfServiceRoutes(
     sendJson(
       res,
       201,
-      { ok: true, sessionToken: sess.token, capabilities: deriveUserCapabilities(created, created.quota) },
+      {
+        ok: true,
+        sessionToken: sess.token,
+        redirectTo: '/ops',
+        capabilities: deriveUserCapabilities(created, created.quota),
+      },
       { 'set-cookie': `${COOKIE_NAME}=${encodeURIComponent(sess.token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${ttl}` },
     )
     return true

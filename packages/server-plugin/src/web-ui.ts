@@ -97,21 +97,29 @@ async function fetchWithTimeout(url, init, timeoutMs) {
 }
 
 async function completeAuthRedirect(data, errEl, statusEl) {
+  const isAdmin = Boolean(
+    (data && data.redirectTo === '/ops') ||
+    (data && data.capabilities && data.capabilities.role === 'admin')
+  );
+  const target = (data && typeof data.redirectTo === 'string' && data.redirectTo.startsWith('/'))
+    ? data.redirectTo
+    : (isAdmin ? '/ops' : '/');
   if (statusEl) {
     statusEl.className = 'ok';
-    statusEl.textContent = '登录成功，正在进入工作台…';
+    statusEl.textContent = isAdmin ? '管理员验证通过，正在进入集群管理控制台…' : '登录成功，正在进入工作台…';
   }
   try {
     const check = await fetchWithTimeout('/api/dsh-server/me', { credentials: 'include', cache: 'no-store' }, 5000);
     if (check.ok) {
       try { sessionStorage.removeItem('dsh_server_fallback_token'); } catch {}
-      location.replace('/');
+      location.replace(target);
       return;
     }
   } catch {}
   if (data && data.sessionToken) {
     try { sessionStorage.setItem('dsh_server_fallback_token', data.sessionToken); } catch {}
-    location.replace('/?dsh_session=' + encodeURIComponent(data.sessionToken));
+    const sep = target.includes('?') ? '&' : '?';
+    location.replace(target + sep + 'dsh_session=' + encodeURIComponent(data.sessionToken));
     return;
   }
   if (errEl) {
@@ -183,7 +191,7 @@ export function renderAuthFallbackHeadScript(): string {
         location.href = '/logout?dsh_session=' + encodeURIComponent(tok);
         return;
       }
-      if (href === '/' || href === '/admin' || href === '/keys' || href === '/account' || href === '/studio') {
+      if (href === '/' || href === '/ops' || href === '/admin' || href === '/keys' || href === '/account' || href === '/studio') {
         ev.preventDefault();
         location.href = href + '?dsh_session=' + encodeURIComponent(tok);
       }
@@ -217,7 +225,7 @@ export function renderSetupPage(): string {
       <div class="field"><label>管理员用户名</label><input class="input" name="username" required minlength="2" maxlength="32" placeholder="admin" /></div>
       <div class="field"><label>显示名称</label><input class="input" name="displayName" placeholder="System Admin" /></div>
       <div class="field"><label>密码（至少 6 位）</label><input class="input" type="password" name="password" required minlength="6" /></div>
-      <button class="btn btn-primary" style="width:100%" type="submit">创建管理员并进入 DSH</button>
+      <button class="btn btn-primary" style="width:100%" type="submit">创建管理员并进入集群控制台</button>
       <div class="err" id="err"></div>
     </form>
   </div>
@@ -246,13 +254,13 @@ export function renderSetupPage(): string {
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           err.textContent = data.error || ('初始化失败 (HTTP ' + res.status + ')');
-          if (btn) { btn.disabled = false; btn.textContent = '创建管理员并进入 DSH'; }
+          if (btn) { btn.disabled = false; btn.textContent = '创建管理员并进入集群控制台'; }
           return;
         }
         await completeAuthRedirect(data, err, err);
       } catch (ex) {
         err.textContent = '网络请求失败或超时，请稍后重试（' + (ex && ex.message ? ex.message : String(ex)) + '）';
-        if (btn) { btn.disabled = false; btn.textContent = '创建管理员并进入 DSH'; }
+        if (btn) { btn.disabled = false; btn.textContent = '创建管理员并进入集群控制台'; }
       }
     });
   </script>
@@ -260,7 +268,7 @@ export function renderSetupPage(): string {
 </html>`
 }
 
-export function renderLoginPage(opts: { allowOpenSignup: boolean; defaultTab?: 'login' | 'register'; inviteCode?: string }): string {
+export function renderLoginPage(opts: { allowOpenSignup: boolean; defaultTab?: 'login' | 'admin' | 'register'; inviteCode?: string }): string {
   const defaultTab = opts.defaultTab ?? 'login'
   const inviteVal = (opts.inviteCode ?? '').replace(/[^A-Za-z0-9-]/g, '')
   return `<!doctype html>
@@ -272,24 +280,30 @@ export function renderLoginPage(opts: { allowOpenSignup: boolean; defaultTab?: '
   <style>
     ${SHARED_CSS}
     body { display: grid; place-items: center; padding: 24px; }
-    .box { width: 100%; max-width: 440px; }
+    .box { width: 100%; max-width: 450px; }
     h1 { margin: 0 0 6px; font-size: 22px; }
-    .sub { color: var(--muted); font-size: 13px; margin-bottom: 18px; }
-    .tabs { display: flex; gap: 8px; margin-bottom: 18px; }
-    .tab { flex: 1; padding: 9px; border-radius: 9px; border: 1px solid var(--border); background: transparent; cursor: pointer; font-weight: 600; color: var(--muted); }
+    .sub { color: var(--muted); font-size: 13px; margin-bottom: 16px; }
+    .tabs { display: flex; gap: 6px; margin-bottom: 16px; }
+    .tab { flex: 1; padding: 8px 6px; border-radius: 9px; border: 1px solid var(--border); background: transparent; cursor: pointer; font-weight: 600; font-size: 13px; color: var(--muted); }
     .tab.active { background: var(--panel-2); color: var(--text); border-color: var(--primary); }
+    .tab.admin-tab.active { background: rgba(139, 92, 246, .18); color: #ddd6fe; border-color: #8b5cf6; }
     .field { margin-bottom: 14px; }
     label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
     .hide { display: none; }
     .btn[disabled] { opacity: 0.65; cursor: wait; }
+    .ops-hint { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--muted); }
+    .ops-hint a { color: #a78bfa; text-decoration: none; font-weight: 600; }
+    .ops-hint a:hover { text-decoration: underline; }
+    .admin-note { font-size: 12px; color: #c4b5fd; background: rgba(139,92,246,.1); border: 1px solid rgba(139,92,246,.3); border-radius: 8px; padding: 8px 10px; margin-bottom: 14px; line-height: 1.45; }
   </style>
 </head>
 <body>
   <div class="card box">
     <h1>DSH Server</h1>
-    <div class="sub">DeepSeek Harness 0.4.0 多用户沙箱工作台</div>
+    <div class="sub">DeepSeek Harness 0.4.0 分布式多用户平台</div>
     <div class="tabs">
-      <button class="tab ${defaultTab === 'login' ? 'active' : ''}" id="t-login" type="button">账号登录</button>
+      <button class="tab ${defaultTab === 'login' ? 'active' : ''}" id="t-login" type="button">用户登录</button>
+      <button class="tab admin-tab ${defaultTab === 'admin' ? 'active' : ''}" id="t-admin" type="button">管理员登录</button>
       <button class="tab ${defaultTab === 'register' ? 'active' : ''}" id="t-reg" type="button">${opts.allowOpenSignup ? '新用户注册' : '邀请码注册'}</button>
     </div>
 
@@ -300,6 +314,14 @@ export function renderLoginPage(opts: { allowOpenSignup: boolean; defaultTab?: '
       <div class="err" id="err-login"></div>
     </form>
 
+    <form id="f-admin" class="${defaultTab === 'admin' ? '' : 'hide'}">
+      <div class="admin-note">管理员登录后直接进入 <strong>/ops 独立集群监控与管理台</strong>（即使 Worker 离线仍可独立登录运维）。</div>
+      <div class="field"><label>管理员账号</label><input class="input" name="username" value="admin" required autocomplete="username" /></div>
+      <div class="field"><label>管理员密码</label><input class="input" type="password" name="password" required autocomplete="current-password" /></div>
+      <button class="btn btn-primary" style="width:100%;background:#7c3aed" type="submit">登录集群管理台</button>
+      <div class="err" id="err-admin"></div>
+    </form>
+
     <form id="f-reg" class="${defaultTab === 'register' ? '' : 'hide'}">
       <div class="field"><label>邀请码${opts.allowOpenSignup ? '（选填）' : '（必填）'}</label><input class="input" name="inviteCode" value="${inviteVal}" ${opts.allowOpenSignup ? '' : 'required'} placeholder="DSH-XXXX-XXXX-XXXX" /></div>
       <div class="field"><label>用户名（小写字母/数字）</label><input class="input" name="username" required minlength="2" maxlength="32" /></div>
@@ -308,20 +330,30 @@ export function renderLoginPage(opts: { allowOpenSignup: boolean; defaultTab?: '
       <button class="btn btn-primary" style="width:100%" type="submit">注册并进入工作台</button>
       <div class="err" id="err-reg"></div>
     </form>
+
+    <div class="ops-hint">
+      <span>独立控制平面应急入口（脱离 Worker）</span>
+      <a href="/ops/login">/ops/login →</a>
+    </div>
   </div>
   <script>
     ${POST_AUTH_REDIRECT_JS}
     const tLogin = document.getElementById('t-login');
+    const tAdmin = document.getElementById('t-admin');
     const tReg = document.getElementById('t-reg');
     const fLogin = document.getElementById('f-login');
+    const fAdmin = document.getElementById('f-admin');
     const fReg = document.getElementById('f-reg');
     function show(tab) {
       tLogin.classList.toggle('active', tab === 'login');
+      tAdmin.classList.toggle('active', tab === 'admin');
       tReg.classList.toggle('active', tab === 'register');
       fLogin.classList.toggle('hide', tab !== 'login');
+      fAdmin.classList.toggle('hide', tab !== 'admin');
       fReg.classList.toggle('hide', tab !== 'register');
     }
     tLogin.onclick = () => show('login');
+    tAdmin.onclick = () => show('admin');
     tReg.onclick = () => show('register');
 
     fLogin.addEventListener('submit', async (e) => {
@@ -349,6 +381,36 @@ export function renderLoginPage(opts: { allowOpenSignup: boolean; defaultTab?: '
       } catch (ex) {
         err.textContent = '网络请求失败或超时，请刷新后重试（' + (ex && ex.message ? ex.message : String(ex)) + '）';
         if (btn) { btn.disabled = false; btn.textContent = '登录'; }
+      }
+    });
+
+    fAdmin.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const btn = fAdmin.querySelector('button[type="submit"]');
+      const err = document.getElementById('err-admin');
+      err.className = 'err';
+      err.textContent = '';
+      if (btn) { btn.disabled = true; btn.textContent = '正在验证管理员…'; }
+      try {
+        const fd = new FormData(fAdmin);
+        const res = await fetchWithTimeout('/api/ops/auth/login', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ username: String(fd.get('username') || '').trim(), password: fd.get('password') }),
+        }, 20000);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          err.textContent = data.error || ('管理员登录失败 (HTTP ' + res.status + ')');
+          if (btn) { btn.disabled = false; btn.textContent = '登录集群管理台'; }
+          return;
+        }
+        err.className = 'ok';
+        err.textContent = '验证通过，正在进入集群管理台…';
+        location.replace('/ops');
+      } catch (ex) {
+        err.textContent = '网络请求失败或超时，请稍后重试（' + (ex && ex.message ? ex.message : String(ex)) + '）';
+        if (btn) { btn.disabled = false; btn.textContent = '登录集群管理台'; }
       }
     });
 

@@ -285,6 +285,11 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
 
         // Branch 2: Index HTML rendered natively by Process-Shared Shell + Per-User Boot Composer (ZERO UserHost wakeup!)
         const accept = String(req.headers.accept ?? '')
+        if (req.method === 'GET' && pathname === '/' && auth.user.role === 'admin' && url.searchParams.get('workspace') !== '1') {
+          res.writeHead(302, { location: '/ops' })
+          res.end()
+          return
+        }
         if (req.method === 'GET' && (pathname === '/' || (!pathname.startsWith('/api/') && accept.includes('text/html')))) {
           const [profile, userPlugins] = await Promise.all([
             store.getUserFrontendProfile(auth.user.id),
@@ -402,7 +407,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const port = Number(process.env.WORKER_PORT ?? process.env.PORT ?? 3081)
   const host = process.env.WORKER_HOST ?? '0.0.0.0'
   const nodeId = process.env.DSH_NODE_ID ?? `worker-${os.hostname()}`
-  const advertiseUrl = process.env.DSH_NODE_ENDPOINT_URL ?? `http://${nodeId}:${port}`
+  const advertiseUrl = process.env.DSH_NODE_ENDPOINT_URL ?? `http://${os.hostname()}:${port}`
   const databaseUrl = process.env.DATABASE_URL ?? 'postgres://dsh:dsh_dev_password@127.0.0.1:5432/dsh_server'
   const dshHome = process.env.DSH_HOME ?? '/var/lib/dsh-server'
   const usersRoot = process.env.DSH_USERS_ROOT ?? path.join(dshHome, 'users')

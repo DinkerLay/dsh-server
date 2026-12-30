@@ -1244,6 +1244,37 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
         expect(clusterData.summary.sandboxNodes).toBeGreaterThanOrEqual(2)
         expect(clusterData.summary.gateways).toBeGreaterThanOrEqual(2)
 
+        // Admin login returns redirectTo='/ops'; admin GET / redirects to /ops while /?workspace=1 opens workspace
+        const adminLoginRes = await fetch('http://127.0.0.1:3180/api/dsh-server/auth/login', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: 'password123' }),
+        })
+        expect(adminLoginRes.status).toBe(200)
+        const adminLoginJson = (await adminLoginRes.json()) as { redirectTo?: string }
+        expect(adminLoginJson.redirectTo).toBe('/ops')
+
+        const adminRootRes = await fetch('http://127.0.0.1:3180/', {
+          headers: { cookie: `dsh_session=${adminSess.token}`, accept: 'text/html' },
+          redirect: 'manual',
+        })
+        expect(adminRootRes.status).toBe(302)
+        expect(adminRootRes.headers.get('location')).toBe('/ops')
+
+        const adminWsRes = await fetch('http://127.0.0.1:3180/?workspace=1', {
+          headers: { cookie: `dsh_session=${adminSess.token}`, accept: 'text/html' },
+          redirect: 'manual',
+        })
+        expect(adminWsRes.status).toBe(200)
+
+        const opsHtmlRes = await fetch('http://127.0.0.1:3190/ops', {
+          headers: { cookie: `dsh_session=${adminSess.token}` },
+        })
+        expect(opsHtmlRes.status).toBe(200)
+        const opsHtml = await opsHtmlRes.text()
+        expect(opsHtml).toContain('集群监控大盘')
+        expect(opsHtml).toContain('用户 · 密钥 · 审计')
+
         // Long-running native C proxy command killed cleanly via Control Plane API -> exit 137
         const sleepConfined = await sandboxSvc!.confine!(
           ['bash', '-c', 'sleep 30'],

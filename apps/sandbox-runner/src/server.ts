@@ -557,7 +557,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const port = Number(process.env.SANDBOX_RUNNER_PORT ?? process.env.PORT ?? 4100)
   const host = process.env.SANDBOX_RUNNER_HOST ?? '0.0.0.0'
   const nodeId = process.env.DSH_NODE_ID ?? `sandbox-${os.hostname()}`
-  const advertiseUrl = process.env.DSH_NODE_ENDPOINT_URL ?? `http://${nodeId}:${port}`
+  const advertiseUrl = process.env.DSH_NODE_ENDPOINT_URL ?? `http://${os.hostname()}:${port}`
   const dshHome = process.env.DSH_HOME ?? '/var/lib/dsh-server'
   const usersRoot = process.env.DSH_USERS_ROOT ?? path.join(dshHome, 'users')
 
