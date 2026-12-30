@@ -526,11 +526,19 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
     kind: 'exact',
     path: '/login',
     auth: 'anonymous',
-    async handler(_req, res) {
+    async handler(req, res) {
       const count = await store.countUsers()
       if (count === 0) {
         sendRedirect(res, '/setup')
         return
+      }
+      const url = new URL(req.url ?? '/login', 'http://localhost')
+      if (url.searchParams.get('force') !== '1') {
+        const existing = await resolveRequestAuth(req)
+        if (existing) {
+          sendRedirect(res, '/')
+          return
+        }
       }
       sendHtml(res, 200, renderLoginPage({ allowOpenSignup, defaultTab: 'login' }))
     },
@@ -563,7 +571,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
         await store.revokeAuthToken(token)
       }
       sendRedirect(res, '/login', {
-        'set-cookie': buildClearSessionCookie(isRequestSecure(req)),
+        'set-cookie': buildClearSessionCookie(isRequestSecure(req), allowProxyPreview),
       })
     },
   })
@@ -637,7 +645,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
           res,
           201,
           { ok: true, sessionToken: session.token, user: deriveUserCapabilities(user, user.quota) },
-          { 'set-cookie': buildSessionCookie(session.token, sessionTtlSec, isRequestSecure(req)) },
+          { 'set-cookie': buildSessionCookie(session.token, sessionTtlSec, isRequestSecure(req), allowProxyPreview) },
         )
       } catch (err) {
         sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) })
@@ -680,7 +688,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
           res,
           200,
           { ok: true, sessionToken: session.token, capabilities: deriveUserCapabilities(user, user.quota) },
-          { 'set-cookie': buildSessionCookie(session.token, sessionTtlSec, isRequestSecure(req)) },
+          { 'set-cookie': buildSessionCookie(session.token, sessionTtlSec, isRequestSecure(req), allowProxyPreview) },
         )
       } catch (err) {
         sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) })
@@ -747,7 +755,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
           res,
           201,
           { ok: true, sessionToken: session.token, capabilities: deriveUserCapabilities(user, user.quota) },
-          { 'set-cookie': buildSessionCookie(session.token, sessionTtlSec, isRequestSecure(req)) },
+          { 'set-cookie': buildSessionCookie(session.token, sessionTtlSec, isRequestSecure(req), allowProxyPreview) },
         )
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
@@ -771,7 +779,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
         res,
         200,
         { ok: true },
-        { 'set-cookie': buildClearSessionCookie(isRequestSecure(req)) },
+        { 'set-cookie': buildClearSessionCookie(isRequestSecure(req), allowProxyPreview) },
       )
     },
   })

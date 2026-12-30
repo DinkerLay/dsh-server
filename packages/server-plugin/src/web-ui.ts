@@ -86,21 +86,38 @@ button, input, select {
 `
 
 const POST_AUTH_REDIRECT_JS = `
-async function completeAuthRedirect(data, errEl) {
+async function fetchWithTimeout(url, init, timeoutMs) {
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
   try {
-    const check = await fetch('/api/dsh-server/me', { credentials: 'include' });
+    return await fetch(url, ctrl ? Object.assign({}, init, { signal: ctrl.signal }) : init);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function completeAuthRedirect(data, errEl, statusEl) {
+  if (statusEl) {
+    statusEl.className = 'ok';
+    statusEl.textContent = '登录成功，正在进入工作台…';
+  }
+  try {
+    const check = await fetchWithTimeout('/api/dsh-server/me', { credentials: 'include', cache: 'no-store' }, 5000);
     if (check.ok) {
       try { sessionStorage.removeItem('dsh_server_fallback_token'); } catch {}
-      location.href = '/';
+      location.replace('/');
       return;
     }
   } catch {}
   if (data && data.sessionToken) {
     try { sessionStorage.setItem('dsh_server_fallback_token', data.sessionToken); } catch {}
-    location.href = '/?dsh_session=' + encodeURIComponent(data.sessionToken);
+    location.replace('/?dsh_session=' + encodeURIComponent(data.sessionToken));
     return;
   }
-  if (errEl) errEl.textContent = '浏览器阻止了登录 Cookie，请尝试在新窗口打开后重新登录';
+  if (errEl) {
+    errEl.className = 'err';
+    errEl.textContent = '浏览器阻止了登录 Cookie，请尝试在新窗口打开后重新登录';
+  }
 }
 `
 
@@ -208,22 +225,35 @@ export function renderSetupPage(): string {
     ${POST_AUTH_REDIRECT_JS}
     document.getElementById('f').addEventListener('submit', async (e) => {
       e.preventDefault();
+      const form = e.target;
+      const btn = form.querySelector('button[type="submit"]');
       const err = document.getElementById('err');
+      err.className = 'err';
       err.textContent = '';
-      const fd = new FormData(e.target);
-      const res = await fetch('/api/dsh-server/auth/setup', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          username: fd.get('username'),
-          displayName: fd.get('displayName'),
-          password: fd.get('password'),
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) { err.textContent = data.error || '初始化失败'; return; }
-      await completeAuthRedirect(data, err);
+      if (btn) { btn.disabled = true; btn.textContent = '正在初始化…'; }
+      try {
+        const fd = new FormData(form);
+        const res = await fetchWithTimeout('/api/dsh-server/auth/setup', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            username: fd.get('username'),
+            displayName: fd.get('displayName'),
+            password: fd.get('password'),
+          }),
+        }, 20000);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          err.textContent = data.error || ('初始化失败 (HTTP ' + res.status + ')');
+          if (btn) { btn.disabled = false; btn.textContent = '创建管理员并进入 DSH'; }
+          return;
+        }
+        await completeAuthRedirect(data, err, err);
+      } catch (ex) {
+        err.textContent = '网络请求失败或超时，请稍后重试（' + (ex && ex.message ? ex.message : String(ex)) + '）';
+        if (btn) { btn.disabled = false; btn.textContent = '创建管理员并进入 DSH'; }
+      }
     });
   </script>
 </body>
@@ -251,6 +281,7 @@ export function renderLoginPage(opts: { allowOpenSignup: boolean; defaultTab?: '
     .field { margin-bottom: 14px; }
     label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
     .hide { display: none; }
+    .btn[disabled] { opacity: 0.65; cursor: wait; }
   </style>
 </head>
 <body>
@@ -295,39 +326,63 @@ export function renderLoginPage(opts: { allowOpenSignup: boolean; defaultTab?: '
 
     fLogin.addEventListener('submit', async (e) => {
       e.preventDefault();
+      const btn = fLogin.querySelector('button[type="submit"]');
       const err = document.getElementById('err-login');
+      err.className = 'err';
       err.textContent = '';
-      const fd = new FormData(fLogin);
-      const res = await fetch('/api/dsh-server/auth/login', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ username: fd.get('username'), password: fd.get('password') }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) { err.textContent = data.error || '登录失败'; return; }
-      await completeAuthRedirect(data, err);
+      if (btn) { btn.disabled = true; btn.textContent = '正在登录…'; }
+      try {
+        const fd = new FormData(fLogin);
+        const res = await fetchWithTimeout('/api/dsh-server/auth/login', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ username: String(fd.get('username') || '').trim(), password: fd.get('password') }),
+        }, 20000);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          err.textContent = data.error || ('登录失败 (HTTP ' + res.status + ')');
+          if (btn) { btn.disabled = false; btn.textContent = '登录'; }
+          return;
+        }
+        await completeAuthRedirect(data, err, err);
+      } catch (ex) {
+        err.textContent = '网络请求失败或超时，请刷新后重试（' + (ex && ex.message ? ex.message : String(ex)) + '）';
+        if (btn) { btn.disabled = false; btn.textContent = '登录'; }
+      }
     });
 
     fReg.addEventListener('submit', async (e) => {
       e.preventDefault();
+      const btn = fReg.querySelector('button[type="submit"]');
       const err = document.getElementById('err-reg');
+      err.className = 'err';
       err.textContent = '';
-      const fd = new FormData(fReg);
-      const res = await fetch('/api/dsh-server/auth/register', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          inviteCode: fd.get('inviteCode'),
-          username: fd.get('username'),
-          displayName: fd.get('displayName'),
-          password: fd.get('password'),
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) { err.textContent = data.error || '注册失败'; return; }
-      await completeAuthRedirect(data, err);
+      if (btn) { btn.disabled = true; btn.textContent = '正在注册…'; }
+      try {
+        const fd = new FormData(fReg);
+        const res = await fetchWithTimeout('/api/dsh-server/auth/register', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            inviteCode: String(fd.get('inviteCode') || '').trim(),
+            username: String(fd.get('username') || '').trim(),
+            displayName: fd.get('displayName'),
+            password: fd.get('password'),
+          }),
+        }, 20000);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          err.textContent = data.error || ('注册失败 (HTTP ' + res.status + ')');
+          if (btn) { btn.disabled = false; btn.textContent = '注册并进入工作台'; }
+          return;
+        }
+        await completeAuthRedirect(data, err, err);
+      } catch (ex) {
+        err.textContent = '网络请求失败或超时，请刷新后重试（' + (ex && ex.message ? ex.message : String(ex)) + '）';
+        if (btn) { btn.disabled = false; btn.textContent = '注册并进入工作台'; }
+      }
     });
   </script>
 </body>

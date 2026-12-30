@@ -56,33 +56,44 @@ export function extractSessionToken(
   return undefined
 }
 
-export function buildSessionCookie(token: string, maxAgeSec: number, secure: boolean): string {
+export function buildSessionCookie(
+  token: string,
+  maxAgeSec: number,
+  secure: boolean,
+  crossSite = false,
+): string {
+  const useCrossSite = secure && crossSite
   const attrs = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    secure ? 'SameSite=None' : 'SameSite=Lax',
+    useCrossSite ? 'SameSite=None' : 'SameSite=Lax',
     `Max-Age=${Math.max(0, Math.floor(maxAgeSec))}`,
   ]
   if (secure) {
     attrs.push('Secure')
-    // CHIPS: allows session cookies inside cross-site HTTPS preview iframes while partitioned per top-level site
-    attrs.push('Partitioned')
+    if (useCrossSite) {
+      // CHIPS: allows session cookies inside cross-site HTTPS preview iframes while partitioned per top-level site
+      attrs.push('Partitioned')
+    }
   }
   return attrs.join('; ')
 }
 
-export function buildClearSessionCookie(secure: boolean): string {
+export function buildClearSessionCookie(secure: boolean, crossSite = false): string {
+  const useCrossSite = secure && crossSite
   const attrs = [
     `${SESSION_COOKIE_NAME}=`,
     'Path=/',
     'HttpOnly',
-    secure ? 'SameSite=None' : 'SameSite=Lax',
+    useCrossSite ? 'SameSite=None' : 'SameSite=Lax',
     'Max-Age=0',
   ]
   if (secure) {
     attrs.push('Secure')
-    attrs.push('Partitioned')
+    if (useCrossSite) {
+      attrs.push('Partitioned')
+    }
   }
   return attrs.join('; ')
 }
