@@ -1240,7 +1240,9 @@ export class DshServerStore {
       )
       if (rows[0]) {
         const r = rows[0]
-        void this.pool.query('UPDATE provider_keys SET last_used_at = NOW() WHERE id = $1', [r.id]).catch(() => {})
+        void this.pool
+          .query('UPDATE provider_keys SET last_used_at = NOW() WHERE id = $1', [r.id])
+          .catch((err) => console.warn(`[storage-pg] Failed updating user provider_key last_used_at id=${String(r.id)}:`, err instanceof Error ? err.message : String(err)))
         return {
           id: String(r.id),
           scope: 'user',
@@ -1264,7 +1266,9 @@ export class DshServerStore {
       )
       if (rows[0]) {
         const r = rows[0]
-        void this.pool.query('UPDATE provider_keys SET last_used_at = NOW() WHERE id = $1', [r.id]).catch(() => {})
+        void this.pool
+          .query('UPDATE provider_keys SET last_used_at = NOW() WHERE id = $1', [r.id])
+          .catch((err) => console.warn(`[storage-pg] Failed updating platform provider_key last_used_at id=${String(r.id)}:`, err instanceof Error ? err.message : String(err)))
         return {
           id: String(r.id),
           scope: 'platform',

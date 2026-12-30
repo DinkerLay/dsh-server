@@ -27,7 +27,7 @@ export interface RemoteSandboxProviderOptions {
   userId: string
   username: string
   workspaceRoot: string
-  allowNetwork: boolean
+  allowNetwork: boolean | (() => boolean)
   bus?: RedisClusterBus | null
   sandboxPoolUrl?: string
   nativeProxyBinPath?: string
@@ -40,7 +40,7 @@ export interface RemoteSandboxProviderOptions {
  * `sandbox-runner` container pool via full-duplex Upgrade streaming.
  *
  * - Dynamically picks the least-loaded online Sandbox Runner from Redis (`sandbox-1..N`).
- * - Uses the compiled native POSIX C binary (`dsh-sandbox-proxy`, ~1.2 MB RSS — 35x lower RAM
+ * - Uses the compiled native POSIX C binary (`dsh-sandbox-proxy`, ~0.66 MB RSS — 119x lower RAM
  *   than spawning a Node.js child per persistent shell), with automatic JS fallback if absent.
  * - Worker container itself holds ZERO `bwrap` / `SYS_ADMIN` privileges.
  */
@@ -55,6 +55,10 @@ export class TenantRemoteSandboxProvider extends SandboxProvider {
     super(ctx)
     this.nativeProxyBin = opts.nativeProxyBinPath ?? DEFAULT_NATIVE_PROXY_BIN
     this.jsProxyBin = opts.proxyClientPath ?? DEFAULT_JS_PROXY_BIN
+  }
+
+  private resolveAllowNetwork(): boolean {
+    return typeof this.opts.allowNetwork === 'function' ? Boolean(this.opts.allowNetwork()) : Boolean(this.opts.allowNetwork)
   }
 
   private async resolveSandboxEndpoint(): Promise<string> {
@@ -88,6 +92,7 @@ export class TenantRemoteSandboxProvider extends SandboxProvider {
     }
 
     const endpoint = await this.resolveSandboxEndpoint()
+    const allowNetwork = this.resolveAllowNetwork()
 
     if (useNative) {
       const target = new URL('/internal/sandbox/stream', endpoint)
@@ -99,7 +104,7 @@ export class TenantRemoteSandboxProvider extends SandboxProvider {
         mode,
         workspaceRoot: this.opts.workspaceRoot,
         cwd: this.opts.workspaceRoot,
-        allowNetwork: this.opts.allowNetwork,
+        allowNetwork,
         argv: [...argv],
       }
       const specB64 = Buffer.from(JSON.stringify(spec), 'utf8').toString('base64')
@@ -142,7 +147,7 @@ export class TenantRemoteSandboxProvider extends SandboxProvider {
     if (policy.sessionId) {
       proxyArgs.push('--session', String(policy.sessionId))
     }
-    if (this.opts.allowNetwork) {
+    if (allowNetwork) {
       proxyArgs.push('--allow-network')
     }
     proxyArgs.push('--', ...argv)

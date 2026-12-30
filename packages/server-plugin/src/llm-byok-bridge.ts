@@ -830,7 +830,12 @@ export function installLlmByokBridge(
                 completionTokens,
                 latencyMs: Date.now() - startedAt,
               })
-              .catch(() => {})
+              .catch((err) => {
+                console.warn(
+                  `[llm-byok-bridge] Failed recording llm_stream usage for user=${reqCtx.user.id}:`,
+                  err instanceof Error ? err.message : String(err),
+                )
+              })
           }
         }
       }

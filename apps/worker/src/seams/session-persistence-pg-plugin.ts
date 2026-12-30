@@ -205,7 +205,7 @@ export class TenantPgSessionPersistenceService extends SessionPersistence {
         // Only force-take over an unexpired remote lease when cluster liveness confirms the previous owner died/drained.
         const latest = await this.logStore.statSession(sid, this.tenantId)
         const remoteOwner = latest?.ownerNodeId
-        if (!remoteOwner || !this.isNodeAlive) {
+        if (!remoteOwner || latest.ownerFence === undefined || !this.isNodeAlive) {
           throw new SessionAlreadyOwnedError(id)
         }
         const ownerAlive = await this.isNodeAlive(remoteOwner).catch((probeErr) => {
@@ -216,7 +216,11 @@ export class TenantPgSessionPersistenceService extends SessionPersistence {
           throw new SessionAlreadyOwnedError(id)
         }
         try {
-          await this.logStore.acquireFence(sid, { forceTakeover: true })
+          await this.logStore.acquireFence(sid, {
+            forceTakeover: true,
+            expectedOwnerNodeId: remoteOwner,
+            expectedFence: latest.ownerFence,
+          })
         } catch (takeoverErr) {
           if ((takeoverErr as { code?: string }).code === 'SESSION_ALREADY_OWNED') {
             throw new SessionAlreadyOwnedError(id)

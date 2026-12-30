@@ -83,6 +83,7 @@ export interface CordisWorkspaceControllerService {
 
 export interface CordisTypertGatewayService {
   dispatchRpc?: (endpoint: string, input: unknown, ...rest: unknown[]) => unknown
+  openWireStream?: (endpoint: string, payload: unknown, ...rest: unknown[]) => unknown
 }
 
 function readService<T>(ctx: Context, key: string): T | undefined {
@@ -108,8 +109,7 @@ export function getWorkspaceControllerService(ctx: Context): CordisWorkspaceCont
 }
 
 export function getTypertGatewayService(ctx: Context): CordisTypertGatewayService | undefined {
-  const raw = (ctx as { get?: (k: string) => unknown }).get?.('typertGateway')
-  return raw && typeof raw === 'object' ? (raw as CordisTypertGatewayService) : undefined
+  return readService<CordisTypertGatewayService>(ctx, 'typertGateway')
 }
 
 export function subscribeCordisEvent(

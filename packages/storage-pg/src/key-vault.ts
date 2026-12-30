@@ -66,11 +66,18 @@ function deriveAesKey(masterSecret: string): Buffer {
 }
 
 export function getMasterKeySecret(): string {
-  return (
-    process.env.DSH_SERVER_KEY_ENCRYPTION_SECRET ||
-    process.env.DSH_SERVER_COOKIE_SECRET ||
-    'dsh-server-dev-default-master-key-change-in-prod'
-  )
+  const configured = (
+    process.env.DSH_SERVER_KEY_ENCRYPTION_SECRET ??
+    process.env.DSH_SERVER_COOKIE_SECRET ??
+    ''
+  ).trim()
+  if (configured.length >= 16) return configured
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(
+      'DSH_SERVER_KEY_ENCRYPTION_SECRET (or DSH_SERVER_COOKIE_SECRET) must be set to at least 16 characters when NODE_ENV=production',
+    )
+  }
+  return configured || 'dsh-server-dev-default-master-key-change-in-prod'
 }
 
 /**

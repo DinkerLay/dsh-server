@@ -291,16 +291,39 @@ export function evaluateMethodPolicy(
     }
   }
 
+  const collectStrings = (val: unknown, out: string[], depth = 0): void => {
+    if (val === null || val === undefined || depth > 8) return
+    if (typeof val === 'string') {
+      out.push(val)
+      return
+    }
+    if (Array.isArray(val)) {
+      for (const item of val) collectStrings(item, out, depth + 1)
+      return
+    }
+    if (typeof val === 'object') {
+      for (const v of Object.values(val as Record<string, unknown>)) {
+        collectStrings(v, out, depth + 1)
+      }
+    }
+  }
+
   // Enforce sandboxed permission ceiling: NEVER allow danger-full-access or auto
   if (endpoint === 'permissionPresets.set') {
-    const serialized = JSON.stringify(args ?? '').toLowerCase()
-    if (serialized.includes('danger-full-access') || serialized.includes('"auto"')) {
+    const leaves: string[] = []
+    collectStrings(args, leaves)
+    const normalizedLeaves = leaves.map((s) => s.replace(/\s+/g, ' ').trim().toLowerCase())
+    const combined = normalizedLeaves.join(' ')
+    if (
+      normalizedLeaves.some((s) => s === 'auto' || s === 'danger-full-access' || s.includes('danger-full-access')) ||
+      /\bdanger-full-access\b/.test(combined)
+    ) {
       return {
         allowed: false,
         reason: 'Host-level danger-full-access is disabled on multi-user server; use workspace-auto (沙箱内完全授权) instead',
       }
     }
-    if (serialized.includes('workspace-auto') && !quota.allowSandboxAuto) {
+    if (normalizedLeaves.some((s) => s === 'workspace-auto' || s.includes('workspace-auto')) && !quota.allowSandboxAuto) {
       return {
         allowed: false,
         reason: 'Sandboxed full access (workspace-auto) is disabled for your account quota',
@@ -309,10 +332,19 @@ export function evaluateMethodPolicy(
   }
 
   if (endpoint === 'commands.execute') {
-    const serialized = JSON.stringify(args ?? '').toLowerCase()
+    const leaves: string[] = []
+    collectStrings(args, leaves)
+    const normalizedLeaves = leaves.map((s) => s.replace(/\s+/g, ' ').trim().toLowerCase())
+    const combined = normalizedLeaves.join(' ')
     if (
-      /\/permission\s+(danger-full-access|auto)\b/.test(serialized) ||
-      (serialized.includes('/permission workspace-auto') && !quota.allowSandboxAuto)
+      normalizedLeaves.some((s) => /(?:^|\s)\/permission\s+(danger-full-access|auto)\b/.test(s)) ||
+      /(?:^|\s)\/permission\s+(danger-full-access|auto)\b/.test(combined) ||
+      (normalizedLeaves.some((s) => s === 'danger-full-access' || s === 'auto') &&
+        normalizedLeaves.some((s) => s === '/permission' || s === 'permission')) ||
+      ((/(?:^|\s)\/permission\s+workspace-auto\b/.test(combined) ||
+        (normalizedLeaves.some((s) => s === 'workspace-auto') &&
+          normalizedLeaves.some((s) => s === '/permission' || s === 'permission'))) &&
+        !quota.allowSandboxAuto)
     ) {
       return {
         allowed: false,

@@ -45,7 +45,13 @@ export function parseCookies(header?: string): Record<string, string> {
   for (const part of header.split(';')) {
     const idx = part.indexOf('=')
     if (idx <= 0) continue
-    out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim())
+    const k = part.slice(0, idx).trim()
+    const rawVal = part.slice(idx + 1).trim()
+    try {
+      out[k] = decodeURIComponent(rawVal)
+    } catch {
+      out[k] = rawVal
+    }
   }
   return out
 }

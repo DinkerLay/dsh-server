@@ -191,12 +191,14 @@ export class PgSessionLogStore {
     }
   }
 
+  private readonly acquiringWriters = new Set<string>()
+
   /**
    * Synchronous in-process writer reservation (backwards-compatible with single-node callers),
    * paired with async DB fencing via `acquireFence()` for multi-worker failover safety.
    */
   acquireWriter(sessionId: string): void {
-    if (this.activeWriters.has(sessionId)) {
+    if (this.activeWriters.has(sessionId) || this.acquiringWriters.has(sessionId)) {
       throw Object.assign(new Error(`Session already owned: ${sessionId}`), {
         code: 'SESSION_ALREADY_OWNED',
       })
@@ -209,47 +211,73 @@ export class PgSessionLogStore {
    * `owner_fence`.
    *
    * State-machine invariants:
-   * 1. Rejects duplicate local open if this process already holds the writer (`SESSION_ALREADY_OWNED`).
-   * 2. Defaults to `forceTakeover = false`: only acquires when unowned, same-node crash recovery,
-   *    or remote lease expired.
-   * 3. `forceTakeover = true` is reserved for verified dead/draining owner takeover and increments
-   *    `owner_fence`, causing any zombie worker's next write or lease renewal to fail cleanly.
+   * 1. Rejects synchronous AND concurrent duplicate local open on the same Worker (`SESSION_ALREADY_OWNED`).
+   * 2. Defaults to `forceTakeover = false`: only acquires when unowned or remote lease expired.
+   * 3. `forceTakeover = true` supports atomic CAS (`expectedOwnerNodeId`, `expectedFence`) so a
+   *    failover racer can NEVER steal a lease that another live Worker already acquired in the meantime.
    */
-  async acquireFence(sessionId: string, options?: { forceTakeover?: boolean }): Promise<number> {
-    if (this.activeWriters.has(sessionId)) {
+  async acquireFence(
+    sessionId: string,
+    options?: { forceTakeover?: boolean; expectedOwnerNodeId?: string; expectedFence?: number },
+  ): Promise<number> {
+    if (this.activeWriters.has(sessionId) || this.acquiringWriters.has(sessionId)) {
       throw Object.assign(new Error(`Session already owned by this worker: ${sessionId}`), {
         code: 'SESSION_ALREADY_OWNED',
       })
     }
-    const force = options?.forceTakeover ?? false
-    const { rows } = await this.pool.query<{ owner_fence: string }>(
-      force
-        ? `UPDATE session_meta
-           SET owner_node_id = $2,
-               owner_fence = owner_fence + 1,
-               lease_expires_at = NOW() + ($3::bigint * INTERVAL '1 millisecond'),
-               updated_at = NOW()
-           WHERE session_id = $1
-           RETURNING owner_fence::text`
-        : `UPDATE session_meta
-           SET owner_node_id = $2,
-               owner_fence = owner_fence + 1,
-               lease_expires_at = NOW() + ($3::bigint * INTERVAL '1 millisecond'),
-               updated_at = NOW()
-           WHERE session_id = $1
-             AND (owner_node_id IS NULL OR owner_node_id = $2 OR lease_expires_at IS NULL OR lease_expires_at < NOW())
-           RETURNING owner_fence::text`,
-      [sessionId, this.nodeId, this.leaseMs],
-    )
-    if (!rows[0]) {
-      throw Object.assign(new Error(`Session fenced by another active worker: ${sessionId}`), {
-        code: 'SESSION_ALREADY_OWNED',
-      })
+    this.acquiringWriters.add(sessionId)
+    try {
+      const force = options?.forceTakeover ?? false
+      let sql: string
+      let params: unknown[]
+
+      if (force) {
+        if (options?.expectedOwnerNodeId !== undefined && options?.expectedFence !== undefined) {
+          sql = `UPDATE session_meta
+                 SET owner_node_id = $2,
+                     owner_fence = owner_fence + 1,
+                     lease_expires_at = NOW() + ($3::bigint * INTERVAL '1 millisecond'),
+                     updated_at = NOW()
+                 WHERE session_id = $1
+                   AND owner_node_id = $4
+                   AND owner_fence = $5
+                 RETURNING owner_fence::text`
+          params = [sessionId, this.nodeId, this.leaseMs, options.expectedOwnerNodeId, options.expectedFence]
+        } else {
+          sql = `UPDATE session_meta
+                 SET owner_node_id = $2,
+                     owner_fence = owner_fence + 1,
+                     lease_expires_at = NOW() + ($3::bigint * INTERVAL '1 millisecond'),
+                     updated_at = NOW()
+                 WHERE session_id = $1
+                 RETURNING owner_fence::text`
+          params = [sessionId, this.nodeId, this.leaseMs]
+        }
+      } else {
+        sql = `UPDATE session_meta
+               SET owner_node_id = $2,
+                   owner_fence = owner_fence + 1,
+                   lease_expires_at = NOW() + ($3::bigint * INTERVAL '1 millisecond'),
+                   updated_at = NOW()
+               WHERE session_id = $1
+                 AND (owner_node_id IS NULL OR lease_expires_at IS NULL OR lease_expires_at < NOW())
+               RETURNING owner_fence::text`
+        params = [sessionId, this.nodeId, this.leaseMs]
+      }
+
+      const { rows } = await this.pool.query<{ owner_fence: string }>(sql, params)
+      if (!rows[0]) {
+        throw Object.assign(new Error(`Session fenced by another active worker: ${sessionId}`), {
+          code: 'SESSION_ALREADY_OWNED',
+        })
+      }
+      const fence = Number(rows[0].owner_fence)
+      this.activeWriters.add(sessionId)
+      this.activeFences.set(sessionId, fence)
+      return fence
+    } finally {
+      this.acquiringWriters.delete(sessionId)
     }
-    const fence = Number(rows[0].owner_fence)
-    this.activeWriters.add(sessionId)
-    this.activeFences.set(sessionId, fence)
-    return fence
   }
 
   /**
@@ -299,7 +327,12 @@ export class PgSessionLogStore {
              WHERE session_id = $1 AND owner_node_id = $2 AND owner_fence = $3`,
             [sessionId, this.nodeId, fence],
           )
-          .catch(() => {})
+          .catch((err) => {
+            console.warn(
+              `[storage-pg] Failed releasing writer lease session=${sessionId} node=${this.nodeId} fence=${fence}:`,
+              err instanceof Error ? err.message : String(err),
+            )
+          })
       }
     }
   }
@@ -310,7 +343,7 @@ export class PgSessionLogStore {
   }
 
   isWriterHeld(sessionId: string): boolean {
-    return this.activeWriters.has(sessionId)
+    return this.activeWriters.has(sessionId) || this.acquiringWriters.has(sessionId)
   }
 
   async appendEvents(sessionId: string, events: readonly PgStoredEvent[]): Promise<void> {

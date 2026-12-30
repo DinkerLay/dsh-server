@@ -15,6 +15,7 @@ import {
 import {
   createPgPool,
   DshServerStore,
+  getMasterKeySecret,
   PgAttachmentRepository,
   PgClusterRepository,
   runMigrations,
@@ -58,7 +59,13 @@ function parseCookies(header?: string): Record<string, string> {
   for (const part of header.split(';')) {
     const idx = part.indexOf('=')
     if (idx <= 0) continue
-    out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim())
+    const k = part.slice(0, idx).trim()
+    const rawVal = part.slice(idx + 1).trim()
+    try {
+      out[k] = decodeURIComponent(rawVal)
+    } catch {
+      out[k] = rawVal
+    }
   }
   return out
 }
@@ -156,6 +163,7 @@ export interface ControlPlaneServerOptions {
  */
 export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
   getInternalSecret()
+  getMasterKeySecret()
   const pool = createPgPool({ connectionString: opts.databaseUrl, max: 12 })
   await runMigrations(pool, MIGRATIONS_DIR)
 
@@ -633,13 +641,21 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
                 password?: string
               }>(req)
               const updated = await store.updateUser(uid, body)
-              if (body.status === 'disabled') {
-                await bus.publishControl({ type: 'kick_user', userId: uid, reason: 'user_disabled' })
+              if (updated && (body.status === 'disabled' || body.password !== undefined || body.role !== undefined)) {
+                const reason =
+                  body.status === 'disabled'
+                    ? 'user_disabled'
+                    : body.password !== undefined
+                      ? 'password_reset'
+                      : 'role_changed'
+                await bus.publishControl({ type: 'revoke_token', userId: uid })
+                await bus.publishControl({ type: 'kick_user', userId: uid, reason })
               }
               sendJson(res, updated ? 200 : 404, updated ? { user: updated } : { error: 'Not found' })
               return
             }
             if (method === 'DELETE') {
+              await bus.publishControl({ type: 'revoke_token', userId: uid })
               await bus.publishControl({ type: 'kick_user', userId: uid, reason: 'user_deleted' })
               const ok = await store.deleteUser(uid)
               sendJson(res, ok ? 200 : 404, { ok })

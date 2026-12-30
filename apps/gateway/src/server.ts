@@ -32,9 +32,34 @@ function parseCookies(header?: string): Record<string, string> {
   for (const part of header.split(';')) {
     const idx = part.indexOf('=')
     if (idx <= 0) continue
-    out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim())
+    const k = part.slice(0, idx).trim()
+    const rawVal = part.slice(idx + 1).trim()
+    try {
+      out[k] = decodeURIComponent(rawVal)
+    } catch {
+      out[k] = rawVal
+    }
   }
   return out
+}
+
+/**
+ * Strictly validate an HTTP/1.1 origin-form request target (`req.url`).
+ * Rejects protocol-relative (`//host/path`), absolute-form (`http://...`),
+ * backslashes (`/\host`), and CR/LF control characters so clients can NEVER
+ * hijack upstream target host/port (SSRF / TCP tunnel / internal header leak).
+ */
+function parseOriginFormRequestTarget(rawUrl: string | undefined): { url: URL; originPath: string } | null {
+  const raw = rawUrl ?? '/'
+  if (!raw.startsWith('/') || raw.startsWith('//')) return null
+  if (/[\r\n\0\\]/.test(raw)) return null
+  try {
+    const parsed = new URL(raw, 'http://dsh-gateway.internal')
+    if (parsed.origin !== 'http://dsh-gateway.internal') return null
+    return { url: parsed, originPath: `${parsed.pathname}${parsed.search}` }
+  } catch {
+    return null
+  }
 }
 
 function extractSessionToken(req: IncomingMessage, url: URL): string | undefined {
@@ -187,7 +212,13 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
     isIdempotent: boolean,
   ): Promise<ProxyAttemptResult> => {
     return new Promise((resolve) => {
-      const target = new URL(req.url ?? '/', targetBase)
+      const parsedReq = parseOriginFormRequestTarget(req.url)
+      if (!parsedReq) {
+        if (!res.headersSent) sendJson(res, 400, { error: 'Invalid request target' })
+        resolve({ ok: true, statusCode: 400 })
+        return
+      }
+      const upstreamBase = new URL(targetBase)
       // CRITICAL: Strip ALL client-supplied `x-dsh-*` headers before attaching Gateway-signed headers!
       const headers: http.OutgoingHttpHeaders = {
         ...stripClientInternalHeaders(req.headers),
@@ -211,9 +242,9 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
 
       const proxyReq = http.request(
         {
-          hostname: target.hostname,
-          port: target.port ? Number(target.port) : target.protocol === 'https:' ? 443 : 80,
-          path: target.pathname + target.search,
+          hostname: upstreamBase.hostname,
+          port: upstreamBase.port ? Number(upstreamBase.port) : upstreamBase.protocol === 'https:' ? 443 : 80,
+          path: parsedReq.originPath,
           method: req.method,
           headers,
           timeout: 120_000,
@@ -231,7 +262,7 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
           proxyRes.pipe(res)
           proxyRes.once('end', () => finish({ ok: status < 500, statusCode: status }))
           proxyRes.once('error', (err) => {
-            logWarn('gateway', `Upstream response stream error (${targetBase}${target.pathname})`, err)
+            logWarn('gateway', `Upstream response stream error (${targetBase}${parsedReq.url.pathname})`, err)
             if (!res.writableEnded) res.end()
             finish({ ok: false, statusCode: status })
           })
@@ -258,7 +289,7 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
         }
         const code = (err as NodeJS.ErrnoException).code ?? ''
         const preConnectError = !socketConnected && PRE_CONNECT_ERROR_CODES.has(code)
-        logWarn('gateway', `Upstream HTTP proxy error (${targetBase}${target.pathname}, preConnect=${preConnectError})`, err)
+        logWarn('gateway', `Upstream HTTP proxy error (${targetBase}${parsedReq.url.pathname}, preConnect=${preConnectError})`, err)
         finish({ ok: false, retryable: isIdempotent || preConnectError, preConnectError })
       })
 
@@ -341,9 +372,17 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
     extraHeaders: Record<string, string>,
   ): Promise<boolean> => {
     return new Promise((resolve) => {
-      const target = new URL(req.url ?? '/', targetBase)
-      const port = target.port ? Number(target.port) : target.protocol === 'https:' ? 443 : 80
-      const upstream = net.connect({ host: target.hostname, port })
+      const parsedReq = parseOriginFormRequestTarget(req.url)
+      if (!parsedReq) {
+        if (!clientSocket.destroyed) {
+          clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\ninvalid request target')
+        }
+        resolve(false)
+        return
+      }
+      const upstreamBase = new URL(targetBase)
+      const port = upstreamBase.port ? Number(upstreamBase.port) : upstreamBase.protocol === 'https:' ? 443 : 80
+      const upstream = net.connect({ host: upstreamBase.hostname, port })
 
       let settled = false
       const fail = () => {
@@ -366,7 +405,7 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
           ...stripClientInternalHeaders(req.headers),
           ...extraHeaders,
         }
-        let rawReq = `${req.method ?? 'GET'} ${target.pathname}${target.search} HTTP/1.1\r\n`
+        let rawReq = `${req.method ?? 'GET'} ${parsedReq.originPath} HTTP/1.1\r\n`
         for (const [k, v] of Object.entries(mergedHeaders)) {
           if (Array.isArray(v)) {
             for (const item of v) rawReq += `${k}: ${item}\r\n`
@@ -399,7 +438,12 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
     totalRequests++
     void (async () => {
       try {
-        const url = new URL(req.url ?? '/', 'http://localhost')
+        const parsedReq = parseOriginFormRequestTarget(req.url)
+        if (!parsedReq) {
+          sendJson(res, 400, { error: 'Invalid request target' })
+          return
+        }
+        const url = parsedReq.url
         const pathname = url.pathname
         const method = (req.method ?? 'GET').toUpperCase()
         const isIdempotent = IDEMPOTENT_METHODS.has(method)
@@ -572,7 +616,12 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
   server.on('upgrade', (req, socket, head) => {
     void (async () => {
       try {
-        const url = new URL(req.url ?? '/', 'http://localhost')
+        const parsedReq = parseOriginFormRequestTarget(req.url)
+        if (!parsedReq) {
+          socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\ninvalid request target')
+          return
+        }
+        const url = parsedReq.url
         const token = extractSessionToken(req, url)
         if (!token) {
           socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\nunauthorized')

@@ -381,6 +381,53 @@ export function mountTenantBridge(
         return origDispatch(endpoint, input, ...rest)
       })
     }
+
+    if (typeof gw.openWireStream === 'function') {
+      const origOpenWireStream = gw.openWireStream.bind(gw)
+
+      class TenantRemoteError extends Error {
+        readonly isDSHRemoteError = true
+        constructor(
+          readonly code: string,
+          message: string,
+          readonly details: Record<string, unknown> = {},
+        ) {
+          super(message)
+          this.name = 'RemoteError'
+        }
+      }
+
+      gw.openWireStream = function wrappedTenantOpenWireStream(
+        endpoint: string,
+        payload: unknown,
+        ...rest: unknown[]
+      ) {
+        return runWithUserContext(staticUserCtx, async () => {
+          const normalized = normalizeEndpointMethod(endpoint)
+
+          const decision = evaluateMethodPolicy(opts.user, staticUserCtx.quota, normalized, payload)
+          if (!decision.allowed) {
+            throw new TenantRemoteError(
+              'FORBIDDEN',
+              decision.reason ?? `Forbidden stream endpoint: ${normalized}`,
+              { endpoint: normalized },
+            )
+          }
+
+          if (
+            normalized === 'workspace.follow' ||
+            normalized === 'session.follow' ||
+            normalized === 'directoryPicker.list'
+          ) {
+            if (payload && typeof payload === 'object') {
+              clampRecursive(payload)
+            }
+          }
+
+          return await origOpenWireStream(endpoint, payload, ...rest)
+        })
+      }
+    }
   })
 
   // 7. Track internal Cordis subagent & turn lifecycle events for QuotaConcurrencyManager accounting

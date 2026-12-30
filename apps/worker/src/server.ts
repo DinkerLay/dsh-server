@@ -23,6 +23,7 @@ import {
 import {
   createPgPool,
   DshServerStore,
+  getMasterKeySecret,
   PgAttachmentRepository,
   PgStorageRepository,
   runMigrations,
@@ -119,6 +120,7 @@ async function loadFeatureBundles(): Promise<
  */
 export async function startWorkerServer(opts: WorkerServerOptions) {
   getInternalSecret()
+  getMasterKeySecret()
   await fsp.mkdir(opts.dshHome, { recursive: true, mode: 0o750 })
   await fsp.mkdir(opts.usersRoot, { recursive: true, mode: 0o750 })
 

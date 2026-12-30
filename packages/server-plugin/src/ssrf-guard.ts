@@ -43,35 +43,109 @@ function isPrivateOrReservedIpv4(ip: string): boolean {
   return false
 }
 
+function parseIpv6Groups(raw: string): number[] | null {
+  let addr = raw.trim().toLowerCase()
+  const zoneIdx = addr.indexOf('%')
+  if (zoneIdx !== -1) addr = addr.slice(0, zoneIdx)
+
+  // Convert trailing embedded IPv4 (e.g. ::ffff:127.0.0.1, ::127.0.0.1, 64:ff9b::169.254.169.254)
+  const lastColon = addr.lastIndexOf(':')
+  if (lastColon !== -1 && addr.includes('.')) {
+    const ipv4Part = addr.slice(lastColon + 1)
+    if (net.isIP(ipv4Part) !== 4) return null
+    const octets = ipv4Part.split('.').map(Number)
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16)
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16)
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`
+  }
+
+  const halves = addr.split('::')
+  if (halves.length > 2) return null
+
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return []
+    const tokens = part.split(':')
+    const nums: number[] = []
+    for (const tok of tokens) {
+      if (!/^[0-9a-f]{1,4}$/.test(tok)) return null
+      nums.push(parseInt(tok, 16))
+    }
+    return nums
+  }
+
+  const left = parsePart(halves[0]!)
+  if (!left) return null
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null
+  }
+  const right = parsePart(halves[1]!)
+  if (!right) return null
+  const missing = 8 - (left.length + right.length)
+  if (missing < 1) return null
+  return [...left, ...new Array<number>(missing).fill(0), ...right]
+}
+
+function groupsToIpv4(hi: number, lo: number): string {
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
+}
+
 export function isPrivateOrReservedIp(rawIp: string): boolean {
   const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0] ?? ''
   const v = net.isIP(ip)
   if (v === 4) return isPrivateOrReservedIpv4(ip)
   if (v === 6) {
-    if (ip === '::' || ip === '::1') return true
-    // IPv4-mapped IPv6 `::ffff:127.0.0.1` or `::ffff:7f00:1`
-    if (ip.startsWith('::ffff:')) {
-      const rest = ip.slice(7)
-      if (net.isIP(rest) === 4) return isPrivateOrReservedIpv4(rest)
-      const hexParts = rest.split(':')
-      if (hexParts.length === 2) {
-        const hi = parseInt(hexParts[0]!, 16)
-        const lo = parseInt(hexParts[1]!, 16)
-        if (!Number.isNaN(hi) && !Number.isNaN(lo)) {
-          const mapped = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
-          return isPrivateOrReservedIpv4(mapped)
-        }
+    const g = parseIpv6Groups(ip)
+    if (!g) return true
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = g as [number, number, number, number, number, number, number, number]
+
+    // Unspecified (::/128) & Loopback (::1/128, including non-compressed 0:0:0:0:0:0:0:1)
+    const zero0to5 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0
+    if (zero0to5 && g6 === 0 && (g7 === 0 || g7 === 1)) return true
+
+    // Deprecated IPv4-compatible IPv6 (::/96, e.g. ::127.0.0.1)
+    if (zero0to5) {
+      return isPrivateOrReservedIpv4(groupsToIpv4(g6, g7))
+    }
+
+    // IPv4-mapped IPv6 (::ffff:0:0/96) & IPv4-translated (::ffff:0:0:0/96)
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+      return isPrivateOrReservedIpv4(groupsToIpv4(g6, g7))
+    }
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) {
+      return isPrivateOrReservedIpv4(groupsToIpv4(g6, g7))
+    }
+
+    // NAT64 well-known prefix (64:ff9b::/96) & local-use (64:ff9b:1::/48)
+    if (g0 === 0x0064 && g1 === 0xff9b) {
+      if (g2 === 0x0001) return true
+      if (g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+        return isPrivateOrReservedIpv4(groupsToIpv4(g6, g7))
       }
+    }
+
+    // 6to4 (2002::/16) — embeds IPv4 in groups[1..2]; block any private/reserved or tunnel abuse
+    if (g0 === 0x2002) {
       return true
     }
-    // Unique local fc00::/7 (fc.. / fd..)
-    if (ip.startsWith('fc') || ip.startsWith('fd')) return true
-    // Link-local fe80::/10 (fe80..febf)
-    if (/^fe[89ab][0-9a-f]:/.test(ip)) return true
-    // Multicast ff00::/8
-    if (ip.startsWith('ff')) return true
-    // Discard / documentation / Teredo / 6to4 private prefixes
-    if (ip.startsWith('100::') || ip.startsWith('2001:db8:')) return true
+
+    // Teredo tunneling (2001:0000::/32)
+    if (g0 === 0x2001 && g1 === 0x0000) return true
+
+    // Discard-only (100::/64)
+    if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true
+
+    // Documentation (2001:db8::/32) & Benchmarking (2001:2::/48) & ORCHIDv2 (2001:20::/28)
+    if (g0 === 0x2001 && (g1 === 0x0db8 || (g1 === 0x0002 && g2 === 0) || (g1 & 0xfff0) === 0x0020)) return true
+
+    // Unique local addresses (fc00::/7)
+    if ((g0 & 0xfe00) === 0xfc00) return true
+
+    // Link-local unicast (fe80::/10) & deprecated site-local (fec0::/10)
+    if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xffc0) === 0xfec0) return true
+
+    // Multicast (ff00::/8)
+    if ((g0 & 0xff00) === 0xff00) return true
+
     return false
   }
   return true

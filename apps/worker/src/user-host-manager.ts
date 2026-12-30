@@ -262,6 +262,10 @@ function buildUserHostPatches(opts: {
     disablePlugin('creation-recommendations'),
     disablePlugin('client-ui-creation-recommendations'),
     disablePlugin('llm-deepseek-account'),
+    disablePlugin('deepseek-account'),
+    disablePlugin('cli-account'),
+    disablePlugin('ui-connector-account'),
+    disablePlugin('client-ui-connectors'),
     disablePlugin('ui-settings-account'),
     disablePlugin('ui-account-notifications'),
     disablePlugin('ui-settings-models'),
@@ -273,7 +277,7 @@ function buildUserHostPatches(opts: {
     disablePlugin('fs-sandbox'),
     disablePlugin('sandbox'),
     // Keep ctx.sessionQuery active (required by session-controller & session-reference)
-    // while setting openAt='never' so node:sqlite is NEVER imported or opened; FTS runs in PG via TenantPgSessionSearchService!
+    // while setting openAt='never' so no SQLite DB file is opened; FTS runs in PG via TenantPgSessionSearchService!
     patchPluginConfig('session-query-sqlite', {
       path: ':memory:',
       openAt: 'never',
@@ -403,6 +407,7 @@ export async function bootSharedShell(opts: {
 export interface UserHostInstance {
   userId: string
   username: string
+  role: UserRecord['role']
   ctx: Context
   webServer: ScopedWebServer
   persistence: TenantPgSessionPersistenceService
@@ -497,9 +502,13 @@ export class UserHostManager {
   async acquire(user: UserRecord, quota: UserQuota): Promise<UserHostInstance> {
     const existing = this.hosts.get(user.id)
     if (existing) {
-      existing.lastActivityAt = Date.now()
-      existing.updateQuota(quota)
-      return existing
+      if (existing.role !== user.role) {
+        await this.evict(user.id)
+      } else {
+        existing.lastActivityAt = Date.now()
+        existing.updateQuota(quota)
+        return existing
+      }
     }
     const inflight = this.booting.get(user.id)
     if (inflight) return inflight
@@ -529,7 +538,8 @@ export class UserHostManager {
     let webServer!: ScopedWebServer
     let persistence!: TenantPgSessionPersistenceService
     let getUserPeer: () => PeerScope | null = () => null
-    let updateQuota: (nextQuota: UserQuota) => void = () => {}
+    let liveQuota: UserQuota = quota
+    let bridgeUpdateQuota: (nextQuota: UserQuota) => void = () => {}
     let activeTurns = 0
     let lastActivityAt = Date.now()
 
@@ -592,7 +602,7 @@ export class UserHostManager {
         userId: user.id,
         username: user.username,
         workspaceRoot,
-        allowNetwork: quota.allowSandboxNetwork,
+        allowNetwork: () => liveQuota.allowSandboxNetwork,
         bus: this.opts.bus,
         sandboxPoolUrl: this.opts.sandboxPoolUrl,
       })
@@ -615,7 +625,7 @@ export class UserHostManager {
         },
       })
       getUserPeer = bridge.getUserPeer
-      updateQuota = bridge.updateQuota
+      bridgeUpdateQuota = bridge.updateQuota
     })
 
     if (ctx.fiber.state === FiberState.ACTIVE) {
@@ -625,11 +635,15 @@ export class UserHostManager {
     const inst: UserHostInstance = {
       userId: user.id,
       username: user.username,
+      role: user.role,
       ctx,
       webServer,
       persistence,
       getUserPeer,
-      updateQuota,
+      updateQuota: (nextQuota: UserQuota) => {
+        liveQuota = nextQuota
+        bridgeUpdateQuota(nextQuota)
+      },
       createdAt: Date.now(),
       get lastActivityAt() {
         return lastActivityAt

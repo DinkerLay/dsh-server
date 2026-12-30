@@ -569,13 +569,18 @@ export async function handleSelfServiceRoutes(
             }
           | undefined
         if (body.sourceCode !== undefined) {
+          const src = String(body.sourceCode)
+          if (src.length > 256 * 1024) {
+            sendJson(res, 400, { error: '插件源码大小不能超过 256 KB' })
+            return true
+          }
           const compiled = await compileClientPluginSource({
             pluginId: buildUserClientPluginBootId(existing.ownerUserId, existing.slug),
-            sourceCode: String(body.sourceCode),
+            sourceCode: src,
             loader: 'tsx',
           })
           compiledFields = {
-            sourceCode: String(body.sourceCode),
+            sourceCode: src,
             compiledJs: compiled.compiledJs,
             compiledRev: compiled.rev,
             externalDeps: compiled.externalDeps,
