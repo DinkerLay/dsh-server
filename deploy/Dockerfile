@@ -4,7 +4,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     bubblewrap \
     ca-certificates \
     curl \
+    gcc \
     git \
+    libc6-dev \
     python3 \
     python3-pip \
     ripgrep \
@@ -18,19 +20,18 @@ COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
 COPY apps/ ./apps/
 COPY packages/ ./packages/
 COPY plugins/ ./plugins/
-COPY profiles/ ./profiles/
 COPY sql/ ./sql/
 
 RUN chmod +x packages/sandbox/scripts/bwrap-runner.sh && pnpm install --frozen-lockfile && pnpm run build
 
 ENV NODE_ENV=production \
-    DSH_SERVER_HOST=auto \
-    DSH_SERVER_PORT=3080 \
+    GATEWAY_HOST=0.0.0.0 \
+    GATEWAY_PORT=3080 \
     DSH_HOME=/var/lib/dsh-server \
     DSH_USERS_ROOT=/var/lib/dsh-server/users \
-    NODE_OPTIONS="--max-old-space-size=4096"
+    NODE_OPTIONS="--max-old-space-size=2048"
 
 VOLUME ["/var/lib/dsh-server"]
 EXPOSE 3080
 
-CMD ["node", "packages/cli/dist/bin.js"]
+CMD ["node", "apps/gateway/dist/server.js"]

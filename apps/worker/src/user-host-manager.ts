@@ -29,7 +29,7 @@ import {
 import { PROFILE_TEMPLATES } from '@deepseek-ai/dsh-official-bundles'
 import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol'
 import type pg from 'pg'
-import type { RedisClusterBus } from '@dsh-server/cluster-core'
+import { logWarn, type RedisClusterBus } from '@dsh-server/cluster-core'
 import { QuotaConcurrencyManager } from '@dsh-server/quota'
 import {
   DshServerStore,
@@ -38,6 +38,14 @@ import {
   type UserQuota,
   type UserRecord,
 } from '@dsh-server/storage-pg'
+import {
+  disablePlugin,
+  enablePlugin,
+  getConnectionService,
+  insertPlugin,
+  patchPluginConfig,
+  type CordisPatchLayer,
+} from './dsh-internal-types.js'
 import { ScopedWebServer } from './scoped-web-server.js'
 import { mountTenantPgStorage } from './seams/storage-pg-plugin.js'
 import {
@@ -54,8 +62,6 @@ const OPENUI_FEATURE_ENTRY = path.resolve(REPO_ROOT, 'plugins/features/openui/di
 
 const PROFILE_ROOT_FILENAME = 'cordis.yml'
 const PROFILE_ROOT_CONFIG = '# dsh-server v2 runtime root\n[]\n'
-
-type CordisPatchLayer = NonNullable<Parameters<typeof boot>[2]>[number]
 
 function resolveDshInstallAnchor(): string {
   const req = createRequire(import.meta.url)
@@ -177,62 +183,45 @@ export async function prepareDshRuntimeOnce(opts: {
 
 /** Patch layer for the Process-Shared Shell (Branch 1 static/plugins + Branch 2 index HTML). */
 function buildSharedShellPatches(trustedHosts: string[], port: number): CordisPatchLayer[] {
-  const disable = (id: string): CordisPatchLayer => ({ id, disabled: true }) as unknown as CordisPatchLayer
   return [
-    disable('webserver'),
-    disable('authentication-token'),
-    disable('hmr'),
-    disable('client-hmr'),
-    disable('cordis-host-runner'),
-    disable('desktop-product-telemetry'),
-    disable('open-in-app'),
-    disable('ui-open-in-app'),
-    disable('ui-deliverables'),
-    disable('shared-texture'),
-    disable('plugin-manager'),
-    disable('tool-plugin-manager'),
-    disable('ui-plugin-manager'),
-    disable('plugin-recommendations'),
-    disable('client-ui-plugin-recommendations'),
-    disable('creation-recommendations'),
-    disable('client-ui-creation-recommendations'),
-    disable('llm-deepseek-account'),
-    disable('ui-settings-account'),
-    disable('ui-account-notifications'),
-    disable('ui-settings-models'),
-    disable('remote-connection'),
-    disable('schedule'),
-    disable('mcp-manager'),
-    disable('mcp-account'),
-    {
-      id: 'ui-sidebar-browser',
-      disabled: false,
-    } as unknown as CordisPatchLayer,
-    {
-      id: 'web-startup',
-      config: {
-        host: '127.0.0.1',
-        port,
-        trustedHosts,
-        openBrowser: false,
-        printUrl: false,
-      },
-    } as unknown as CordisPatchLayer,
-    {
-      id: 'web-runtime',
-      config: {
-        openBrowser: false,
-        printUrl: false,
-      },
-    } as unknown as CordisPatchLayer,
-    {
-      insert: [
-        {
-          id: 'dsh-server-feature-openui',
-          name: OPENUI_FEATURE_ENTRY,
-        },
-      ],
-    } as unknown as CordisPatchLayer,
+    disablePlugin('webserver'),
+    disablePlugin('authentication-token'),
+    disablePlugin('hmr'),
+    disablePlugin('client-hmr'),
+    disablePlugin('cordis-host-runner'),
+    disablePlugin('desktop-product-telemetry'),
+    disablePlugin('open-in-app'),
+    disablePlugin('ui-open-in-app'),
+    disablePlugin('ui-deliverables'),
+    disablePlugin('shared-texture'),
+    disablePlugin('plugin-manager'),
+    disablePlugin('tool-plugin-manager'),
+    disablePlugin('ui-plugin-manager'),
+    disablePlugin('plugin-recommendations'),
+    disablePlugin('client-ui-plugin-recommendations'),
+    disablePlugin('creation-recommendations'),
+    disablePlugin('client-ui-creation-recommendations'),
+    disablePlugin('llm-deepseek-account'),
+    disablePlugin('ui-settings-account'),
+    disablePlugin('ui-account-notifications'),
+    disablePlugin('ui-settings-models'),
+    disablePlugin('remote-connection'),
+    disablePlugin('schedule'),
+    disablePlugin('mcp-manager'),
+    disablePlugin('mcp-account'),
+    enablePlugin('ui-sidebar-browser'),
+    patchPluginConfig('web-startup', {
+      host: '127.0.0.1',
+      port,
+      trustedHosts,
+      openBrowser: false,
+      printUrl: false,
+    }),
+    patchPluginConfig('web-runtime', {
+      openBrowser: false,
+      printUrl: false,
+    }),
+    insertPlugin('dsh-server-feature-openui', OPENUI_FEATURE_ENTRY),
   ]
 }
 
@@ -243,84 +232,70 @@ function buildUserHostPatches(opts: {
   workspaceRoot: string
   maxSubagentsPerTree: number
 }): CordisPatchLayer[] {
-  const disable = (id: string): CordisPatchLayer => ({ id, disabled: true }) as unknown as CordisPatchLayer
   return [
     // Process-global singletons & static frontend shell stay ONLY in the Shared Shell!
-    disable('webserver'),
-    disable('web-runtime'),
-    disable('modules'),
-    disable('hmr'),
-    disable('client-hmr'),
-    disable('cordis-host-runner'),
-    disable('desktop-product-telemetry'),
-    disable('authentication-token'),
-    disable('harness-dev-context'),
-    disable('remote-connection'),
+    disablePlugin('webserver'),
+    disablePlugin('web-runtime'),
+    disablePlugin('modules'),
+    disablePlugin('hmr'),
+    disablePlugin('client-hmr'),
+    disablePlugin('cordis-host-runner'),
+    disablePlugin('desktop-product-telemetry'),
+    disablePlugin('authentication-token'),
+    disablePlugin('harness-dev-context'),
+    disablePlugin('remote-connection'),
     // Disabled host-escape / desktop / single-user / unsafe plugins
-    disable('terminal-controller'),
-    disable('job-controller'),
-    disable('schedule'),
-    disable('mcp-manager'),
-    disable('mcp-account'),
-    disable('open-in-app'),
-    disable('ui-open-in-app'),
-    disable('ui-deliverables'),
-    disable('shared-texture'),
-    disable('plugin-manager'),
-    disable('tool-plugin-manager'),
-    disable('ui-plugin-manager'),
-    disable('plugin-recommendations'),
-    disable('client-ui-plugin-recommendations'),
-    disable('creation-recommendations'),
-    disable('client-ui-creation-recommendations'),
-    disable('llm-deepseek-account'),
-    disable('ui-settings-account'),
-    disable('ui-account-notifications'),
-    disable('ui-settings-models'),
+    disablePlugin('terminal-controller'),
+    disablePlugin('job-controller'),
+    disablePlugin('schedule'),
+    disablePlugin('mcp-manager'),
+    disablePlugin('mcp-account'),
+    disablePlugin('open-in-app'),
+    disablePlugin('ui-open-in-app'),
+    disablePlugin('ui-deliverables'),
+    disablePlugin('shared-texture'),
+    disablePlugin('plugin-manager'),
+    disablePlugin('tool-plugin-manager'),
+    disablePlugin('ui-plugin-manager'),
+    disablePlugin('plugin-recommendations'),
+    disablePlugin('client-ui-plugin-recommendations'),
+    disablePlugin('creation-recommendations'),
+    disablePlugin('client-ui-creation-recommendations'),
+    disablePlugin('llm-deepseek-account'),
+    disablePlugin('ui-settings-account'),
+    disablePlugin('ui-account-notifications'),
+    disablePlugin('ui-settings-models'),
     // Local file / SQLite backends replaced by our 4 tenant-bound Cloud Seams
-    disable('session-persistence-jsonl'),
-    disable('session-search-sqlite'),
-    disable('storage-json'),
-    disable('attachment-local'),
-    disable('fs-sandbox'),
-    disable('sandbox'),
+    disablePlugin('session-persistence-jsonl'),
+    disablePlugin('session-search-sqlite'),
+    disablePlugin('storage-json'),
+    disablePlugin('attachment-local'),
+    disablePlugin('fs-sandbox'),
+    disablePlugin('sandbox'),
     // Keep ctx.sessionQuery active (required by session-controller & session-reference)
     // while setting openAt='never' so node:sqlite is NEVER imported or opened; FTS runs in PG via TenantPgSessionSearchService!
-    {
-      id: 'session-query-sqlite',
-      config: {
-        path: ':memory:',
-        openAt: 'never',
-      },
-    } as unknown as CordisPatchLayer,
+    patchPluginConfig('session-query-sqlite', {
+      path: ':memory:',
+      openAt: 'never',
+    }),
     // Public internet / Cloudflare WS heartbeat (20s instead of 2s loopback default)
-    {
-      id: 'typert-gateway',
-      config: {
-        websocketHeartbeatIntervalMs: 20_000,
-      },
-    } as unknown as CordisPatchLayer,
-    {
-      id: 'web-startup',
-      config: {
-        host: '127.0.0.1',
-        port: opts.port,
-        trustedHosts: opts.trustedHosts,
-        openBrowser: false,
-        printUrl: false,
-      },
-    } as unknown as CordisPatchLayer,
-    {
-      id: 'sandbox-policy',
-      config: {
-        mode: 'workspace-write',
-        workspaceRoot: opts.workspaceRoot,
-      },
-    } as unknown as CordisPatchLayer,
-    {
-      id: 'permission',
-      name: '@deepseek-ai/dsh-permission-presets',
-      config: {
+    patchPluginConfig('typert-gateway', {
+      websocketHeartbeatIntervalMs: 20_000,
+    }),
+    patchPluginConfig('web-startup', {
+      host: '127.0.0.1',
+      port: opts.port,
+      trustedHosts: opts.trustedHosts,
+      openBrowser: false,
+      printUrl: false,
+    }),
+    patchPluginConfig('sandbox-policy', {
+      mode: 'workspace-write',
+      workspaceRoot: opts.workspaceRoot,
+    }),
+    patchPluginConfig(
+      'permission',
+      {
         presets: {
           'read-only': {
             sandbox: 'read-only',
@@ -343,22 +318,16 @@ function buildUserHostPatches(opts: {
         },
         defaultPreset: 'workspace-write',
       },
-    } as unknown as CordisPatchLayer,
-    {
-      id: 'subagent',
-      name: '@deepseek-ai/dsh-subagent',
-      config: {
+      '@deepseek-ai/dsh-permission-presets',
+    ),
+    patchPluginConfig(
+      'subagent',
+      {
         maxActiveSubagents: opts.maxSubagentsPerTree,
       },
-    } as unknown as CordisPatchLayer,
-    {
-      insert: [
-        {
-          id: 'dsh-server-feature-openui',
-          name: OPENUI_FEATURE_ENTRY,
-        },
-      ],
-    } as unknown as CordisPatchLayer,
+      '@deepseek-ai/dsh-subagent',
+    ),
+    insertPlugin('dsh-server-feature-openui', OPENUI_FEATURE_ENTRY),
   ]
 }
 
@@ -398,14 +367,7 @@ export async function bootSharedShell(opts: {
     webServer = new ScopedWebServer(hostCtx, { host: '127.0.0.1', port: opts.port })
 
     hostCtx.inject(['connection', 'connection:authentication'], (connCtx) => {
-      const conn = (connCtx as unknown as {
-        connection?: {
-          createPeer?: (o: { principal: { kind: 'owner' }; interactions?: 'answer' | 'none' }) => PeerScope
-          authentication?: {
-            register: (provider: { authenticate: (req: unknown) => PeerScope | undefined }) => () => void
-          }
-        }
-      }).connection
+      const conn = getConnectionService(connCtx)
       if (!conn?.createPeer || !conn.authentication) return
       const peer = conn.createPeer({ principal: { kind: 'owner' }, interactions: 'answer' })
       shellPeer = peer
@@ -433,7 +395,7 @@ export async function bootSharedShell(opts: {
     getShellPeer: () => shellPeer,
     dispose: async () => {
       shellPeer = null
-      await webServer.closeAllUpgradedSockets().catch(() => {})
+      await webServer.closeAllUpgradedSockets().catch((err) => logWarn('shared-shell', 'closeAllUpgradedSockets failed', err))
     },
   }
 }
@@ -487,7 +449,7 @@ export class UserHostManager {
   constructor(private readonly opts: UserHostManagerOptions) {
     this.idleTtlMs = opts.idleTtlMs ?? Number(process.env.DSH_USER_HOST_IDLE_MS ?? 10 * 60_000)
     this.reaperTimer = setInterval(() => {
-      void this.reapIdleHosts().catch(() => {})
+      void this.reapIdleHosts().catch((err) => logWarn('user-host-manager', 'reapIdleHosts failed', err))
     }, 60_000)
     this.reaperTimer.unref()
   }
@@ -677,21 +639,23 @@ export class UserHostManager {
         this.hosts.delete(user.id)
         try {
           await webServer.closeAllUpgradedSockets()
-        } catch {
-          // ignore
+        } catch (err) {
+          logWarn('user-host-manager', `closeAllUpgradedSockets failed for user=${user.id}`, err)
         }
         try {
           await persistence.flushAndReleaseAll()
-        } catch {
-          // ignore
+        } catch (err) {
+          logWarn('user-host-manager', `flushAndReleaseAll failed for user=${user.id}`, err)
         }
         try {
           await Promise.race([
-            ctx.fiber.dispose().catch(() => {}),
+            ctx.fiber
+              .dispose()
+              .catch((err) => logWarn('user-host-manager', `ctx.fiber.dispose failed for user=${user.id}`, err)),
             new Promise<void>((r) => setTimeout(r, 4000)),
           ])
-        } catch {
-          // ignore
+        } catch (err) {
+          logWarn('user-host-manager', `UserHost dispose wait failed for user=${user.id}`, err)
         }
       },
     }
@@ -703,7 +667,9 @@ export class UserHostManager {
   async evict(userId: string, clearRedisRoute = true): Promise<boolean> {
     const inst = this.hosts.get(userId)
     if (clearRedisRoute && this.opts.bus) {
-      await this.opts.bus.deleteUserRoute(userId).catch(() => {})
+      await this.opts.bus
+        .deleteUserRoute(userId)
+        .catch((err) => logWarn('user-host-manager', `deleteUserRoute failed during evict user=${userId}`, err))
     }
     if (!inst) return false
     await inst.dispose()

@@ -1,9 +1,9 @@
 {
   "name": "dsh-server-root",
-  "version": "0.1.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "Multi-user & Admin Web Server based on DeepSeek Harness (DSH) 0.4.0",
+  "description": "Horizontally Scalable Multi-User & Control-Plane Web Server based on DeepSeek Harness (DSH) 0.4.0",
   "engines": {
     "node": ">=24.22.3"
   },
@@ -12,19 +12,18 @@
     "build": "pnpm -r --if-present run build",
     "typecheck": "pnpm -r --if-present run typecheck",
     "test": "vitest run",
-    "test:e2e": "tsx tests/e2e-live.ts",
-    "start": "node packages/cli/dist/bin.js",
+    "test:e2e": "vitest run tests/cluster-v2.test.ts",
+    "start": "node apps/gateway/dist/server.js",
     "start:gateway": "node apps/gateway/dist/server.js",
     "start:worker": "node apps/worker/dist/server.js",
     "start:sandbox": "node apps/sandbox-runner/dist/server.js",
     "start:control-plane": "node apps/control-plane/dist/server.js",
-    "dev": "tsx packages/cli/src/bin.ts",
+    "dev": "tsx apps/gateway/src/server.ts",
     "db:migrate": "tsx packages/storage-pg/src/migrate-cli.ts",
     "bench": "tsx benchmarks/load-test.ts"
   },
   "dependencies": {
     "@deepseek-ai/dsh": "0.4.0-rc.2",
-    "@dsh-server/cli": "workspace:*",
     "@dsh-server/cluster-core": "workspace:*",
     "@dsh-server/control-plane": "workspace:*",
     "@dsh-server/feature-openui": "workspace:*",

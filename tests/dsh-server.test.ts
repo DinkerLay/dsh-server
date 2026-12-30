@@ -13,6 +13,7 @@ import {
   PluginCompileError,
   USER_PLUGIN_TEMPLATES,
 } from '@dsh-server/plugin-compiler'
+import { ClusterNodeReporter } from '@dsh-server/cluster-core'
 import { QuotaConcurrencyManager, SandboxExecutionQueue } from '@dsh-server/quota'
 import {
   assertPathInsideRoot,
@@ -27,10 +28,8 @@ import {
   calculateDirectorySizeBytes,
   composeUserBootInjections,
   evaluateMethodPolicy,
-  filterStreamFrameForUser,
   installLlmByokBridge,
   runWithUserContext,
-  ServerMetricsCollector,
   SIDEBAR_BROWSER_CLIENT_PLUGIN_ID,
   SsrfBlockedError,
   StrictUserSandboxedFileSystem,
@@ -39,6 +38,7 @@ import {
   createPgPool,
   DEFAULT_USER_FRONTEND_PROFILE,
   DshServerStore,
+  PgClusterRepository,
   PgSessionLogStore,
   runMigrations,
 } from '@dsh-server/storage-pg'
@@ -560,46 +560,7 @@ describe('P0-1: Runtime BYOK LLM Injection, Real Token Accounting & Daily Token 
   })
 })
 
-describe('P0-2, P0-3, P0-4: Stream Frame Isolation, Frontend UI Role Gate & SSRF Protection', () => {
-  it('filters multi-tenant WebSocket stream frames & $events waterfall prompts strictly to owning user', async () => {
-    const lookup = {
-      ownsSession: async (sid: string) => sid.startsWith('bob_'),
-      ownsWorkspace: async (wid: string) => wid.startsWith('ws_bob_'),
-    }
-
-    // workspace.follow: strips Carol's workspace and Carol's nested session
-    const wsRes = await filterStreamFrameForUser(
-      'workspace.follow',
-      {
-        workspaces: [
-          { id: 'ws_bob_1', sessions: ['bob_s1', 'carol_s1'] },
-          { id: 'ws_carol_1', sessions: ['carol_s2'] },
-        ],
-      },
-      lookup,
-    )
-    expect(wsRes.keep).toBe(true)
-    expect((wsRes.value as any).workspaces).toEqual([{ id: 'ws_bob_1', sessions: ['bob_s1'] }])
-
-    // sessionStatus.follow: strips Carol's statuses from map
-    const stRes = await filterStreamFrameForUser(
-      'sessionStatus.follow',
-      { statuses: { bob_s1: 'running', carol_s1: 'running' } },
-      lookup,
-    )
-    expect(stRes.keep).toBe(true)
-    expect((stRes.value as any).statuses).toEqual({ bob_s1: 'running' })
-
-    // $events.stream: ready frame kept; Bob's waterfall kept; Carol's waterfall dropped!
-    expect((await filterStreamFrameForUser('$events.stream', { type: 'ready' }, lookup)).keep).toBe(true)
-    expect(
-      (await filterStreamFrameForUser('$events.stream', { type: 'waterfall', agentId: 'bob_s1' }, lookup)).keep,
-    ).toBe(true)
-    expect(
-      (await filterStreamFrameForUser('$events.stream', { type: 'waterfall', agentId: 'carol_s1' }, lookup)).keep,
-    ).toBe(false)
-  })
-
+describe('P0-3 & P0-4: Frontend UI Role Gate & SSRF Protection', () => {
   it('strips admin-only client plugins from __DSH_BOOT__ for non-admins without mutating shared graph', () => {
     const sharedGraph = {
       entries: [
@@ -1034,96 +995,7 @@ describe('Phases 1-4: Plugin Compiler, Per-User Frontend Profiles/Plugins, Boot 
   })
 })
 
-describe('Unified Multi-Tenant Isolation (WorkspaceFeed 0.4.0, Models/BYOK, UI Strip, Quota Recovery)', () => {
-  it('filters DSH 0.4.0 WorkspaceFeed baseline.value.items, environments, upsert, order, archived and pinned frames strictly per user', async () => {
-    const bob = (await store.findUserByUsername('bob'))!
-    const ownedWorkspaces = new Set(['ws_bob_default'])
-    const ownedSessions = new Set(['sess_bob_1'])
-    const ownedEnvs = new Set<string>()
-    const lookup = {
-      ownsWorkspace: async (id: string) => ownedWorkspaces.has(id),
-      ownsSession: async (id: string) => ownedSessions.has(id),
-      trackEnvironment: (envId: string) => ownedEnvs.add(envId),
-      hasEnvironment: (envId: string) => ownedEnvs.has(envId),
-    }
-
-    // 1. Baseline frame containing both admin's folders and bob's workspace (exact DSH 0.4.0 WorkspaceFeed wire format)
-    const baseline = {
-      type: 'baseline',
-      value: {
-        items: [
-          {
-            workspaceId: 'ws_admin_1',
-            title: 'workspace',
-            path: '/dsh/workspace',
-            defaultEnvironmentId: 'env_admin',
-            sessionIds: ['sess_admin_1'],
-          },
-          {
-            workspaceId: 'ws_bob_default',
-            title: 'default',
-            path: `${bob.sandboxRoot}/default`,
-            defaultEnvironmentId: 'env_bob',
-            sessionIds: ['sess_bob_1', 'sess_other_leak'],
-          },
-        ],
-        environments: [
-          { environmentId: 'env_admin', name: 'Admin Host' },
-          { environmentId: 'env_bob', name: 'Bob Sandbox' },
-        ],
-        archivedSessionIds: ['sess_admin_1', 'sess_bob_1'],
-        pinnedSessionIds: ['sess_admin_1', 'sess_bob_1'],
-      },
-    }
-
-    const filteredBaselineRes = await filterStreamFrameForUser('workspace.follow', baseline, lookup)
-    expect(filteredBaselineRes.keep).toBe(true)
-    const filteredBaseline = filteredBaselineRes.value as any
-    expect(filteredBaseline.value.items).toHaveLength(1)
-    expect(filteredBaseline.value.items[0].workspaceId).toBe('ws_bob_default')
-    expect(filteredBaseline.value.items[0].sessionIds).toEqual(['sess_bob_1'])
-    expect(filteredBaseline.value.environments.map((e: any) => e.environmentId)).toEqual(['env_bob'])
-    expect(filteredBaseline.value.archivedSessionIds).toEqual(['sess_bob_1'])
-    expect(filteredBaseline.value.pinnedSessionIds).toEqual(['sess_bob_1'])
-
-    // 2. Incremental upsert of admin's workspace MUST be dropped completely
-    const adminUpsert = await filterStreamFrameForUser(
-      'workspace.follow',
-      { type: 'upsert', workspace: { workspaceId: 'ws_admin_2', title: 'test', sessionIds: [] } },
-      lookup,
-    )
-    expect(adminUpsert.keep).toBe(false)
-
-    // 3. Incremental order/archived/pinned MUST strip foreign IDs
-    const orderFrameRes = await filterStreamFrameForUser(
-      'workspace.follow',
-      { type: 'order', workspaceIds: ['ws_admin_1', 'ws_bob_default', 'ws_admin_2'] },
-      lookup,
-    )
-    expect(orderFrameRes.keep).toBe(true)
-    expect((orderFrameRes.value as any).workspaceIds).toEqual(['ws_bob_default'])
-
-    // 4. Environment update for foreign env MUST be dropped; owned env passes
-    expect(
-      (
-        await filterStreamFrameForUser(
-          'workspace.follow',
-          { type: 'environment', environment: { environmentId: 'env_admin' } },
-          lookup,
-        )
-      ).keep,
-    ).toBe(false)
-    expect(
-      (
-        await filterStreamFrameForUser(
-          'workspace.follow',
-          { type: 'environment', environment: { environmentId: 'env_bob' } },
-          lookup,
-        )
-      ).keep,
-    ).toBe(true)
-  })
-
+describe('Unified Multi-Tenant Isolation (Models/BYOK, UI Strip, Quota Recovery & Multi-Node PG Telemetry)', () => {
   it('strips single-user DeepSeek Account & native Models UI plugins for BOTH admins and users', () => {
     const graph = {
       entries: [
@@ -1370,24 +1242,28 @@ describe('Unified Multi-Tenant Isolation (WorkspaceFeed 0.4.0, Models/BYOK, UI S
     expect(rows[0].cnt).toBe(2)
     await pgLog.releaseWriter('pg_durable_1')
 
-    // 3. ServerMetricsCollector samples real Linux/Node/PG metrics into server_metrics_samples and generates report
-    const qm = new QuotaConcurrencyManager(store)
-    const sq = new SandboxExecutionQueue()
-    const collector = new ServerMetricsCollector(pool, qm, sq, { dshHome, usersRoot })
+    // 3. ClusterNodeReporter samples real Linux/Node/PG metrics tagged with node_id into server_metrics_samples
+    const clusterRepo = new PgClusterRepository(pool)
+    const reporter = new ClusterNodeReporter({
+      nodeId: 'worker-unit-test-1',
+      nodeRole: 'worker',
+      endpointUrl: 'http://127.0.0.1:3999',
+      dataDir: dshHome,
+      pool,
+      getLiveCounts: () => ({ activeUsers: 1, activeWs: 2, activeAgents: 1 }),
+    })
     try {
-      const sample = await collector.sampleAndPersist()
+      const sample = await reporter.sampleAndPersistMetrics()
+      expect(sample.nodeId).toBe('worker-unit-test-1')
       expect(sample.memTotalMb).toBeGreaterThan(0)
       expect(sample.nodeRssMb).toBeGreaterThan(0)
       expect(sample.diskTotalGb).toBeGreaterThan(0)
 
-      const report = await collector.getReport('6h')
-      expect(report.host.cpuCores).toBeGreaterThanOrEqual(1)
-      expect(report.tables.sessionEvents).toBeGreaterThanOrEqual(2)
-      expect(report.tables.metricsSamples).toBeGreaterThanOrEqual(1)
-      expect(report.history.length).toBeGreaterThanOrEqual(1)
-      expect(report.summary.sampleCount).toBeGreaterThanOrEqual(1)
+      const history = await clusterRepo.queryMetricsHistory({ nodeId: 'worker-unit-test-1', range: '6h' })
+      expect(history.length).toBeGreaterThanOrEqual(1)
+      expect(history[0]!.nodeId).toBe('worker-unit-test-1')
     } finally {
-      collector.stop()
+      await reporter.stop()
     }
   })
 })

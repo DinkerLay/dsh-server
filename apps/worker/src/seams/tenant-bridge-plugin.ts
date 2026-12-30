@@ -12,9 +12,16 @@ import {
   installSsrfGuard,
   runWithUserContext,
   StrictUserSandboxedFileSystem,
-  unwrapCordisService,
   type UserRequestContext,
 } from '@dsh-server/server-plugin'
+import {
+  getAgentPresetsService,
+  getConnectionService,
+  getDirectoryPickerService,
+  getTypertGatewayService,
+  getWorkspaceControllerService,
+  subscribeCordisEvent,
+} from '../dsh-internal-types.js'
 
 export interface TenantBridgeOptions {
   store: DshServerStore
@@ -55,7 +62,7 @@ const stripBlockedPresetRows = (rows: unknown): unknown => {
  *  - `ctx.directoryPicker` & `ctx.workspaceController` are confined strictly inside `users/<userId>/workspace`
  *  - `ctx.web.fetch` & `web_fetch` tool are guarded against SSRF
  *  - `agentPresets` strips disabled `tool-plugin-manager` so `session.create` works cleanly
- *  - ZERO cross-user `stream-guard.ts` frame filtering is needed!
+ *  - Single-source Default-Deny RBAC + `QuotaConcurrencyManager` enforce all RPC boundaries!
  */
 export function mountTenantBridge(ctx: Context, opts: TenantBridgeOptions): { getUserPeer: () => PeerScope | null } {
   let cachedPeer: PeerScope | null = null
@@ -76,30 +83,7 @@ export function mountTenantBridge(ctx: Context, opts: TenantBridgeOptions): { ge
   // 2. Disable `tool-plugin-manager` inside all agent presets (`standard`, `ptc`, `cordis`)
   //    so `session.create` never stalls waiting for disabled host `pluginManager`.
   ctx.inject(['agentPresets'], (presetCtx) => {
-    const registry = (presetCtx as unknown as {
-      agentPresets?: {
-        register?: (def: Record<string, unknown>) => Promise<unknown>
-        definitions?: Map<
-          string,
-          {
-            config: Record<string, unknown>
-            ready?: Promise<void>
-            generation?: {
-              mount?: {
-                tree?: {
-                  entries: () => Iterable<{
-                    id: string
-                    options: Record<string, unknown>
-                    disabled?: boolean
-                    update?: (opts: Record<string, unknown>, ...rest: unknown[]) => Promise<void>
-                  }>
-                }
-              }
-            }
-          }
-        >
-      }
-    }).agentPresets
+    const registry = getAgentPresetsService(presetCtx)
     if (!registry) return
 
     if (typeof registry.register === 'function') {
@@ -128,8 +112,8 @@ export function mountTenantBridge(ctx: Context, opts: TenantBridgeOptions): { ge
               }
             }
           }
-        } catch {
-          // best-effort preset sanitization
+        } catch (err) {
+          logWarn('tenant-bridge', `Preset sanitization warning for user=${opts.user.id}`, err)
         }
       }
     }
@@ -138,23 +122,7 @@ export function mountTenantBridge(ctx: Context, opts: TenantBridgeOptions): { ge
 
   // 3. Sandbox-jail `ctx.directoryPicker` directly so DSH's native folder picker opens inside `My Sandbox`
   ctx.inject(['directoryPicker'], (pickerCtx) => {
-    const rawPicker = (pickerCtx as unknown as { get?: (k: string) => unknown }).get?.('directoryPicker') as
-      | {
-          capability?: () => {
-            kind: string
-            list?: (targetPath?: string, signal?: AbortSignal) => Promise<{
-              path: string
-              home: string
-              crumbs: Array<{ label: string; path: string }>
-              entries: unknown[]
-              truncated: boolean
-            }>
-            createDirectory?: (parentPath: string, name: string) => Promise<string>
-            pick?: (signal?: AbortSignal) => Promise<string | null>
-          }
-        }
-      | undefined
-    const picker = rawPicker ? unwrapCordisService(rawPicker) : undefined
+    const picker = getDirectoryPickerService(pickerCtx)
     if (!picker || typeof picker.capability !== 'function') return
 
     const origCapability = picker.capability.bind(picker)
@@ -208,13 +176,7 @@ export function mountTenantBridge(ctx: Context, opts: TenantBridgeOptions): { ge
   // 4. Override `workspaceController.initializeDefault` so headless Linux creates `<workspaceRoot>/default`
   //    instead of looking up host `xdg-user-dir DOCUMENTS`.
   ctx.inject(['workspaceController'], (wcCtx) => {
-    const rawWc = (wcCtx as unknown as { get?: (k: string) => unknown }).get?.('workspaceController') as
-      | {
-          create?: (req: { path: string; title?: string }) => Promise<{ workspace?: { workspaceId?: string; id?: string } }>
-          initializeDefault?: (signal?: AbortSignal) => Promise<unknown>
-        }
-      | undefined
-    const wc = rawWc ? unwrapCordisService(rawWc) : undefined
+    const wc = getWorkspaceControllerService(wcCtx)
     if (!wc || typeof wc.initializeDefault !== 'function' || typeof wc.create !== 'function') return
     const origInitDefault = wc.initializeDefault.bind(wc)
     wc.initializeDefault = async () => {
@@ -231,14 +193,7 @@ export function mountTenantBridge(ctx: Context, opts: TenantBridgeOptions): { ge
   // 5. Bind connection authentication so every request dispatched to this UserHost's ScopedWebServer
   //    receives this user's dedicated PeerScope cleanly.
   ctx.inject(['connection', 'connection:authentication'], (connCtx) => {
-    const conn = (connCtx as unknown as {
-      connection?: {
-        createPeer?: (o: { principal: { kind: 'owner' }; interactions?: 'answer' | 'none' }) => PeerScope
-        authentication?: {
-          register: (provider: { authenticate: (req: unknown) => PeerScope | undefined }) => () => void
-        }
-      }
-    }).connection
+    const conn = getConnectionService(connCtx)
     if (!conn?.createPeer || !conn.authentication) return
     const peer = conn.createPeer({ principal: { kind: 'owner' }, interactions: 'answer' })
     cachedPeer = peer
@@ -257,9 +212,9 @@ export function mountTenantBridge(ctx: Context, opts: TenantBridgeOptions): { ge
 
   // 6. Wrap typertGateway.dispatchRpc inside permanent UserRequestContext + clamp paths + track active turns
   ctx.inject(['typertGateway'], (gwCtx) => {
-    const gw = gwCtx.get('typertGateway') as Record<string, unknown> | undefined
+    const gw = getTypertGatewayService(gwCtx)
     if (!gw || typeof gw.dispatchRpc !== 'function') return
-    const origDispatch = (gw.dispatchRpc as (...args: unknown[]) => unknown).bind(gw)
+    const origDispatch = gw.dispatchRpc.bind(gw)
 
     const clampRecursive = (node: unknown, depth = 0): void => {
       if (!node || typeof node !== 'object' || depth > 6) return
@@ -406,36 +361,33 @@ export function mountTenantBridge(ctx: Context, opts: TenantBridgeOptions): { ge
   })
 
   // 7. Track internal Cordis subagent & turn lifecycle events for QuotaConcurrencyManager accounting
-  const onEvent = (ctx as unknown as { on?: (event: string, cb: (...args: unknown[]) => unknown) => () => void }).on
-  if (typeof onEvent === 'function') {
-    onEvent.call(ctx, 'subagent/start', (info: unknown) => {
-      if (!info || typeof info !== 'object') return
-      const rec = info as { rootSessionId?: string; parentSessionId?: string; childId?: string }
-      const rootId = rec.rootSessionId ?? rec.parentSessionId
-      const childId = rec.childId
-      if (!rootId || !childId) return
-      const admission = opts.quotaManager.admitSubagent(opts.user, opts.quota, rootId, childId)
-      if (!admission.allowed) {
-        logWarn(
-          'tenant-bridge',
-          `Subagent quota exceeded for user=${opts.user.id} root=${rootId} child=${childId}: ${admission.message ?? admission.code}`,
-        )
-      }
-    })
-    onEvent.call(ctx, 'subagent/end', (info: unknown) => {
-      if (!info || typeof info !== 'object') return
-      const rec = info as { rootSessionId?: string; parentSessionId?: string; childId?: string }
-      const rootId = rec.rootSessionId ?? rec.parentSessionId
-      const childId = rec.childId
-      if (rootId && childId) opts.quotaManager.releaseSubagent(opts.user.id, rootId, childId)
-    })
-    onEvent.call(ctx, 'agent/turn-stopping', (info: unknown) => {
-      if (!info || typeof info !== 'object') return
-      const rec = info as { sessionId?: string; agent?: { session?: { id?: string } } }
-      const sid = rec.sessionId ?? rec.agent?.session?.id
-      if (sid) opts.quotaManager.releaseRootSession(opts.user.id, sid)
-    })
-  }
+  subscribeCordisEvent(ctx, 'subagent/start', (info: unknown) => {
+    if (!info || typeof info !== 'object') return
+    const rec = info as { rootSessionId?: string; parentSessionId?: string; childId?: string }
+    const rootId = rec.rootSessionId ?? rec.parentSessionId
+    const childId = rec.childId
+    if (!rootId || !childId) return
+    const admission = opts.quotaManager.admitSubagent(opts.user, opts.quota, rootId, childId)
+    if (!admission.allowed) {
+      logWarn(
+        'tenant-bridge',
+        `Subagent quota exceeded for user=${opts.user.id} root=${rootId} child=${childId}: ${admission.message ?? admission.code}`,
+      )
+    }
+  })
+  subscribeCordisEvent(ctx, 'subagent/end', (info: unknown) => {
+    if (!info || typeof info !== 'object') return
+    const rec = info as { rootSessionId?: string; parentSessionId?: string; childId?: string }
+    const rootId = rec.rootSessionId ?? rec.parentSessionId
+    const childId = rec.childId
+    if (rootId && childId) opts.quotaManager.releaseSubagent(opts.user.id, rootId, childId)
+  })
+  subscribeCordisEvent(ctx, 'agent/turn-stopping', (info: unknown) => {
+    if (!info || typeof info !== 'object') return
+    const rec = info as { sessionId?: string; agent?: { session?: { id?: string } } }
+    const sid = rec.sessionId ?? rec.agent?.session?.id
+    if (sid) opts.quotaManager.releaseRootSession(opts.user.id, sid)
+  })
 
   // 8. Mount LLM BYOK & Platform Allowed-Models Bridge permanently scoped to this user
   installLlmByokBridge(ctx, opts.store, opts.quotaManager, {

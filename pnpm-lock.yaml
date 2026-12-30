@@ -178,9 +178,6 @@ importers:
       '@deepseek-ai/dsh':
         specifier: 0.4.0-rc.2
         version: 0.4.0-rc.2(da0afd34408dc11260fc53abc0aa981c)
-      '@dsh-server/cli':
-        specifier: workspace:*
-        version: link:packages/cli
       '@dsh-server/cluster-core':
         specifier: workspace:*
         version: link:packages/cluster-core
@@ -342,24 +339,6 @@ importers:
         specifier: workspace:*
         version: link:../../packages/storage-pg
 
-  packages/cli:
-    dependencies:
-      '@deepseek-ai/dsh':
-        specifier: 0.4.0-rc.2
-        version: 0.4.0-rc.2(da0afd34408dc11260fc53abc0aa981c)
-      '@dsh-server/quota':
-        specifier: workspace:*
-        version: link:../quota
-      '@dsh-server/sandbox':
-        specifier: workspace:*
-        version: link:../sandbox
-      '@dsh-server/server-plugin':
-        specifier: workspace:*
-        version: link:../server-plugin
-      '@dsh-server/storage-pg':
-        specifier: workspace:*
-        version: link:../storage-pg
-
   packages/cluster-core:
     dependencies:
       '@dsh-server/storage-pg':
@@ -388,9 +367,6 @@ importers:
       '@deepseek-ai/cordis':
         specifier: ~4.3.0
         version: 4.3.0(@deepseek-ai/cordis-plugin-include@1.3.0)(@deepseek-ai/cordis-plugin-loader@1.3.0)
-      '@deepseek-ai/dsh-client-connection':
-        specifier: 0.4.0-rc.2
-        version: 0.4.0-rc.2(@deepseek-ai/cordis@4.3.0)(@deepseek-ai/dsh-scope@0.4.0-rc.2(@deepseek-ai/cordis@4.3.0))
       '@deepseek-ai/dsh-fs':
         specifier: 0.4.0-rc.2
         version: 0.4.0-rc.2(@deepseek-ai/cordis@4.3.0)(@deepseek-ai/dsh-error@0.4.0-rc.2(@deepseek-ai/cordis@4.3.0))(@deepseek-ai/dsh-sandbox@0.4.0-rc.2(@deepseek-ai/cordis@4.3.0)(@deepseek-ai/dsh-error@0.4.0-rc.2(@deepseek-ai/cordis@4.3.0))(@deepseek-ai/dsh-llm@0.4.0-rc.2(@deepseek-ai/cordis@4.3.0)(@deepseek-ai/dsh-error@0.4.0-rc.2(@deepseek-ai/cordis@4.3.0)))(@deepseek-ai/dsh-session@0.4.0-rc.2(@deepseek-ai/cordis@4.3.0)(@deepseek-ai/dsh-llm@0.4.0-rc.2(@deepseek-ai/cordis@4.3.0)(@deepseek-ai/dsh-error@0.4.0-rc.2(@deepseek-ai/cordis@4.3.0)))))
@@ -406,15 +382,6 @@ importers:
       '@deepseek-ai/dsh-sandbox-policy':
         specifier: 0.4.0-rc.2
         version: 0.4.0-rc.2(17772e112fbd227f35428feefeeca4ef)
-      '@deepseek-ai/dsh-session':
-        specifier: 0.4.0-rc.2
-        version: 0.4.0-rc.2(@deepseek-ai/cordis@4.3.0)(@deepseek-ai/dsh-llm@0.4.0-rc.2(@deepseek-ai/cordis@4.3.0)(@deepseek-ai/dsh-error@0.4.0-rc.2(@deepseek-ai/cordis@4.3.0)))
-      '@deepseek-ai/dsh-session-persistence':
-        specifier: 0.4.0-rc.2
-        version: 0.4.0-rc.2(@deepseek-ai/cordis@4.3.0)(@deepseek-ai/dsh-session@0.4.0-rc.2(@deepseek-ai/cordis@4.3.0)(@deepseek-ai/dsh-llm@0.4.0-rc.2(@deepseek-ai/cordis@4.3.0)(@deepseek-ai/dsh-error@0.4.0-rc.2(@deepseek-ai/cordis@4.3.0))))(@deepseek-ai/dsh-timeout@0.4.0-rc.2(@deepseek-ai/cordis@4.3.0))
-      '@dsh-server/plugin-compiler':
-        specifier: workspace:*
-        version: link:../plugin-compiler
       '@dsh-server/quota':
         specifier: workspace:*
         version: link:../quota
