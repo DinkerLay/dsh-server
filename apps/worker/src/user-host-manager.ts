@@ -488,7 +488,7 @@ export class UserHostManager {
 
   constructor(private readonly opts: UserHostManagerOptions) {
     this.idleTtlMs = opts.idleTtlMs ?? Number(process.env.DSH_USER_HOST_IDLE_MS ?? 10 * 60_000)
-    const autoBoots = Math.max(1, Math.min(2, Math.floor(os.cpus().length / 2)))
+    const autoBoots = Math.max(1, Math.min(4, Math.floor(os.cpus().length / 2)))
     this.maxConcurrentBoots = Math.max(1, Number(process.env.DSH_MAX_CONCURRENT_BOOTS ?? autoBoots))
     this.reaperTimer = setInterval(() => {
       void this.reapIdleHosts().catch((err) => logWarn('user-host-manager', 'reapIdleHosts failed', err))

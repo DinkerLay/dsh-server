@@ -12,6 +12,7 @@ export interface PgStoredSessionHeader {
 export interface PgStoredEvent {
   seq: number
   type: string
+  time?: number
   timestamp?: number
   [key: string]: unknown
 }
@@ -39,7 +40,7 @@ export interface PgSessionSearchHit {
 export function extractSearchText(ev: PgStoredEvent): string {
   const parts: string[] = []
   const visit = (val: unknown, depth: number): void => {
-    if (depth > 4 || val === null || val === undefined) return
+    if (depth > 6 || val === null || val === undefined) return
     if (typeof val === 'string') {
       if (val.length > 0 && val.length <= 20_000) parts.push(val)
       return
@@ -50,7 +51,25 @@ export function extractSearchText(ev: PgStoredEvent): string {
     }
     if (typeof val === 'object') {
       const rec = val as Record<string, unknown>
-      for (const key of ['text', 'content', 'prompt', 'title', 'summary', 'output', 'result', 'command', 'thinking', 'message']) {
+      for (const key of [
+        'data',
+        'parts',
+        'text',
+        'content',
+        'delta',
+        'reasoning',
+        'prompt',
+        'title',
+        'summary',
+        'output',
+        'result',
+        'command',
+        'args',
+        'stdout',
+        'stderr',
+        'thinking',
+        'message',
+      ]) {
         if (key in rec) visit(rec[key], depth + 1)
       }
     }
@@ -379,14 +398,16 @@ export class PgSessionLogStore {
       const payloads: string[] = []
       const searchTexts: string[] = []
       const now = Date.now()
+      let maxSeq = 0
       for (const ev of batch) {
         seqs.push(ev.seq)
+        if (ev.seq > maxSeq) maxSeq = ev.seq
         types.push(String(ev.type ?? 'unknown'))
-        timestamps.push(typeof ev.timestamp === 'number' ? ev.timestamp : now)
+        timestamps.push(typeof ev.time === 'number' ? ev.time : typeof ev.timestamp === 'number' ? ev.timestamp : now)
         payloads.push(JSON.stringify(ev).replace(/\\u0000/g, ''))
         searchTexts.push(extractSearchText(ev))
       }
-      const lastSeq = batch[batch.length - 1]!.seq
+      const nextEventCount = maxSeq + 1
       try {
         if (heldFence !== undefined) {
           // Fenced atomic CTE: only inserts events if this Worker still holds the latest owner_fence!
@@ -408,7 +429,7 @@ export class PgSessionLogStore {
                ON CONFLICT (session_id, seq) DO NOTHING
              )
              SELECT session_id FROM guard`,
-            [sessionId, seqs, types, timestamps, payloads, lastSeq + 1, heldFence, this.leaseMs, searchTexts],
+            [sessionId, seqs, types, timestamps, payloads, nextEventCount, heldFence, this.leaseMs, searchTexts],
           )
           if (!rowCount || rowCount === 0) {
             this.activeWriters.delete(sessionId)
@@ -430,7 +451,7 @@ export class PgSessionLogStore {
              SET event_count = GREATEST(event_count, $6),
                  updated_at = NOW()
              WHERE session_id = $1`,
-            [sessionId, seqs, types, timestamps, payloads, lastSeq + 1, searchTexts],
+            [sessionId, seqs, types, timestamps, payloads, nextEventCount, searchTexts],
           )
         }
       } catch (err) {
@@ -624,7 +645,7 @@ export class PgSessionLogStore {
     for (const ev of events) {
       seqs.push(ev.seq)
       types.push(String(ev.type ?? 'unknown'))
-      timestamps.push(typeof ev.timestamp === 'number' ? ev.timestamp : now)
+      timestamps.push(typeof ev.time === 'number' ? ev.time : typeof ev.timestamp === 'number' ? ev.timestamp : now)
       payloads.push(JSON.stringify(ev).replace(/\\u0000/g, ''))
       searchTexts.push(extractSearchText(ev))
     }

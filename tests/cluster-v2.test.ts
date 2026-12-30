@@ -1156,6 +1156,28 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
           (wireCreate.body.result?.value as { session?: { id?: string } })?.session?.id
         expect(wireSessId).toBeTruthy()
 
+        // Regression guard: live events emitted by `dsh-session-store` MUST flow through `session/event`
+        // & `session/flush` listeners into PG `session_events` (not just `session/end-seed`) AND be FTS-searchable!
+        const sessionsSvc = ctxGet?.('sessions') as
+          | {
+              get?: (id: string) => { append: (type: string, data: Record<string, unknown>) => unknown } | undefined
+              flush?: (session: unknown) => Promise<boolean>
+            }
+          | undefined
+        const liveWireSess = sessionsSvc?.get?.(wireSessId!)
+        expect(liveWireSess).toBeDefined()
+        liveWireSess!.append('session/title', { title: 'Live PG Event Persistence Verification' })
+        await sessionsSvc!.flush!(liveWireSess)
+        const persistedWireEvents = await aliceHost!.persistence.logStore.readEvents(wireSessId!, 0)
+        expect(persistedWireEvents.some((e) => e.type === 'session/title')).toBe(true)
+        const persistedWireSnap = await aliceHost!.persistence.logStore.statSession(wireSessId!, alice.id)
+        expect((persistedWireSnap?.eventCount ?? 0)).toBeGreaterThanOrEqual(2)
+        const searchHits = await aliceHost!.persistence.logStore.searchSessions({
+          userId: alice.id,
+          query: 'Live PG Event Persistence Verification',
+        })
+        expect(searchHits.some((h) => h.sessionId === wireSessId)).toBe(true)
+
         // Real Seam 1 (`session-persistence-pg`): create a session inside Alice's UserHost -> persisted in PG!
         type CreateSessionHeader = Parameters<TenantPgSessionPersistenceService['create']>[0]
         type AppendEventItem = Parameters<Awaited<ReturnType<TenantPgSessionPersistenceService['create']>>['append']>[0][number]

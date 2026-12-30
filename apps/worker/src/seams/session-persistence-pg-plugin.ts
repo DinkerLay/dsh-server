@@ -44,8 +44,16 @@ import {
 } from '@dsh-server/storage-pg'
 import type pg from 'pg'
 
+const LIVE_EVENT_BATCH_MS = 200
+
 class TenantPgSessionHandle implements SessionHandle {
   private closed = false
+  private closing?: Promise<void>
+  private chain: Promise<void> = Promise.resolve()
+  private buffered: SessionEvent[] = []
+  private batchTimer?: NodeJS.Timeout
+  private draining?: Promise<void>
+  private drainPaused = false
 
   constructor(
     public readonly id: SessionId,
@@ -54,10 +62,78 @@ class TenantPgSessionHandle implements SessionHandle {
     public readonly access: SessionAccess,
     private readonly logStore: PgSessionLogStore,
     private readonly onFlushed: (id: SessionId) => void,
+    private readonly onClosed: (handle: TenantPgSessionHandle) => void,
   ) {}
 
   private assertOpen(op: string): void {
     if (this.closed) throw new SessionHandleClosedError(this.id, op)
+  }
+
+  private enqueueChain<T>(op: () => Promise<T>): Promise<T> {
+    const run = this.chain.then(op)
+    this.chain = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
+  }
+
+  private async persistBatch(events: readonly SessionEvent[]): Promise<void> {
+    if (events.length === 0) return
+    try {
+      await this.logStore.appendEvents(String(this.id), events as unknown as readonly PgStoredEvent[])
+      this.onFlushed(this.id)
+    } catch (err) {
+      const code = (err as { code?: string }).code
+      if (code === 'SESSION_OWNERSHIP_LOST' || code === 'SESSION_FENCE_STALE') {
+        throw new SessionOwnershipLostError(this.id)
+      }
+      throw err
+    }
+  }
+
+  /**
+   * Buffer one live `session/event` published after the session entered `dsh-session-store`
+   * and flush in bounded 200ms batches so high-rate LLM streaming does not issue one PG
+   * round-trip per token chunk while remaining durable on `session/flush` and `session/disposed`.
+   */
+  enqueueLive(event: SessionEvent, reportBackgroundFailure: (err: unknown) => void): void {
+    if (this.closed || this.access !== 'write') return
+    this.buffered.push(structuredClone(event))
+    if (this.batchTimer !== undefined || this.drainPaused) return
+    this.batchTimer = setTimeout(() => {
+      this.batchTimer = undefined
+      this.drainLive().catch(reportBackgroundFailure)
+    }, LIVE_EVENT_BATCH_MS)
+    this.batchTimer.unref()
+  }
+
+  /** Durably drain all buffered live events through the serialized write chain. */
+  drainLive(): Promise<void> {
+    return (this.draining ??= this.drainBuffered().finally(() => {
+      this.draining = undefined
+    }))
+  }
+
+  private async drainBuffered(): Promise<void> {
+    if (this.batchTimer !== undefined) {
+      clearTimeout(this.batchTimer)
+      this.batchTimer = undefined
+    }
+    this.drainPaused = false
+    while (this.buffered.length > 0) {
+      await this.enqueueChain(async () => {
+        if (this.buffered.length === 0) return
+        const batch = this.buffered.splice(0, this.buffered.length)
+        try {
+          await this.persistBatch(batch)
+        } catch (err) {
+          this.buffered = batch.concat(this.buffered)
+          this.drainPaused = true
+          throw err
+        }
+      })
+    }
   }
 
   async read(offset = 0, length?: number, _options?: SessionHandleReadOptions): Promise<SessionHandleReadResult> {
@@ -72,31 +148,51 @@ class TenantPgSessionHandle implements SessionHandle {
   async append(events: readonly SessionEvent[], _options?: SessionHandleAppendOptions): Promise<void> {
     this.assertOpen('append')
     if (this.access !== 'write') throw new SessionReadOnlyError(this.id, 'append')
-    try {
-      await this.logStore.appendEvents(String(this.id), events as unknown as readonly PgStoredEvent[])
-    } catch (err) {
-      const code = (err as { code?: string }).code
-      if (code === 'SESSION_OWNERSHIP_LOST' || code === 'SESSION_FENCE_STALE') {
-        throw new SessionOwnershipLostError(this.id)
-      }
-      throw err
-    }
+    if (events.length === 0) return
+    await this.enqueueChain(() => this.persistBatch(events))
   }
 
   async flush(_options?: SessionHandleFlushOptions): Promise<void> {
     this.assertOpen('flush')
     if (this.access !== 'write') throw new SessionReadOnlyError(this.id, 'flush')
-    await this.logStore.flushSession(String(this.id))
-    this.onFlushed(this.id)
+    await this.drainLive()
+    await this.enqueueChain(async () => {
+      await this.logStore.flushSession(String(this.id))
+      this.onFlushed(this.id)
+    })
   }
 
   async close(): Promise<void> {
-    if (this.closed) return
-    this.closed = true
-    if (this.access === 'write') {
-      await this.logStore.releaseWriter(String(this.id))
-      this.onFlushed(this.id)
-    }
+    if (this.closing) return this.closing
+    this.closing = (async () => {
+      let drainErr: unknown
+      if (this.access === 'write') {
+        try {
+          while (this.buffered.length > 0 || this.draining) {
+            await this.drainLive()
+            await this.chain
+          }
+          await this.chain
+        } catch (err) {
+          drainErr = err
+        }
+      }
+      this.closed = true
+      if (this.batchTimer !== undefined) {
+        clearTimeout(this.batchTimer)
+        this.batchTimer = undefined
+      }
+      try {
+        if (this.access === 'write') {
+          await this.logStore.releaseWriter(String(this.id))
+          this.onFlushed(this.id)
+        }
+      } finally {
+        this.onClosed(this)
+      }
+      if (drainErr !== undefined) throw drainErr
+    })()
+    return this.closing
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
@@ -119,6 +215,8 @@ export class TenantPgSessionPersistenceService extends SessionPersistence {
   readonly logStore: PgSessionLogStore
   private leaseTimer: NodeJS.Timeout | null = null
   private readonly isNodeAlive?: (nodeId: string) => Promise<boolean>
+  private readonly writers = new Map<string, TenantPgSessionHandle>()
+  private readonly openHandles = new Set<TenantPgSessionHandle>()
 
   constructor(
     ctx: Context,
@@ -131,6 +229,33 @@ export class TenantPgSessionPersistenceService extends SessionPersistence {
     this.isNodeAlive = options?.isNodeAlive
     this.logStore = new PgSessionLogStore(pool, { nodeId })
     ctx.effect(() => {
+      // DSH 0.4.0 contract: seed/prefix events arrive via `handle.append()`; all live events
+      // committed after a Session enters `dsh-session-store` are routed via `session/event`,
+      // durably barrier-flushed on `session/flush`, and drained/closed on `session/disposed`.
+      const offEvent = ctx.on('session/event', (session, event) => {
+        const sid = String(session.id)
+        this.writers.get(sid)?.enqueueLive(event, (err) => {
+          logWarn('session-persistence', `Background live event write failed for session=${sid} node=${nodeId}`, err)
+        })
+      })
+      const offFlush = ctx.on('session/flush', (session) => {
+        const sid = String(session.id)
+        const writer = this.writers.get(sid)
+        if (!writer) return undefined
+        return (async () => {
+          await writer.drainLive()
+          await writer.flush()
+        })()
+      })
+      const offDisposed = ctx.on('session/disposed', (session) => {
+        const sid = String(session.id)
+        const writer = this.writers.get(sid)
+        if (!writer) return
+        void writer.close().catch((err) => {
+          logWarn('session-persistence', `Final drain/close failed for session=${sid} node=${nodeId}`, err)
+        })
+      })
+
       this.leaseTimer = setInterval(() => {
         void this.logStore
           .renewLeases()
@@ -148,11 +273,30 @@ export class TenantPgSessionPersistenceService extends SessionPersistence {
       }, 30_000)
       this.leaseTimer.unref()
       return async () => {
+        offEvent()
+        offFlush()
+        offDisposed()
         if (this.leaseTimer) clearInterval(this.leaseTimer)
         this.leaseTimer = null
-        await this.logStore.releaseAllWritersForNode()
+        await this.flushAndReleaseAll()
       }
-    }, 'tenant-pg-persistence: lease heartbeat')
+    }, 'tenant-pg-persistence: live routing & lease heartbeat')
+  }
+
+  private adoptHandle(handle: TenantPgSessionHandle): TenantPgSessionHandle {
+    this.openHandles.add(handle)
+    if (handle.access === 'write') {
+      this.writers.set(String(handle.id), handle)
+    }
+    return handle
+  }
+
+  private releaseHandle(handle: TenantPgSessionHandle): void {
+    this.openHandles.delete(handle)
+    const sid = String(handle.id)
+    if (handle.access === 'write' && this.writers.get(sid) === handle) {
+      this.writers.delete(sid)
+    }
   }
 
   async create(header: SessionHeader, options?: SessionPersistenceCreateOptions): Promise<SessionHandle> {
@@ -169,13 +313,16 @@ export class TenantPgSessionPersistenceService extends SessionPersistence {
           : undefined,
       })
       this.notifyFlushed(header.id)
-      return new TenantPgSessionHandle(
-        header.id,
-        created.header as unknown as SessionHeader,
-        created.inheritedEventCount as SessionLogOffset,
-        'write',
-        this.logStore,
-        (id) => this.notifyFlushed(id),
+      return this.adoptHandle(
+        new TenantPgSessionHandle(
+          header.id,
+          created.header as unknown as SessionHeader,
+          created.inheritedEventCount as SessionLogOffset,
+          'write',
+          this.logStore,
+          (id) => this.notifyFlushed(id),
+          (h) => this.releaseHandle(h),
+        ),
       )
     } catch (err) {
       const code = (err as { code?: string }).code
@@ -229,17 +376,30 @@ export class TenantPgSessionPersistenceService extends SessionPersistence {
         }
       }
     }
-    return new TenantPgSessionHandle(
-      id,
-      snap.header as unknown as SessionHeader,
-      snap.inheritedEventCount as SessionLogOffset,
-      access,
-      this.logStore,
-      (sidArg) => this.notifyFlushed(sidArg),
+    return this.adoptHandle(
+      new TenantPgSessionHandle(
+        id,
+        snap.header as unknown as SessionHeader,
+        snap.inheritedEventCount as SessionLogOffset,
+        access,
+        this.logStore,
+        (sidArg) => this.notifyFlushed(sidArg),
+        (h) => this.releaseHandle(h),
+      ),
     )
   }
 
   async flush(): Promise<void> {
+    for (const writer of [...this.writers.values()]) {
+      try {
+        await writer.drainLive()
+        await writer.flush()
+      } catch (err) {
+        if (!(err instanceof SessionHandleClosedError)) {
+          logWarn('session-persistence', `Flush failed for session=${String(writer.id)}`, err)
+        }
+      }
+    }
     await this.logStore.flushAll()
   }
 
@@ -306,6 +466,13 @@ export class TenantPgSessionPersistenceService extends SessionPersistence {
   }
 
   async flushAndReleaseAll(): Promise<void> {
+    for (const handle of [...this.openHandles]) {
+      try {
+        await handle.close()
+      } catch (err) {
+        logWarn('session-persistence', `Handle close failed for session=${String(handle.id)}`, err)
+      }
+    }
     await this.logStore.flushAll()
     await this.logStore.releaseAllWritersForNode()
   }
