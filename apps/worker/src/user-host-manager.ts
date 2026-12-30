@@ -209,6 +209,9 @@ function buildSharedShellPatches(trustedHosts: string[], port: number): CordisPa
     disablePlugin('schedule'),
     disablePlugin('mcp-manager'),
     disablePlugin('mcp-account'),
+    disablePlugin('config-editor'),
+    disablePlugin('settings'),
+    disablePlugin('settings-controller'),
     enablePlugin('ui-sidebar-browser'),
     patchPluginConfig('web-startup', {
       host: '127.0.0.1',
@@ -244,6 +247,12 @@ function buildUserHostPatches(opts: {
     disablePlugin('authentication-token'),
     disablePlugin('harness-dev-context'),
     disablePlugin('remote-connection'),
+    // Critical multi-tenant safety: disable disk profile editor (`config-editor`/`settings`) so
+    // `session/selectModel` or settings writes NEVER overwrite shared `profiles/web/cordis.patch.yml`
+    // or call `reconcileProfilePatches()` (which drops in-memory UserHost security patches and kills live WSs).
+    disablePlugin('config-editor'),
+    disablePlugin('settings'),
+    disablePlugin('settings-controller'),
     // Disabled host-escape / desktop / single-user / unsafe plugins
     disablePlugin('terminal-controller'),
     disablePlugin('job-controller'),
@@ -331,6 +340,28 @@ function buildUserHostPatches(opts: {
       },
       '@deepseek-ai/dsh-subagent',
     ),
+    ...(process.env.DSH_MOCK_LLM_URL?.trim()
+      ? [
+          patchPluginConfig('llm-pi-ai', {
+            providers: {
+              'openai-compatible': {
+                displayName: 'TerminalBench Mock LLM',
+                api: 'openai-completions',
+                baseURL: process.env.DSH_MOCK_LLM_URL.trim().replace(/\/+$/, ''),
+                apiKeyEnv: 'OPENAI_COMPAT_API_KEY',
+                models: [
+                  {
+                    id: process.env.DSH_MOCK_LLM_MODEL?.trim() || 'tbench-replay-v1',
+                    name: 'TerminalBench-2 Replay (Mock)',
+                    contextWindow: 128_000,
+                    maxTokens: 8_192,
+                  },
+                ],
+              },
+            },
+          }),
+        ]
+      : []),
     insertPlugin('dsh-server-feature-openui', OPENUI_FEATURE_ENTRY),
   ]
 }
@@ -630,6 +661,17 @@ export class UserHostManager {
 
     if (ctx.fiber.state === FiberState.ACTIVE) {
       appReady.commit()
+    }
+
+    // Wait briefly for core async Cordis services (`shell` capability probe ->
+    // `permissionPresets` -> `api-gateway` WS `/api/remote.mux`) to finish
+    // `[Service.init]()` so concurrent cold boots never serve transient 404s.
+    const readyDeadline = Date.now() + 5_000
+    while (
+      Date.now() < readyDeadline &&
+      (!webServer.hasUpgrade('/api/remote.mux') || !ctx.get('sessionController') || !ctx.get('permissionPresets'))
+    ) {
+      await new Promise((r) => setTimeout(r, 15))
     }
 
     const inst: UserHostInstance = {

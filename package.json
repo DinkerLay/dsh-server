@@ -20,7 +20,9 @@
     "start:control-plane": "node apps/control-plane/dist/server.js",
     "dev": "tsx apps/gateway/src/server.ts",
     "db:migrate": "tsx packages/storage-pg/src/migrate-cli.ts",
-    "bench": "tsx benchmarks/load-test.ts"
+    "bench": "tsx benchmarks/load-test.ts",
+    "bench:mock-llm": "tsx benchmarks/mock-llm-server.ts",
+    "bench:cluster": "tsx benchmarks/cluster-e2e-load.ts"
   },
   "dependencies": {
     "@deepseek-ai/dsh": "0.4.0-rc.2",

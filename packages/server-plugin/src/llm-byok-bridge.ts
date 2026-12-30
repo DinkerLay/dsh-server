@@ -140,6 +140,8 @@ function mapByokProviderToPiAiRecordKey(provider: LlmProviderId): string | undef
       return 'llm-pi-ai/google'
     case 'openai':
       return 'llm-pi-ai/openai'
+    case 'openai-compatible':
+      return 'llm-pi-ai/openai-compatible'
     default:
       return undefined
   }

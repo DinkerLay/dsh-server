@@ -1,0 +1,50 @@
+# Opt-In Benchmark Overlay: adds a zero-cost Terminal-Bench 2.0 Replay Mock LLM
+# container (`mock-llm:4900`) on the private cluster network and enables the
+# `openai-compatible` (`tbench-replay-v1`) model route inside Workers ONLY while
+# this overlay is active.
+#
+# Normal production deploys (`docker compose -f deploy/docker-compose.yml`) NEVER
+# include this file, keeping production SSRF guards and model catalogs 100% untouched.
+#
+# Usage:
+#   docker compose -p deploy -f deploy/docker-compose.yml -f deploy/docker-compose.bench.yml \
+#     --profile tls --env-file /opt/dsh-server/.env up -d
+
+services:
+  mock-llm:
+    image: dsh-server:v2
+    restart: unless-stopped
+    command: ["./node_modules/.bin/tsx", "benchmarks/mock-llm-server.ts"]
+    environment:
+      NODE_ENV: production
+      MOCK_LLM_HOST: 0.0.0.0
+      MOCK_LLM_PORT: 4900
+      MOCK_LLM_MODEL: ${DSH_MOCK_LLM_MODEL:-tbench-replay-v1}
+      MOCK_LLM_TTFT_MS: ${MOCK_LLM_TTFT_MS:-180}
+      MOCK_LLM_TOK_PER_SEC: ${MOCK_LLM_TOK_PER_SEC:-140}
+      NODE_OPTIONS: "--max-old-space-size=256"
+    volumes:
+      - ../benchmarks:/app/benchmarks:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4900/health >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  worker-1:
+    depends_on:
+      mock-llm:
+        condition: service_healthy
+    environment:
+      DSH_MOCK_LLM_URL: http://mock-llm:4900/v1
+      DSH_MOCK_LLM_MODEL: ${DSH_MOCK_LLM_MODEL:-tbench-replay-v1}
+      DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS: "true"
+
+  worker-2:
+    depends_on:
+      mock-llm:
+        condition: service_healthy
+    environment:
+      DSH_MOCK_LLM_URL: http://mock-llm:4900/v1
+      DSH_MOCK_LLM_MODEL: ${DSH_MOCK_LLM_MODEL:-tbench-replay-v1}
+      DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS: "true"

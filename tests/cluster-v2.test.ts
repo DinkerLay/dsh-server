@@ -1083,6 +1083,11 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
         expect(ctxGet?.('terminalController')).toBeUndefined()
         expect(ctxGet?.('deepseekAccount')).toBeUndefined()
         expect(ctxGet?.('connectorAccounts')).toBeUndefined()
+        expect(ctxGet?.('configEditor')).toBeUndefined()
+        expect(ctxGet?.('settings')).toBeUndefined()
+        const alicePresets = (ctxGet?.('permissionPresets') as { names?: string[] } | undefined)?.names ?? []
+        expect(alicePresets).toContain('workspace-auto')
+        expect(alicePresets).not.toContain('danger-full-access')
 
         // ── 6. TRUE E2E DSH HTTP RPCs + DEFAULT-DENY RBAC + QUOTA + ROLE DEMOTION ───────
         const aliceCookie = `dsh_session=${aliceSess1.token}`
