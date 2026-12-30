@@ -44,12 +44,16 @@ services:
       nofile:
         soft: 65535
         hard: 65535
+    ports:
+      - "${DSH_SERVER_PORT:-3080}:3080"
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-dsh}:${POSTGRES_PASSWORD:-dsh_change_me_strong_pw}@postgres:5432/${POSTGRES_DB:-dsh_server}
       PG_POOL_MAX: ${PG_POOL_MAX:-40}
-      DSH_SERVER_HOST: 127.0.0.1
+      # `auto` resolves the container's concrete eth0 IPv4 (required because DSH 0.4.0 rejects 0.0.0.0)
+      DSH_SERVER_HOST: ${DSH_SERVER_HOST:-auto}
       DSH_SERVER_PORT: 3080
       DSH_SERVER_TRUSTED_HOSTS: ${DSH_SERVER_TRUSTED_HOSTS:-localhost,127.0.0.1}
+      DSH_SERVER_ALLOW_PROXY_PREVIEW: ${DSH_SERVER_ALLOW_PROXY_PREVIEW:-true}
       DSH_GLOBAL_MAX_ACTIVE_AGENTS: ${DSH_GLOBAL_MAX_ACTIVE_AGENTS:-48}
       DSH_GLOBAL_MAX_WS_CONNECTIONS: ${DSH_GLOBAL_MAX_WS_CONNECTIONS:-300}
       DSH_DEFAULT_MAX_ACTIVE_SESSIONS: ${DSH_DEFAULT_MAX_ACTIVE_SESSIONS:-2}
@@ -61,18 +65,22 @@ services:
       DSH_SANDBOX_ALLOW_NETWORK: ${DSH_SANDBOX_ALLOW_NETWORK:-false}
     volumes:
       - dsh_data:/var/lib/dsh-server
-    network_mode: host
 
+  # Optional Caddy HTTPS reverse proxy (enable on public servers with `--profile tls`)
   caddy:
     image: caddy:2-alpine
+    profiles: ["tls"]
     restart: unless-stopped
     depends_on:
       - dsh-server
+    ports:
+      - "80:80"
+      - "443:443"
+      - "8443:8443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
-    network_mode: host
 
 volumes:
   pg_data:

@@ -23,7 +23,7 @@ COPY sql/ ./sql/
 RUN chmod +x packages/sandbox/scripts/bwrap-runner.sh && pnpm install --frozen-lockfile && pnpm run build
 
 ENV NODE_ENV=production \
-    DSH_SERVER_HOST=127.0.0.1 \
+    DSH_SERVER_HOST=auto \
     DSH_SERVER_PORT=3080 \
     DSH_HOME=/var/lib/dsh-server \
     DSH_USERS_ROOT=/var/lib/dsh-server/users \

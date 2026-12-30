@@ -1,7 +1,7 @@
 # Replace `:8443` with your real domain (e.g. `dsh.example.com`) for automatic Let's Encrypt HTTPS.
 # Remember to add the same domain to `DSH_SERVER_TRUSTED_HOSTS` in .env!
 :8443 {
-	reverse_proxy 127.0.0.1:3080 {
+	reverse_proxy dsh-server:3080 {
 		header_up Host {host}
 		header_up X-Real-IP {remote_host}
 		header_up X-Forwarded-Proto {scheme}

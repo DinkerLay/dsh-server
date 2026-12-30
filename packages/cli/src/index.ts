@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createPgPool, runMigrations } from '@dsh-server/storage-pg'
@@ -13,6 +14,28 @@ export interface LaunchOptions {
   dshHome?: string
   usersRoot?: string
   extraArgs?: string[]
+}
+
+/**
+ * DSH 0.4.0 rejects wildcard bind addresses (`0.0.0.0` / `::`) at load time and requires
+ * a concrete local interface IP. When running inside Docker bridge containers or cloud VMs,
+ * `DSH_SERVER_HOST=auto` (or `0.0.0.0`) resolves the primary non-loopback IPv4 address.
+ */
+export function resolveBindHost(rawHost?: string): string {
+  const trimmed = (rawHost ?? '127.0.0.1').trim()
+  if (trimmed && trimmed !== 'auto' && trimmed !== '0.0.0.0' && trimmed !== '::') {
+    return trimmed
+  }
+  const nets = os.networkInterfaces()
+  for (const entries of Object.values(nets)) {
+    if (!entries) continue
+    for (const addr of entries) {
+      if (addr.family === 'IPv4' && !addr.internal && addr.address) {
+        return addr.address
+      }
+    }
+  }
+  return '127.0.0.1'
 }
 
 function loadDotEnvIfPresent(repoRoot: string): void {
@@ -45,7 +68,7 @@ export async function launchDshServer(options: LaunchOptions = {}): Promise<Chil
   const repoRoot = resolveRepoRoot()
   loadDotEnvIfPresent(repoRoot)
 
-  const host = options.host ?? process.env.DSH_SERVER_HOST ?? '127.0.0.1'
+  const host = resolveBindHost(options.host ?? process.env.DSH_SERVER_HOST ?? '127.0.0.1')
   const port = options.port ?? Number(process.env.DSH_SERVER_PORT ?? 3080)
   const databaseUrl =
     options.databaseUrl ??
