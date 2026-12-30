@@ -356,6 +356,7 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
         metadata: {
           architecture: 'per-user-cordis-v2',
           sandboxPoolUrl: opts.sandboxPoolUrl ?? 'redis-auto',
+          maxConcurrentBoots: s.maxConcurrentBoots,
           loadedUsers: s.users.map((u) => u.username),
         },
       }
@@ -376,6 +377,17 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
         void userHostManager
           .evict(ev.userId, false)
           .catch((err) => logWarn('worker', `evict failed for user=${ev.userId}`, err))
+      } else if (ev.type === 'set_worker_boot_limit' && (!ev.nodeId || ev.nodeId === opts.nodeId)) {
+        const updated = userHostManager.setMaxConcurrentBoots(ev.maxConcurrentBoots)
+        console.log(
+          `[dsh-worker] ${opts.nodeId} updated maxConcurrentBoots=${updated} (reason=${ev.reason ?? 'unspecified'})`,
+        )
+        void reporter?.pushHeartbeat().catch((err) => logWarn('worker', 'boot-limit pushHeartbeat failed', err))
+      } else if (ev.type === 'soft_rebalance_idle' && ev.sourceNodeId === opts.nodeId) {
+        void userHostManager
+          .softRebalanceIdle(ev.maxUsers, ev.reason)
+          .then(() => reporter?.pushHeartbeat())
+          .catch((err) => logWarn('worker', `softRebalanceIdle failed on ${opts.nodeId}`, err))
       }
     })
   }

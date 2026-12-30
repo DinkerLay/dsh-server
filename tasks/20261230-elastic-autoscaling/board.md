@@ -26,7 +26,7 @@
 
 ## 3. 进行中
 
-- **当前状态**：Block 0（`Contract-Change:`）已完成改前必败/改后全绿双跑并独立提交；正在推进 **Block 1（数据面动态响应：Sandbox 动态槽位 & `queueWaitP95Ms` + Worker 温和重平衡/两段排水/动态冷启动并发 + Gateway 429/503 闸门 + Bench `auxiliaryAutomatic` 零外网泄流）**。
+- **当前状态**：Block 0（`Contract-Change:`）与 Block 1（数据面动态响应 + Bench 零外网泄流）均已完成改前必败/改后全绿双跑并独立提交；正在推进 **Block 2（控制面双向资源协调器 `resource-coordinator.ts`、Docker Socket 弹性扩缩容 `docker-scaler.ts`、Prometheus `/metrics`、`/api/ops/autoscale*` + `/ops` 弹性控制台、`deploy/docker-compose.yml` 双活 Sandbox + 底座高权重升级）**。
 - **负责会话**：主会话（单主线串行）
 - **阻塞依赖**：无
 
@@ -36,8 +36,8 @@
 
 | 编号 | 问题描述 | 当前状态 | 去向 |
 | :--- | :--- | :--- | :--- |
-| L-1 | Bench 模式下后台起标题 `auxiliaryAutomatic` 会落到生产 `deepseek-official/deepseek-flash`（此前 60 会话消耗 464 output tokens） | 已定位（`llm-byok-bridge.ts:652`） | Block 1 修复并加回归测试 |
-| L-2 | `deploy/docker-compose.yml` 当前只有单 Sandbox（`sandbox-1`），重启或更新会短暂中断工具调用 | 待处理 | Block 2 升级为 `sandbox-1` + `sandbox-2` 双活 HA |
+| L-1 | Bench 模式下后台起标题 `auxiliaryAutomatic` 会落到生产 `deepseek-official/deepseek-flash` | **已在 Block 1 修复并回归测试通过** | 待 Block 3 实机压测再核查 `usage_logs` 为 0 |
+| L-2 | `deploy/docker-compose.yml` 当前只有单 Sandbox（`sandbox-1`），重启或更新会短暂中断工具调用 | Block 2 正在升级 | 升级为 `sandbox-1` + `sandbox-2` 双活 HA |
 | L-3 | 1,819 道依赖重型 Python 科学计算库（pandas/scipy/torch）、C++/Go/Java/Rust 编译或 SWE-bench 独立容器的官方题无法在当前轻沙箱原生通过 | 已完整归类索引至 `heavy-sandbox-index.json.gz`（含具体依赖原因） | 后续上线重型沙箱池后直接启用 |
 | L-4 | LA 8C16G 上 `ee31cbd` 的 PG `session_events` 实时落盘尚未在真实多用户压测下核验行数 | 待实机验证 | Block 3 实机压测验收必查项 |
 

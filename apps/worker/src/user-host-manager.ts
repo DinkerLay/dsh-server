@@ -480,7 +480,7 @@ export class UserHostManager {
   private readonly hosts = new Map<string, UserHostInstance>()
   private readonly booting = new Map<string, Promise<UserHostInstance>>()
   private readonly idleTtlMs: number
-  private readonly maxConcurrentBoots: number
+  private maxConcurrentBoots: number
   private activeBoots = 0
   private readonly bootWaiters: Array<() => void> = []
   private reaperTimer: NodeJS.Timeout | null = null
@@ -496,6 +496,21 @@ export class UserHostManager {
     this.reaperTimer.unref()
   }
 
+  getMaxConcurrentBoots(): number {
+    return this.maxConcurrentBoots
+  }
+
+  setMaxConcurrentBoots(next: number): number {
+    if (Number.isFinite(next) && next >= 1) {
+      this.maxConcurrentBoots = Math.max(1, Math.min(8, Math.floor(next)))
+      while (this.activeBoots < this.maxConcurrentBoots && this.bootWaiters.length > 0) {
+        const wake = this.bootWaiters.shift()
+        if (wake) wake()
+      }
+    }
+    return this.maxConcurrentBoots
+  }
+
   private async acquireBootSlot(): Promise<void> {
     if (this.activeBoots < this.maxConcurrentBoots) {
       this.activeBoots++
@@ -509,8 +524,10 @@ export class UserHostManager {
 
   private releaseBootSlot(): void {
     this.activeBoots = Math.max(0, this.activeBoots - 1)
-    const next = this.bootWaiters.shift()
-    if (next) next()
+    while (this.activeBoots < this.maxConcurrentBoots && this.bootWaiters.length > 0) {
+      const next = this.bootWaiters.shift()
+      if (next) next()
+    }
   }
 
   get isDraining(): boolean {
@@ -544,6 +561,7 @@ export class UserHostManager {
       activeUsers: this.hosts.size,
       activeWs,
       activeAgents,
+      maxConcurrentBoots: this.maxConcurrentBoots,
       users,
     }
   }
@@ -808,26 +826,67 @@ export class UserHostManager {
   }
 
   /**
-   * Graceful Drain (rolling deploy / node maintenance):
-   * 1. Immediately evict all idle UserHosts (flush -> release owner_fence -> dispose -> clear route)
-   * 2. Wait up to `timeoutMs` for in-flight LLM turns to complete and flush to PG
-   * 3. Force-close remaining WebSockets (client auto-reconnects to another healthy Worker via Gateway)
+   * Soft Rebalance Idle Users (INV-1):
+   * Evicts up to `maxUsers` loaded UserHosts that currently have `activeTurns === 0`,
+   * preferring truly idle (`wsCount === 0`) and oldest-activity users first so active
+   * streaming turns are NEVER interrupted. Clears their Redis sticky routes so subsequent
+   * requests land cleanly on newly scaled / least-loaded Workers.
+   */
+  async softRebalanceIdle(maxUsers: number, reason = 'soft_rebalance_idle'): Promise<string[]> {
+    const cap = Math.max(0, Math.floor(maxUsers))
+    if (cap === 0) return []
+    const candidates = [...this.hosts.values()]
+      .filter((h) => h.activeTurns === 0)
+      .sort((a, b) => {
+        const wsDiff = a.getWsCount() - b.getWsCount()
+        if (wsDiff !== 0) return wsDiff
+        return a.lastActivityAt - b.lastActivityAt
+      })
+
+    const evicted: string[] = []
+    for (const host of candidates) {
+      if (evicted.length >= cap) break
+      // Re-check INV-1 immediately before eviction in case a new turn just started
+      if (host.activeTurns > 0) continue
+      const ok = await this.evict(host.userId, true)
+      if (ok) evicted.push(host.userId)
+    }
+    if (evicted.length > 0) {
+      console.log(
+        `[user-host-manager] ${this.opts.nodeId} softRebalanceIdle evicted=${evicted.length} users (reason=${reason})`,
+      )
+    }
+    return evicted
+  }
+
+  /**
+   * Two-Phase Graceful Drain (rolling deploy / autoscaler scale-in):
+   * Phase 1: Immediately evict truly idle UserHosts (`activeTurns === 0 && wsCount === 0`).
+   * Phase 2: Grant idle-with-WS tabs (`activeTurns === 0 && wsCount > 0`) a short grace window
+   *          before evicting while waiting up to `timeoutMs` for `activeTurns > 0` to finish and flush to PG.
+   * Phase 3: Flush & dispose any remaining hosts after deadline.
    */
   async drainAll(timeoutMs = 60_000): Promise<void> {
     this.draining = true
-    const deadline = Date.now() + timeoutMs
+    const startedAt = Date.now()
+    const deadline = startedAt + timeoutMs
+    const wsGraceMs = Math.min(5_000, Math.max(400, Math.floor(timeoutMs / 4)))
+    const wsGraceDeadline = startedAt + wsGraceMs
 
     while (this.hosts.size > 0) {
-      let anyActiveTurn = false
+      const now = Date.now()
+      let anyPending = false
       for (const [uid, inst] of [...this.hosts.entries()]) {
-        if (inst.activeTurns === 0) {
+        if (inst.activeTurns === 0 && inst.getWsCount() === 0) {
+          await this.evict(uid, true)
+        } else if (inst.activeTurns === 0 && now >= wsGraceDeadline) {
           await this.evict(uid, true)
         } else {
-          anyActiveTurn = true
+          anyPending = true
         }
       }
-      if (!anyActiveTurn || Date.now() >= deadline) break
-      await new Promise((r) => setTimeout(r, 500))
+      if (!anyPending || Date.now() >= deadline) break
+      await new Promise((r) => setTimeout(r, 150))
     }
 
     // Flush & dispose any remaining hosts after deadline

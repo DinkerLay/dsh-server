@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { logWarn, verifyServiceAuthHeaders, type ClusterNodeReporter } from '@dsh-server/cluster-core'
 import type { ClusterNodeStatus } from '@dsh-server/storage-pg'
-import { sendJson } from './http-helpers.js'
+import { readJsonBody, sendJson } from './http-helpers.js'
 import type { UserHostManager } from './user-host-manager.js'
 
 export interface InternalRoutesDeps {
@@ -20,6 +20,8 @@ export interface InternalRoutesDeps {
  * - `GET /internal/status`
  * - `POST /internal/drain`
  * - `POST /internal/resume`
+ * - `POST /internal/boot-limit`
+ * - `POST /internal/rebalance-idle`
  * - `POST /internal/users/:uid/evict`
  */
 export async function handleInternalRoutes(
@@ -45,6 +47,7 @@ export async function handleInternalRoutes(
       activeUsers: stats.activeUsers,
       activeWs: stats.activeWs,
       activeAgents: stats.activeAgents,
+      maxConcurrentBoots: stats.maxConcurrentBoots,
       uptimeSec: Math.round(process.uptime()),
     })
     return true
@@ -93,6 +96,29 @@ export async function handleInternalRoutes(
       ?.pushHeartbeat()
       .catch((err) => logWarn('worker', 'pushHeartbeat failed during /internal/resume', err))
     sendJson(res, 200, { ok: true, nodeId: deps.nodeId, status: deps.getNodeStatus() })
+    return true
+  }
+
+  if (pathname === '/internal/boot-limit' && method === 'POST') {
+    const body = await readJsonBody<{ maxConcurrentBoots?: number }>(req)
+    const updated = deps.userHostManager.setMaxConcurrentBoots(Number(body.maxConcurrentBoots ?? 0))
+    void deps
+      .getReporter()
+      ?.pushHeartbeat()
+      .catch((err) => logWarn('worker', 'pushHeartbeat failed during /internal/boot-limit', err))
+    sendJson(res, 200, { ok: true, nodeId: deps.nodeId, maxConcurrentBoots: updated })
+    return true
+  }
+
+  if (pathname === '/internal/rebalance-idle' && method === 'POST') {
+    const body = await readJsonBody<{ maxUsers?: number; reason?: string }>(req)
+    const maxUsers = Math.max(0, Math.min(50, Math.floor(Number(body.maxUsers ?? 2))))
+    const evictedUserIds = await deps.userHostManager.softRebalanceIdle(maxUsers, body.reason ?? 'internal_http')
+    void deps
+      .getReporter()
+      ?.pushHeartbeat()
+      .catch((err) => logWarn('worker', 'pushHeartbeat failed during /internal/rebalance-idle', err))
+    sendJson(res, 200, { ok: true, nodeId: deps.nodeId, evictedUserIds })
     return true
   }
 

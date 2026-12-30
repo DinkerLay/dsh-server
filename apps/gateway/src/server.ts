@@ -18,10 +18,16 @@ import { createPgPool, DshServerStore, sha256Hex, type ClusterNodeStatus, type U
 
 const COOKIE_NAME = 'dsh_session'
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
+    ...(extraHeaders ?? {}),
   })
   res.end(JSON.stringify(body))
 }
@@ -86,11 +92,17 @@ export interface GatewayServerOptions {
   maxWsConnections?: number
   maxWsPerUser?: number
   maxBodyBytes?: number
+  loginBurstLimit?: number
+  loginBurstWindowMs?: number
+  overloadElP99Ms?: number
+  overloadMemPct?: number
+  overloadCpuPct?: number
 }
 
 const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 const SMALL_FAILOVER_BUFFER_BYTES = 1024 * 1024 // 1 MiB max buffer for pre-connect failover; larger bodies stream directly
 const PRE_CONNECT_ERROR_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH'])
+const LOAD_SHED_MUTATING_PATHS = new Set(['/api/session/create', '/api/session/prompt', '/api/session/sendMessage'])
 
 class PayloadTooLargeError extends Error {
   readonly code = 'PAYLOAD_TOO_LARGE'
@@ -106,8 +118,9 @@ class PayloadTooLargeError extends Error {
  * 1. Unified Cookie/Bearer authentication against PostgreSQL + HMAC internal trust headers
  * 2. Redis dynamic sticky routing (`userId -> Worker Node`) with atomic CAS failover
  * 3. Bounded body limits (`413`), O(1)-RAM request streaming, and strictly safe retry policy
- * 4. Zero-overhead raw TCP Upgrade tunneling for `/api/remote.mux` WebSockets
- * 5. Global WS connection governance & instant cross-node kick/reroute/revoke via Redis Pub/Sub
+ * 4. Login burst protection (`429 Retry-After: 2`) and global Worker overload load shedding (`503 Retry-After: 5`)
+ * 5. Zero-overhead raw TCP Upgrade tunneling for `/api/remote.mux` WebSockets
+ * 6. Global WS connection governance & instant cross-node kick/reroute/revoke via Redis Pub/Sub
  */
 export async function startGatewayServer(opts: GatewayServerOptions) {
   // Fail fast in production if internal HMAC secret is unconfigured
@@ -120,9 +133,60 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
   const maxWsConnections = opts.maxWsConnections ?? Number(process.env.DSH_GLOBAL_MAX_WS_CONNECTIONS ?? 300)
   const maxWsPerUser = opts.maxWsPerUser ?? Number(process.env.DSH_MAX_WS_PER_USER ?? 10)
   const maxBodyBytes = opts.maxBodyBytes ?? Number(process.env.DSH_GATEWAY_MAX_BODY_BYTES ?? 32 * 1024 * 1024)
+  const loginBurstLimit = Math.max(
+    1,
+    opts.loginBurstLimit ?? Number(process.env.DSH_GATEWAY_LOGIN_BURST_PER_5S ?? 25),
+  )
+  const loginBurstWindowMs = Math.max(1_000, opts.loginBurstWindowMs ?? 5_000)
+  const overloadElP99Ms = opts.overloadElP99Ms ?? Number(process.env.DSH_GATEWAY_OVERLOAD_EL_P99_MS ?? 250)
+  const overloadMemPct = opts.overloadMemPct ?? Number(process.env.DSH_GATEWAY_OVERLOAD_MEM_PCT ?? 92)
+  const overloadCpuPct = opts.overloadCpuPct ?? Number(process.env.DSH_GATEWAY_OVERLOAD_CPU_PCT ?? 95)
+
   let nodeStatus: ClusterNodeStatus = 'online'
   let totalRequests = 0
   let totalFailovers = 0
+  let totalLoadShed = 0
+  let totalLoginRateLimited = 0
+  const recentLoginTimestamps: number[] = []
+  let cachedWorkerOverload: { checkedAt: number; overloaded: boolean } = { checkedAt: 0, overloaded: false }
+
+  const admitLoginBurst = (): boolean => {
+    const now = Date.now()
+    const cutoff = now - loginBurstWindowMs
+    while (recentLoginTimestamps.length > 0 && recentLoginTimestamps[0]! < cutoff) {
+      recentLoginTimestamps.shift()
+    }
+    if (recentLoginTimestamps.length >= loginBurstLimit) {
+      totalLoginRateLimited++
+      return false
+    }
+    recentLoginTimestamps.push(now)
+    return true
+  }
+
+  const isClusterOverloaded = async (): Promise<boolean> => {
+    const now = Date.now()
+    if (now - cachedWorkerOverload.checkedAt < 1_000) {
+      return cachedWorkerOverload.overloaded
+    }
+    try {
+      const workers = await bus.listLiveNodes('worker')
+      const onlineShared = workers.filter((w) => w.status === 'online' && w.tier === 'shared')
+      const overloaded =
+        onlineShared.length > 0 &&
+        onlineShared.every(
+          (w) =>
+            w.eventLoopP99Ms >= overloadElP99Ms ||
+            w.memPct >= overloadMemPct ||
+            (w.cpuPct >= overloadCpuPct && w.eventLoopP99Ms >= 100),
+        )
+      cachedWorkerOverload = { checkedAt: now, overloaded }
+      return overloaded
+    } catch (err) {
+      logWarn('gateway', 'isClusterOverloaded probe failed; failing open', err)
+      return false
+    }
+  }
 
   const socketsByUser = new Map<string, Set<Duplex>>()
   const allSockets = new Set<Duplex>()
@@ -461,6 +525,8 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
             connectedUsers: socketsByUser.size,
             totalRequests,
             totalFailovers,
+            totalLoadShed,
+            totalLoginRateLimited,
             onlineWorkers: workers.filter((w) => w.status === 'online').length,
             totalWorkers: workers.length,
             onlineSandboxes: sandboxes.filter((s) => s.status === 'online').length,
@@ -482,6 +548,8 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
               connectedUsers: socketsByUser.size,
               totalRequests,
               totalFailovers,
+              totalLoadShed,
+              totalLoginRateLimited,
             })
             return
           }
@@ -513,6 +581,22 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
           return
         }
 
+        // Protect CPU-heavy scrypt login storms at Gateway edge (`429 Retry-After: 2`)
+        if (method === 'POST' && pathname === '/api/dsh-server/auth/login') {
+          if (!admitLoginBurst()) {
+            sendJson(
+              res,
+              429,
+              {
+                error: 'Too many concurrent login requests, please retry shortly',
+                code: 'GATEWAY_LOGIN_RATE_LIMITED',
+              },
+              { 'retry-after': '2' },
+            )
+            return
+          }
+        }
+
         // Authenticate user cookie/token at Gateway boundary
         const token = extractSessionToken(req, url)
         let user: UserRecord | null = null
@@ -524,6 +608,24 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
             user = verified.user
             authSessionId = verified.sessionId
             tokenHash = sha256Hex(token)
+          }
+        }
+
+        // Global overload load shedding (INV-5): ONLY shed non-admin session mutations when ALL
+        // online shared Workers are saturated; NEVER block /health, /ops, /logout, or admins!
+        if (method === 'POST' && LOAD_SHED_MUTATING_PATHS.has(pathname) && user && user.role !== 'admin') {
+          if (await isClusterOverloaded()) {
+            totalLoadShed++
+            sendJson(
+              res,
+              503,
+              {
+                error: 'Cluster workers are currently at capacity; please retry shortly',
+                code: 'CLUSTER_OVERLOADED',
+              },
+              { 'retry-after': '5' },
+            )
+            return
           }
         }
 
@@ -725,6 +827,8 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
       metadata: {
         totalRequests,
         totalFailovers,
+        totalLoadShed,
+        totalLoginRateLimited,
         maxWsConnections,
         maxWsPerUser,
       },

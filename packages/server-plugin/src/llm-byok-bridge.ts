@@ -650,6 +650,18 @@ export function installLlmByokBridge(
       }
 
       let nextAux = base.auxiliaryAutomatic
+      const benchMockUrl = (process.env.DSH_MOCK_LLM_URL ?? '').trim()
+      if (benchMockUrl) {
+        const oaiGroup = nextGroups.find((g) => g.id === 'openai-compatible' && g.models.length > 0)
+        if (oaiGroup) {
+          const desiredMockModel = (process.env.DSH_MOCK_LLM_MODEL ?? '').trim()
+          const matchedMock =
+            desiredMockModel && oaiGroup.models.some((m) => m.id === desiredMockModel)
+              ? desiredMockModel
+              : oaiGroup.models[0]!.id
+          nextAux = { provider: oaiGroup.id, model: matchedMock }
+        }
+      }
       if (
         nextAux &&
         !nextGroups.some((g) => g.id === nextAux!.provider && g.models.some((m) => m.id === nextAux!.model))

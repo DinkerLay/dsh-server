@@ -52,13 +52,38 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
   res.end(raw)
 }
 
+function readJsonBody<T>(req: http.IncomingMessage, maxBytes = 64 * 1024): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let total = 0
+    req.on('data', (c: Buffer) => {
+      total += c.length
+      if (total > maxBytes) {
+        req.destroy()
+        reject(new Error('Body too large'))
+        return
+      }
+      chunks.push(c)
+    })
+    req.on('end', () => {
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8').trim()
+        resolve((raw ? JSON.parse(raw) : {}) as T)
+      } catch {
+        reject(new Error('Invalid JSON'))
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
 export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions) {
   getInternalSecret()
   const bwrapScript = opts.bwrapScript ?? DEFAULT_BWRAP_SCRIPT
   const bwrapOk = isBwrapAvailable()
-  const maxConcurrentGlobal = opts.maxConcurrentGlobal ?? Number(process.env.DSH_SANDBOX_MAX_CONCURRENT_EXEC ?? 8)
-  const maxConcurrentPerUser = opts.maxConcurrentPerUser ?? Number(process.env.DSH_SANDBOX_MAX_CONCURRENT_PER_USER ?? 4)
-  const maxQueued = opts.maxQueued ?? Number(process.env.DSH_SANDBOX_MAX_QUEUED ?? 64)
+  const initialGlobal = opts.maxConcurrentGlobal ?? Number(process.env.DSH_SANDBOX_MAX_CONCURRENT_EXEC ?? 8)
+  const initialPerUser = opts.maxConcurrentPerUser ?? Number(process.env.DSH_SANDBOX_MAX_CONCURRENT_PER_USER ?? 4)
+  const initialQueued = opts.maxQueued ?? Number(process.env.DSH_SANDBOX_MAX_QUEUED ?? 64)
 
   const pool = opts.databaseUrl ? createPgPool({ connectionString: opts.databaseUrl, max: 6 }) : null
   const bus = opts.redisUrl ? new RedisClusterBus(opts.redisUrl) : null
@@ -66,12 +91,43 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
   let nodeStatus: ClusterNodeStatus = 'online'
   const active = new Map<string, ActiveExecution>()
   const recent: LiveSandboxExecRecord[] = []
+  const queueWaitSamples: number[] = []
   const execQueue = new SandboxExecutionQueue({
-    maxConcurrentGlobal,
-    maxConcurrentPerUser,
-    maxQueuedGlobal: maxQueued,
+    maxConcurrentGlobal: initialGlobal,
+    maxConcurrentPerUser: initialPerUser,
+    maxQueuedGlobal: initialQueued,
     queueTimeoutMs: 30_000,
   })
+
+  const recordQueueWait = (waitMs: number): void => {
+    queueWaitSamples.push(Math.max(0, Math.round(waitMs)))
+    if (queueWaitSamples.length > 100) queueWaitSamples.shift()
+  }
+
+  const getQueueWaitP95Ms = (): number => {
+    if (queueWaitSamples.length === 0) return 0
+    const sorted = [...queueWaitSamples].sort((a, b) => a - b)
+    const idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))
+    return sorted[idx] ?? 0
+  }
+
+  const applyDynamicLimits = (patch: {
+    maxConcurrentGlobal?: number
+    maxConcurrentPerUser?: number
+    reason?: string
+  }) => {
+    const updated = execQueue.updateLimits({
+      maxConcurrentGlobal: patch.maxConcurrentGlobal,
+      maxConcurrentPerUser: patch.maxConcurrentPerUser,
+    })
+    console.log(
+      `[sandbox-runner] ${opts.nodeId} updated limits -> global=${updated.maxConcurrentGlobal} perUser=${updated.maxConcurrentPerUser} (reason=${patch.reason ?? 'unspecified'})`,
+    )
+    void reporter
+      .pushHeartbeat()
+      .catch((err) => logWarn('sandbox-runner', 'pushHeartbeat failed after updateLimits', err))
+    return updated
+  }
 
   const recordRecent = (rec: LiveSandboxExecRecord) => {
     recent.unshift({ ...rec })
@@ -131,64 +187,86 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
   }
 
   const server = http.createServer((req, res) => {
-    const url = new URL(req.url ?? '/', 'http://localhost')
+    void (async () => {
+      try {
+        const url = new URL(req.url ?? '/', 'http://localhost')
 
-    if (url.pathname === '/health' && req.method === 'GET') {
-      const qSnap = execQueue.getSnapshot()
-      sendJson(res, 200, {
-        ok: true,
-        nodeId: opts.nodeId,
-        nodeRole: 'sandbox',
-        status: nodeStatus,
-        bwrapAvailable: bwrapOk,
-        running: qSnap.running,
-        queued: qSnap.queued,
-        limits: { maxConcurrentGlobal, maxConcurrentPerUser, maxQueued },
-        uptimeSec: Math.round(process.uptime()),
-      })
-      return
-    }
+        if (url.pathname === '/health' && req.method === 'GET') {
+          const qSnap = execQueue.getSnapshot()
+          sendJson(res, 200, {
+            ok: true,
+            nodeId: opts.nodeId,
+            nodeRole: 'sandbox',
+            status: nodeStatus,
+            bwrapAvailable: bwrapOk,
+            running: qSnap.running,
+            queued: qSnap.queued,
+            queueWaitP95Ms: getQueueWaitP95Ms(),
+            limits: qSnap.limits,
+            uptimeSec: Math.round(process.uptime()),
+          })
+          return
+        }
 
-    if (!verifyServiceAuthHeaders(req.headers)) {
-      sendJson(res, 401, { error: 'Unauthorized internal sandbox request' })
-      return
-    }
+        if (!verifyServiceAuthHeaders(req.headers)) {
+          sendJson(res, 401, { error: 'Unauthorized internal sandbox request' })
+          return
+        }
 
-    if (url.pathname === '/internal/sandboxes' && req.method === 'GET') {
-      const qSnap = execQueue.getSnapshot()
-      sendJson(res, 200, {
-        nodeId: opts.nodeId,
-        status: nodeStatus,
-        running: [...active.values()].map((a) => a.record),
-        recent: recent.slice(0, 40),
-        queued: qSnap.queued,
-      })
-      return
-    }
+        if (url.pathname === '/internal/sandboxes' && req.method === 'GET') {
+          const qSnap = execQueue.getSnapshot()
+          sendJson(res, 200, {
+            nodeId: opts.nodeId,
+            status: nodeStatus,
+            running: [...active.values()].map((a) => a.record),
+            recent: recent.slice(0, 40),
+            queued: qSnap.queued,
+            queueWaitP95Ms: getQueueWaitP95Ms(),
+            limits: qSnap.limits,
+          })
+          return
+        }
 
-    const killMatch = /^\/internal\/sandboxes\/([^/]+)\/kill$/.exec(url.pathname)
-    if (killMatch && req.method === 'POST') {
-      const execId = decodeURIComponent(killMatch[1]!)
-      const ok = killExecution(execId)
-      sendJson(res, ok ? 200 : 404, { ok, execId })
-      return
-    }
+        if (url.pathname === '/internal/limits' && req.method === 'POST') {
+          const body = await readJsonBody<{
+            maxConcurrentGlobal?: number
+            maxConcurrentPerUser?: number
+            reason?: string
+          }>(req)
+          const updated = applyDynamicLimits(body)
+          sendJson(res, 200, { ok: true, nodeId: opts.nodeId, limits: updated })
+          return
+        }
 
-    if (url.pathname === '/internal/drain' && req.method === 'POST') {
-      nodeStatus = 'draining'
-      void reporter.pushHeartbeat()
-      sendJson(res, 200, { ok: true, nodeId: opts.nodeId, status: nodeStatus })
-      return
-    }
+        const killMatch = /^\/internal\/sandboxes\/([^/]+)\/kill$/.exec(url.pathname)
+        if (killMatch && req.method === 'POST') {
+          const execId = decodeURIComponent(killMatch[1]!)
+          const ok = killExecution(execId)
+          sendJson(res, ok ? 200 : 404, { ok, execId })
+          return
+        }
 
-    if (url.pathname === '/internal/resume' && req.method === 'POST') {
-      nodeStatus = 'online'
-      void reporter.pushHeartbeat()
-      sendJson(res, 200, { ok: true, nodeId: opts.nodeId, status: nodeStatus })
-      return
-    }
+        if (url.pathname === '/internal/drain' && req.method === 'POST') {
+          nodeStatus = 'draining'
+          void reporter.pushHeartbeat()
+          sendJson(res, 200, { ok: true, nodeId: opts.nodeId, status: nodeStatus })
+          return
+        }
 
-    sendJson(res, 404, { error: 'Not found' })
+        if (url.pathname === '/internal/resume' && req.method === 'POST') {
+          nodeStatus = 'online'
+          void reporter.pushHeartbeat()
+          sendJson(res, 200, { ok: true, nodeId: opts.nodeId, status: nodeStatus })
+          return
+        }
+
+        sendJson(res, 404, { error: 'Not found' })
+      } catch (err) {
+        if (!res.headersSent) {
+          sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) })
+        }
+      }
+    })()
   })
 
   server.on('upgrade', (req, socket, head) => {
@@ -309,9 +387,12 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
 
     void (async () => {
       let releaseSlot: (() => void) | null = null
+      const enqueuedAt = Date.now()
       try {
         releaseSlot = await execQueue.acquire(spec.userId, false, abortCtrl.signal)
+        recordQueueWait(Date.now() - enqueuedAt)
       } catch (err) {
+        recordQueueWait(Date.now() - enqueuedAt)
         record.status = 'failed'
         record.updatedAt = new Date().toISOString()
         syncExecToRedis(record, 60)
@@ -510,8 +591,10 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
         activeUsers: Object.keys(qSnap.perUserRunning).length,
         metadata: {
           bwrapAvailable: bwrapOk,
-          maxConcurrentGlobal,
-          maxConcurrentPerUser,
+          limits: qSnap.limits,
+          maxConcurrentGlobal: qSnap.limits.maxConcurrentGlobal,
+          maxConcurrentPerUser: qSnap.limits.maxConcurrentPerUser,
+          queueWaitP95Ms: getQueueWaitP95Ms(),
         },
       }
     },
@@ -527,6 +610,12 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
       } else if (ev.type === 'resume_node' && ev.nodeId === opts.nodeId) {
         nodeStatus = 'online'
         void reporter.pushHeartbeat()
+      } else if (ev.type === 'set_sandbox_limits' && (!ev.sandboxNodeId || ev.sandboxNodeId === opts.nodeId)) {
+        applyDynamicLimits({
+          maxConcurrentGlobal: ev.maxConcurrentGlobal,
+          maxConcurrentPerUser: ev.maxConcurrentPerUser,
+          reason: ev.reason,
+        })
       }
     })
   }

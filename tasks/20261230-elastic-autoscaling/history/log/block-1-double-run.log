@@ -1,0 +1,134 @@
+=== BLOCK 1 PRE-CHANGE (BASELINE 82cc474) FAIL-FIRST RUN ===
+Wed Dec 30 05:37:40 PM UTC 2026
+82cc474
+npm notice run dsh-server-root@2.0.0 npx
+npm notice run 'vitest' run tests/elastic-dataplane.test.ts
+
+ RUN  v3.2.7 /home/antigravity/DinkerLay/dsh-server
+
+ ❯ tests/elastic-dataplane.test.ts (4 tests | 4 failed) 1122ms
+   × Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 1. Sandbox Runner hot-updates limits via POST /internal/limits and Redis set_sandbox_limits, reporting queueWaitP95Ms 133ms
+     → expected 404 to be 200 // Object.is equality
+   × Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 2. Worker UserHostManager supports dynamic boot limit, INV-1 softRebalanceIdle (never evicts activeTurns>0), and two-phase drainAll + internal routes 5ms
+     → expected 'undefined' to be 'function' // Object.is equality
+   × Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 3. Gateway enforces login burst 429 Retry-After: 2 and global worker overload 503 Retry-After: 5 without blocking /health, /logout, or admins 107ms
+     → expected 200 to be 429 // Object.is equality
+   × Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 4. Bench Mode (DSH_MOCK_LLM_URL) routes modelController.catalog().auxiliaryAutomatic to Mock LLM with zero deepseek-flash leak (INV-6) 570ms
+     → expected { provider: 'deepseek-official', …(1) } to deeply equal { provider: 'openai-compatible', …(1) }
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 4 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  tests/elastic-dataplane.test.ts > Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 1. Sandbox Runner hot-updates limits via POST /internal/limits and Redis set_sandbox_limits, reporting queueWaitP95Ms
+AssertionError: expected 404 to be 200 // Object.is equality
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[32m- 200[39m
+[31m+ 404[39m
+
+ ❯ tests/elastic-dataplane.test.ts:131:26
+    129|         body: JSON.stringify({ maxConcurrentGlobal: 6, maxConcurrentPe…
+    130|       })
+    131|       expect(upd.status).toBe(200)
+       |                          ^
+    132|       const updJson = (await upd.json()) as {
+    133|         ok: boolean
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/4]⎯
+
+ FAIL  tests/elastic-dataplane.test.ts > Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 2. Worker UserHostManager supports dynamic boot limit, INV-1 softRebalanceIdle (never evicts activeTurns>0), and two-phase drainAll + internal routes
+AssertionError: expected 'undefined' to be 'function' // Object.is equality
+
+Expected: [32m"[7mf[27mun[7mction[27m"[39m
+Received: [31m"un[7mdefined[27m"[39m
+
+ ❯ tests/elastic-dataplane.test.ts:226:100
+    224|     try {
+    225|       // Dynamic boot limit contract
+    226|       expect(typeof (mgr as unknown as { setMaxConcurrentBoots?: unkno…
+       |                                                                                                    ^
+    227|       expect(typeof (mgr as unknown as { softRebalanceIdle?: unknown }…
+    228| 
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/4]⎯
+
+ FAIL  tests/elastic-dataplane.test.ts > Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 3. Gateway enforces login burst 429 Retry-After: 2 and global worker overload 503 Retry-After: 5 without blocking /health, /logout, or admins
+AssertionError: expected 200 to be 429 // Object.is equality
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[32m- 429[39m
+[31m+ 200[39m
+
+ ❯ tests/elastic-dataplane.test.ts:403:29
+    401|       expect(login1.status).toBe(200)
+    402|       expect(login2.status).toBe(200)
+    403|       expect(login3.status).toBe(429)
+       |                             ^
+    404|       expect(login3.headers.get('retry-after')).toBe('2')
+    405|       const login3Json = (await login3.json()) as { code?: string }
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/4]⎯
+
+ FAIL  tests/elastic-dataplane.test.ts > Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 4. Bench Mode (DSH_MOCK_LLM_URL) routes modelController.catalog().auxiliaryAutomatic to Mock LLM with zero deepseek-flash leak (INV-6)
+AssertionError: expected { provider: 'deepseek-official', …(1) } to deeply equal { provider: 'openai-compatible', …(1) }
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[2m  {[22m
+[32m-   "model": "tbench-replay-v1",[39m
+[32m-   "provider": "openai-compatible",[39m
+[31m+   "model": "deepseek-flash",[39m
+[31m+   "provider": "deepseek-official",[39m
+[2m  }[22m
+
+ ❯ tests/elastic-dataplane.test.ts:556:47
+    554|         () => mc.catalog(),
+    555|       )
+    556|       expect(benchCatalog.auxiliaryAutomatic).toEqual({
+       |                                               ^
+    557|         provider: 'openai-compatible',
+    558|         model: 'tbench-replay-v1',
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[4/4]⎯
+
+
+ Test Files  1 failed (1)
+      Tests  4 failed (4)
+   Start at  17:37:41
+   Duration  3.37s (transform 1.05s, setup 0ms, collect 1.57s, tests 1.12s, environment 0ms, prepare 153ms)
+
+
+=== BLOCK 1 POST-CHANGE PASS RUN ===
+Wed Dec 30 05:40:37 PM UTC 2026
+npm notice run dsh-server-root@2.0.0 npx
+npm notice run 'vitest' run tests/elastic-dataplane.test.ts tests/elastic-contracts.test.ts
+
+ RUN  v3.2.7 /home/antigravity/DinkerLay/dsh-server
+
+ ✓ tests/elastic-contracts.test.ts (3 tests) 328ms
+stdout | tests/elastic-dataplane.test.ts > Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 1. Sandbox Runner hot-updates limits via POST /internal/limits and Redis set_sandbox_limits, reporting queueWaitP95Ms
+[sandbox-runner] sbx-b1-f2bf31 updated limits -> global=6 perUser=3 (reason=test_http_scale)
+
+stdout | tests/elastic-dataplane.test.ts > Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 1. Sandbox Runner hot-updates limits via POST /internal/limits and Redis set_sandbox_limits, reporting queueWaitP95Ms
+[sandbox-runner] sbx-b1-f2bf31 updated limits -> global=10 perUser=4 (reason=worker_idle_yield)
+
+stdout | tests/elastic-dataplane.test.ts > Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 2. Worker UserHostManager supports dynamic boot limit, INV-1 softRebalanceIdle (never evicts activeTurns>0), and two-phase drainAll + internal routes
+[user-host-manager] worker-b1-test softRebalanceIdle evicted=2 users (reason=scale_out_rebalance)
+
+stdout | tests/elastic-dataplane.test.ts > Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 2. Worker UserHostManager supports dynamic boot limit, INV-1 softRebalanceIdle (never evicts activeTurns>0), and two-phase drainAll + internal routes
+[user-host-manager] worker-b1-test softRebalanceIdle evicted=1 users (reason=http_test)
+
+ ✓ tests/elastic-dataplane.test.ts (4 tests) 2845ms
+   ✓ Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 2. Worker UserHostManager supports dynamic boot limit, INV-1 softRebalanceIdle (never evicts activeTurns>0), and two-phase drainAll + internal routes  486ms
+   ✓ Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 3. Gateway enforces login burst 429 Retry-After: 2 and global worker overload 503 Retry-After: 5 without blocking /health, /logout, or admins  1267ms
+   ✓ Block 1 Data-Plane Dynamic Controls (Sandbox, Worker, Gateway, Bench Aux Isolation) > 4. Bench Mode (DSH_MOCK_LLM_URL) routes modelController.catalog().auxiliaryAutomatic to Mock LLM with zero deepseek-flash leak (INV-6)  518ms
+
+ Test Files  2 passed (2)
+      Tests  7 passed (7)
+   Start at  17:40:38
+   Duration  5.48s (transform 1.38s, setup 0ms, collect 2.77s, tests 3.17s, environment 1ms, prepare 454ms)
+
