@@ -224,6 +224,9 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
     }
 
     if (
+      !spec ||
+      typeof spec !== 'object' ||
+      Array.isArray(spec) ||
       typeof spec.userId !== 'string' ||
       !SAFE_USER_ID_RE.test(spec.userId) ||
       !Array.isArray(spec.argv) ||
