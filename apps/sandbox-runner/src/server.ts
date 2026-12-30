@@ -199,7 +199,9 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
     return true
   }
 
-  const server = http.createServer((req, res) => {
+  // Support large confined bash scripts / heredocs (e.g. 20–100 KB EvalPlus / pytest payloads)
+  // serialized inside `x-dsh-sandbox-spec` without triggering Node's 16 KB default HTTP 431 limit.
+  const server = http.createServer({ maxHeaderSize: 512 * 1024 }, (req, res) => {
     void (async () => {
       try {
         const url = new URL(req.url ?? '/', 'http://localhost')
