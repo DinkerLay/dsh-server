@@ -260,7 +260,7 @@ export class PgSessionLogStore {
                    lease_expires_at = NOW() + ($3::bigint * INTERVAL '1 millisecond'),
                    updated_at = NOW()
                WHERE session_id = $1
-                 AND (owner_node_id IS NULL OR lease_expires_at IS NULL OR lease_expires_at < NOW())
+                 AND (owner_node_id IS NULL OR owner_node_id = $2 OR lease_expires_at IS NULL OR lease_expires_at < NOW())
                RETURNING owner_fence::text`
         params = [sessionId, this.nodeId, this.leaseMs]
       }

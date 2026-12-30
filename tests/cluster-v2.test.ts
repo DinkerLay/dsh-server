@@ -324,6 +324,29 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
       expect(concurrentResults.filter((r) => r.status === 'rejected')).toHaveLength(1)
       await storeW1.releaseWriter('sess-fence-race')
 
+      // 2c. Same-nodeId Worker crash-restart MUST recover immediately (0ms, no 90s self-lockout!)
+      //     while bumping owner_fence so any zombie handle from the crashed process fails cleanly!
+      const crashStoreBefore = new PgSessionLogStore(pool, { nodeId: 'worker-crash-1' })
+      const crashCreated = await crashStoreBefore.createSession(
+        { id: 'sess-crash-restart', version: 4, cwd: '/ws/alice', createdAt: Date.now() },
+        { userId: uAlice.id },
+      )
+      expect(crashCreated.ownerFence).toBe(1)
+      // Simulate SIGKILL/OOM restart with SAME static DSH_NODE_ID='worker-crash-1' while Redis reports online
+      const ctxCrashAfter = new CordisContext()
+      const svcCrashAfter = new TenantPgSessionPersistenceService(ctxCrashAfter, pool, uAlice.id, 'worker-crash-1', {
+        isNodeAlive: async () => true,
+      })
+      const sidCrash = 'sess-crash-restart' as Parameters<TenantPgSessionPersistenceService['open']>[0]
+      const recoveredHandle = await svcCrashAfter.open(sidCrash, 'write')
+      expect(svcCrashAfter.logStore.getHeldFence('sess-crash-restart')).toBe(2)
+      // Old crashed process fence=1 MUST be rejected on renewLeases()!
+      const staleCrashRenew = await crashStoreBefore.renewLeases()
+      expect(staleCrashRenew.renewed).toBe(0)
+      expect(staleCrashRenew.lostSessionIds).toContain('sess-crash-restart')
+      await recoveredHandle.close()
+      await ctxCrashAfter.fiber.dispose()
+
       // 3. Non-force acquire by Worker-2 while Worker-1 lease is active MUST fail!
       await expect(storeW2.acquireFence('sess-fence-1', { forceTakeover: false })).rejects.toMatchObject({
         code: 'SESSION_ALREADY_OWNED',
@@ -765,6 +788,42 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
       expect(b64Match?.[1]).toBeTruthy()
       const decodedCwd = Buffer.from(b64Match![1]!, 'base64').toString('utf8')
       expect(decodedCwd).toBe(evilDir)
+
+      // 4. P1-R2-2: NUL byte in spec.argv MUST return HTTP 400 immediately and leak ZERO concurrency slots!
+      const nulSpecB64 = Buffer.from(
+        JSON.stringify({
+          userId: uid,
+          mode: 'workspace-write',
+          workspaceRoot: wsDir,
+          cwd: wsDir,
+          argv: ['bash', '-c', 'echo hi\u0000bye'],
+        }),
+        'utf8',
+      ).toString('base64')
+      const nulAuth = buildServiceAuthHeaders()
+      const nulResp = await new Promise<string>((resolve) => {
+        const s = net.connect({ host: '127.0.0.1', port: sbxPort }, () => {
+          s.write(
+            `GET /internal/sandbox/stream HTTP/1.1\r\n` +
+              `Host: 127.0.0.1:${sbxPort}\r\n` +
+              `Connection: Upgrade\r\n` +
+              `Upgrade: dsh-sandbox\r\n` +
+              `X-Dsh-Sandbox-Spec: ${nulSpecB64}\r\n` +
+              `X-Dsh-Service-Ts: ${nulAuth['x-dsh-service-ts']}\r\n` +
+              `X-Dsh-Service-Sig: ${nulAuth['x-dsh-service-sig']}\r\n\r\n`,
+          )
+        })
+        let buf = ''
+        s.on('data', (d) => (buf += d.toString('utf8')))
+        s.on('end', () => resolve(buf))
+      })
+      expect(nulResp).toMatch(/^HTTP\/1\.1 400 /)
+      const sbxHealthAfterNul = (await (await fetch(`http://127.0.0.1:${sbxPort}/health`)).json()) as {
+        running: number
+        queued: number
+      }
+      expect(sbxHealthAfterNul.running).toBe(0)
+      expect(sbxHealthAfterNul.queued).toBe(0)
     } finally {
       captureServer.close()
       await sbx.close().catch(() => {})

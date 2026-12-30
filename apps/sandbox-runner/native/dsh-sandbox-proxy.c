@@ -160,10 +160,6 @@ static int ensure_capacity(unsigned char **buf, size_t *cap, size_t need) {
   return 0;
 }
 
-#include <sys/types.h>
-#include <fcntl.h>
-#include <errno.h>
-
 static int has_crlf_or_ctl(const char *s) {
   if (!s) return 1;
   for (const unsigned char *p = (const unsigned char *)s; *p; p++) {

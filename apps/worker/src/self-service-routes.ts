@@ -570,7 +570,7 @@ export async function handleSelfServiceRoutes(
           | undefined
         if (body.sourceCode !== undefined) {
           const src = String(body.sourceCode)
-          if (src.length > 256 * 1024) {
+          if (Buffer.byteLength(src, 'utf8') > 256 * 1024) {
             sendJson(res, 400, { error: '插件源码大小不能超过 256 KB' })
             return true
           }

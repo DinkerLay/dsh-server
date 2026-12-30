@@ -227,7 +227,8 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
       typeof spec.userId !== 'string' ||
       !SAFE_USER_ID_RE.test(spec.userId) ||
       !Array.isArray(spec.argv) ||
-      spec.argv.length === 0
+      spec.argv.length === 0 ||
+      !spec.argv.every((arg) => typeof arg === 'string' && !arg.includes('\0'))
     ) {
       socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
       return
@@ -318,169 +319,173 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
         return
       }
 
-      if (clientClosed || socket.destroyed || socket.readableEnded) {
-        releaseSlot()
-        record.status = 'failed'
-        record.updatedAt = new Date().toISOString()
-        syncExecToRedis(record, 60)
-        recordRecent(record)
-        return
-      }
-
-      // Ensure per-user workspace directory exists and strictly jail cwd (symlink-safe) inside it
       try {
-        await fs.mkdir(expectedUserWs, { recursive: true, mode: 0o750 })
-      } catch (err) {
-        releaseSlot()
-        record.status = 'failed'
-        record.updatedAt = new Date().toISOString()
-        syncExecToRedis(record, 60)
-        recordRecent(record)
-        safeWrite(socket, encodeFrame(FrameType.ERROR, err instanceof Error ? err.message : String(err)))
-        safeWrite(socket, encodeFrame(FrameType.EXIT, JSON.stringify({ code: 126, signal: null })))
-        safeEnd(socket)
-        return
-      }
-
-      if (clientClosed || socket.destroyed || socket.readableEnded) {
-        releaseSlot()
-        record.status = 'failed'
-        record.updatedAt = new Date().toISOString()
-        syncExecToRedis(record, 60)
-        recordRecent(record)
-        return
-      }
-
-      let headerCwd = ''
-      const rawCwdB64 = req.headers['x-dsh-sandbox-cwd-b64']
-      if (typeof rawCwdB64 === 'string' && rawCwdB64.trim()) {
-        try {
-          headerCwd = Buffer.from(rawCwdB64.trim(), 'base64').toString('utf8')
-        } catch {
-          headerCwd = ''
-        }
-      } else if (typeof req.headers['x-dsh-sandbox-cwd'] === 'string') {
-        const candidate = req.headers['x-dsh-sandbox-cwd'].trim()
-        if (!/[\r\n\0]/.test(candidate)) headerCwd = candidate
-      }
-
-      let safeCwd = expectedUserWs
-      const candidateCwd = headerCwd || spec.cwd || expectedUserWs
-      try {
-        safeCwd = assertPathInsideRoot(candidateCwd, expectedUserWs)
-      } catch {
-        safeCwd = expectedUserWs
-      }
-      record.cwd = safeCwd
-
-      const bwrapArgs: string[] = []
-      if (record.mode === 'workspace-write') {
-        bwrapArgs.push('--bind', expectedUserWs, expectedUserWs)
-      }
-      bwrapArgs.push('--', ...spec.argv)
-
-      const child = spawn(bwrapScript, bwrapArgs, {
-        cwd: safeCwd,
-        detached: true,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        env: {
-          PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
-          DSH_HOME: path.resolve(opts.dshHome),
-          DSH_USERS_ROOT: usersRootCanon,
-          DSH_SANDBOX_ALLOW_NETWORK: spec.allowNetwork ? 'true' : 'false',
-          DSH_SANDBOX_MAX_CPU_SEC: process.env.DSH_SANDBOX_MAX_CPU_SEC ?? '120',
-          DSH_SANDBOX_MAX_PROCS: process.env.DSH_SANDBOX_MAX_PROCS ?? '64',
-          DSH_SANDBOX_MAX_FILE_BYTES: process.env.DSH_SANDBOX_MAX_FILE_BYTES ?? '268435456',
-          DSH_SANDBOX_NODE_MAX_OLD_SPACE_MB: process.env.DSH_SANDBOX_NODE_MAX_OLD_SPACE_MB ?? '512',
-        },
-      })
-      spawnedChild = child
-
-      record.pid = child.pid
-      record.status = 'running'
-      record.updatedAt = new Date().toISOString()
-
-      const entry: ActiveExecution = { record, child, socket, killed: false }
-      active.set(execId, entry)
-      syncExecToRedis(record, 300)
-
-      if (clientClosed || socket.destroyed) {
-        terminateChild()
-      }
-
-      // Keep Redis TTL alive for long-lived persistent bash shells
-      const keepAlive = setInterval(() => {
-        if (active.has(execId)) {
+        if (clientClosed || socket.destroyed || socket.readableEnded) {
+          releaseSlot()
+          releaseSlot = null
+          record.status = 'failed'
           record.updatedAt = new Date().toISOString()
-          record.durationMs = Date.now() - new Date(record.startedAt).getTime()
-          syncExecToRedis(record, 300)
+          syncExecToRedis(record, 60)
+          recordRecent(record)
+          return
         }
-      }, 15_000)
-      keepAlive.unref()
 
-      const decoder = new FrameDecoder()
-      const handleFrame = (type: number, payload: Buffer) => {
-        if (type === FrameType.STDIN && child.stdin && !child.stdin.destroyed) {
-          child.stdin.write(payload)
-        } else if (type === FrameType.STDIN_EOF && child.stdin && !child.stdin.destroyed) {
-          child.stdin.end()
-        } else if (type === FrameType.SIGNAL && child.pid) {
-          const sig = (payload.toString('utf8') || 'SIGTERM') as NodeJS.Signals
+        // Ensure per-user workspace directory exists and strictly jail cwd (symlink-safe) inside it
+        await fs.mkdir(expectedUserWs, { recursive: true, mode: 0o750 })
+
+        if (clientClosed || socket.destroyed || socket.readableEnded) {
+          releaseSlot()
+          releaseSlot = null
+          record.status = 'failed'
+          record.updatedAt = new Date().toISOString()
+          syncExecToRedis(record, 60)
+          recordRecent(record)
+          return
+        }
+
+        let headerCwd = ''
+        const rawCwdB64 = req.headers['x-dsh-sandbox-cwd-b64']
+        if (typeof rawCwdB64 === 'string' && rawCwdB64.trim()) {
           try {
-            process.kill(-child.pid, sig)
+            headerCwd = Buffer.from(rawCwdB64.trim(), 'base64').toString('utf8')
           } catch {
+            headerCwd = ''
+          }
+        } else if (typeof req.headers['x-dsh-sandbox-cwd'] === 'string') {
+          const candidate = req.headers['x-dsh-sandbox-cwd'].trim()
+          if (!/[\r\n\0]/.test(candidate)) headerCwd = candidate
+        }
+
+        let safeCwd = expectedUserWs
+        const candidateCwd = headerCwd || spec.cwd || expectedUserWs
+        try {
+          safeCwd = assertPathInsideRoot(candidateCwd, expectedUserWs)
+        } catch {
+          safeCwd = expectedUserWs
+        }
+        record.cwd = safeCwd
+
+        const bwrapArgs: string[] = []
+        if (record.mode === 'workspace-write') {
+          bwrapArgs.push('--bind', expectedUserWs, expectedUserWs)
+        }
+        bwrapArgs.push('--', ...spec.argv)
+
+        const child = spawn(bwrapScript, bwrapArgs, {
+          cwd: safeCwd,
+          detached: true,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          env: {
+            PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
+            DSH_HOME: path.resolve(opts.dshHome),
+            DSH_USERS_ROOT: usersRootCanon,
+            DSH_SANDBOX_ALLOW_NETWORK: spec.allowNetwork ? 'true' : 'false',
+            DSH_SANDBOX_MAX_CPU_SEC: process.env.DSH_SANDBOX_MAX_CPU_SEC ?? '120',
+            DSH_SANDBOX_MAX_PROCS: process.env.DSH_SANDBOX_MAX_PROCS ?? '64',
+            DSH_SANDBOX_MAX_FILE_BYTES: process.env.DSH_SANDBOX_MAX_FILE_BYTES ?? '268435456',
+            DSH_SANDBOX_NODE_MAX_OLD_SPACE_MB: process.env.DSH_SANDBOX_NODE_MAX_OLD_SPACE_MB ?? '512',
+          },
+        })
+        spawnedChild = child
+
+        record.pid = child.pid
+        record.status = 'running'
+        record.updatedAt = new Date().toISOString()
+
+        const entry: ActiveExecution = { record, child, socket, killed: false }
+        active.set(execId, entry)
+        syncExecToRedis(record, 300)
+
+        if (clientClosed || socket.destroyed) {
+          terminateChild()
+        }
+
+        // Keep Redis TTL alive for long-lived persistent bash shells
+        const keepAlive = setInterval(() => {
+          if (active.has(execId)) {
+            record.updatedAt = new Date().toISOString()
+            record.durationMs = Date.now() - new Date(record.startedAt).getTime()
+            syncExecToRedis(record, 300)
+          }
+        }, 15_000)
+        keepAlive.unref()
+
+        const decoder = new FrameDecoder()
+        const handleFrame = (type: number, payload: Buffer) => {
+          if (type === FrameType.STDIN && child.stdin && !child.stdin.destroyed) {
+            child.stdin.write(payload)
+          } else if (type === FrameType.STDIN_EOF && child.stdin && !child.stdin.destroyed) {
+            child.stdin.end()
+          } else if (type === FrameType.SIGNAL && child.pid) {
+            const sig = (payload.toString('utf8') || 'SIGTERM') as NodeJS.Signals
             try {
-              child.kill(sig)
+              process.kill(-child.pid, sig)
             } catch {
-              // already exited
+              try {
+                child.kill(sig)
+              } catch {
+                // already exited
+              }
             }
           }
         }
-      }
 
-      frameDispatcher = (chunk: Buffer) => {
-        try {
-          decoder.push(chunk, handleFrame)
-        } catch {
-          killExecution(execId)
+        frameDispatcher = (chunk: Buffer) => {
+          try {
+            decoder.push(chunk, handleFrame)
+          } catch {
+            killExecution(execId)
+          }
         }
-      }
-      for (const buffered of earlyChunks) {
-        frameDispatcher(buffered)
-      }
-      earlyChunks.length = 0
+        for (const buffered of earlyChunks) {
+          frameDispatcher(buffered)
+        }
+        earlyChunks.length = 0
 
-      child.stdout?.on('data', (chunk: Buffer) => {
-        safeWrite(socket, encodeFrame(FrameType.STDOUT, chunk))
-      })
-      child.stderr?.on('data', (chunk: Buffer) => {
-        safeWrite(socket, encodeFrame(FrameType.STDERR, chunk))
-      })
+        child.stdout?.on('data', (chunk: Buffer) => {
+          safeWrite(socket, encodeFrame(FrameType.STDOUT, chunk))
+        })
+        child.stderr?.on('data', (chunk: Buffer) => {
+          safeWrite(socket, encodeFrame(FrameType.STDERR, chunk))
+        })
 
-      const finish = (code: number | null, signal: NodeJS.Signals | null, errMsg?: string) => {
-        clearInterval(keepAlive)
-        if (!active.delete(execId)) return
+        const finish = (code: number | null, signal: NodeJS.Signals | null, errMsg?: string) => {
+          clearInterval(keepAlive)
+          if (!active.delete(execId)) return
+          releaseSlot?.()
+          releaseSlot = null
+
+          record.exitCode = entry.killed ? 137 : code
+          record.durationMs = Date.now() - new Date(record.startedAt).getTime()
+          record.updatedAt = new Date().toISOString()
+          if (!entry.killed) {
+            record.status = errMsg || (code !== 0 && code !== null) ? 'failed' : 'completed'
+          }
+          syncExecToRedis(record, 60)
+          recordRecent(record)
+
+          if (!entry.killed) {
+            if (errMsg) safeWrite(socket, encodeFrame(FrameType.ERROR, errMsg))
+            safeWrite(socket, encodeFrame(FrameType.EXIT, JSON.stringify({ code: code ?? 1, signal })))
+            safeEnd(socket)
+          }
+        }
+
+        child.on('error', (err) => finish(127, null, err.message))
+        child.on('close', (code, signal) => finish(code, signal))
+      } catch (err) {
+        active.delete(execId)
         releaseSlot?.()
         releaseSlot = null
-
-        record.exitCode = entry.killed ? 137 : code
-        record.durationMs = Date.now() - new Date(record.startedAt).getTime()
+        record.status = 'failed'
         record.updatedAt = new Date().toISOString()
-        if (!entry.killed) {
-          record.status = errMsg || (code !== 0 && code !== null) ? 'failed' : 'completed'
-        }
         syncExecToRedis(record, 60)
         recordRecent(record)
-
-        if (!entry.killed) {
-          if (errMsg) safeWrite(socket, encodeFrame(FrameType.ERROR, errMsg))
-          safeWrite(socket, encodeFrame(FrameType.EXIT, JSON.stringify({ code: code ?? 1, signal })))
-          safeEnd(socket)
-        }
+        logWarn('sandbox-runner', `Sandbox launch failed for execId=${execId}`, err)
+        safeWrite(socket, encodeFrame(FrameType.ERROR, err instanceof Error ? err.message : String(err)))
+        safeWrite(socket, encodeFrame(FrameType.EXIT, JSON.stringify({ code: 126, signal: null })))
+        safeEnd(socket)
       }
-
-      child.on('error', (err) => finish(127, null, err.message))
-      child.on('close', (code, signal) => finish(code, signal))
     })()
   })
 
