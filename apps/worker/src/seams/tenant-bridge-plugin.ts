@@ -10,6 +10,7 @@ import {
   evaluateMethodPolicy,
   installLlmByokBridge,
   installSsrfGuard,
+  normalizeEndpointMethod,
   runWithUserContext,
   StrictUserSandboxedFileSystem,
   type UserRequestContext,
@@ -64,9 +65,12 @@ const stripBlockedPresetRows = (rows: unknown): unknown => {
  *  - `agentPresets` strips disabled `tool-plugin-manager` so `session.create` works cleanly
  *  - Single-source Default-Deny RBAC + `QuotaConcurrencyManager` enforce all RPC boundaries!
  */
-export function mountTenantBridge(ctx: Context, opts: TenantBridgeOptions): { getUserPeer: () => PeerScope | null } {
+export function mountTenantBridge(
+  ctx: Context,
+  opts: TenantBridgeOptions,
+): { getUserPeer: () => PeerScope | null; updateQuota: (nextQuota: UserQuota) => void } {
   let cachedPeer: PeerScope | null = null
-  const staticUserCtx: UserRequestContext = {
+  const staticUserCtx: { readonly user: UserRecord; quota: UserQuota } = {
     user: opts.user,
     quota: opts.quota,
   }
@@ -248,47 +252,66 @@ export function mountTenantBridge(ctx: Context, opts: TenantBridgeOptions): { ge
       ...rest: unknown[]
     ) {
       return runWithUserContext(staticUserCtx, () => {
+        const normalized = normalizeEndpointMethod(endpoint)
+
         // Single-source Default-Deny RBAC (shared canonical policy across the entire server)
-        const decision = evaluateMethodPolicy(opts.user, opts.quota, endpoint, input)
+        const decision = evaluateMethodPolicy(opts.user, staticUserCtx.quota, normalized, input)
         if (!decision.allowed) {
-          throw Object.assign(new Error(decision.reason ?? `Forbidden endpoint: ${endpoint}`), {
-            code: 'FORBIDDEN',
-            statusCode: 403,
+          return Promise.resolve({
+            ok: false,
+            error: {
+              code: 'FORBIDDEN',
+              message: decision.reason ?? `Forbidden endpoint: ${normalized}`,
+              details: { endpoint: normalized },
+            },
           })
         }
 
-        if (opts.user.role !== 'admin' && endpoint === 'llm.listConfigurableProviders') {
-          return Promise.resolve([])
+        if (opts.user.role !== 'admin' && normalized === 'llm.listConfigurableProviders') {
+          return Promise.resolve({ ok: true, value: [] })
         }
 
         // Clamp workspace / session cwd & path inside this user's own sandbox workspace
         if (
-          endpoint === 'session.create' ||
-          endpoint === 'workspace.create' ||
-          endpoint === 'directoryPicker.browse' ||
-          endpoint === 'directoryPicker.list'
+          normalized === 'session.create' ||
+          normalized === 'workspace.create' ||
+          normalized === 'directoryPicker.browse' ||
+          normalized === 'directoryPicker.list'
         ) {
           if (input && typeof input === 'object') {
             clampRecursive(input)
           }
         }
 
-        if (endpoint === 'session.prompt') {
-          const rec = (input && typeof input === 'object' ? (input as Record<string, unknown>) : {}) as Record<
+        const extractRpcFields = (raw: unknown): Record<string, unknown> => {
+          const rec = (raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}) as Record<
             string,
             unknown
           >
+          const argsObj =
+            rec.args && typeof rec.args === 'object' ? (rec.args as Record<string, unknown>) : rec
+          return argsObj.request && typeof argsObj.request === 'object'
+            ? (argsObj.request as Record<string, unknown>)
+            : argsObj
+        }
+
+        if (normalized === 'session.prompt') {
+          const fields = extractRpcFields(input)
           const sessionId =
-            typeof rec.sessionId === 'string' && rec.sessionId.trim()
-              ? rec.sessionId.trim()
+            typeof fields.sessionId === 'string' && fields.sessionId.trim()
+              ? fields.sessionId.trim()
               : `pending_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
           return (async () => {
-            const admission = await opts.quotaManager.admitRootSession(opts.user, opts.quota, sessionId)
+            const admission = await opts.quotaManager.admitRootSession(opts.user, staticUserCtx.quota, sessionId)
             if (!admission.allowed) {
-              throw Object.assign(new Error(admission.message ?? 'Quota or concurrency limit exceeded'), {
-                code: admission.code ?? 'QUOTA_EXCEEDED',
-                statusCode: 429,
-              })
+              return {
+                ok: false,
+                error: {
+                  code: admission.code ?? 'QUOTA_EXCEEDED',
+                  message: admission.message ?? 'Quota or concurrency limit exceeded',
+                  details: { sessionId },
+                },
+              }
             }
             opts.onTurnStart()
             void opts.store
@@ -304,30 +327,33 @@ export function mountTenantBridge(ctx: Context, opts: TenantBridgeOptions): { ge
           })()
         }
 
-        if (endpoint === 'subagents.prompt') {
-          const rec = (input && typeof input === 'object' ? (input as Record<string, unknown>) : {}) as Record<
-            string,
-            unknown
-          >
+        if (normalized === 'subagents.prompt') {
+          const fields = extractRpcFields(input)
           const rootId =
-            typeof rec.parentSessionId === 'string'
-              ? rec.parentSessionId
-              : typeof rec.rootSessionId === 'string'
-                ? rec.rootSessionId
-                : typeof rec.sessionId === 'string'
-                  ? rec.sessionId
+            typeof fields.parentSessionId === 'string'
+              ? fields.parentSessionId
+              : typeof fields.rootSessionId === 'string'
+                ? fields.rootSessionId
+                : typeof fields.sessionId === 'string'
+                  ? fields.sessionId
                   : 'root'
           const childId =
-            typeof rec.childId === 'string'
-              ? rec.childId
-              : typeof rec.subagentId === 'string'
-                ? rec.subagentId
-                : `sub_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
-          const admission = opts.quotaManager.admitSubagent(opts.user, opts.quota, rootId, childId)
+            typeof fields.childSessionId === 'string'
+              ? fields.childSessionId
+              : typeof fields.childId === 'string'
+                ? fields.childId
+                : typeof fields.subagentId === 'string'
+                  ? fields.subagentId
+                  : `sub_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+          const admission = opts.quotaManager.admitSubagent(opts.user, staticUserCtx.quota, rootId, childId)
           if (!admission.allowed) {
-            throw Object.assign(new Error(admission.message ?? 'Subagent concurrency limit exceeded'), {
-              code: admission.code ?? 'QUOTA_EXCEEDED',
-              statusCode: 429,
+            return Promise.resolve({
+              ok: false,
+              error: {
+                code: admission.code ?? 'QUOTA_EXCEEDED',
+                message: admission.message ?? 'Subagent concurrency limit exceeded',
+                details: { rootId, childId },
+              },
             })
           }
           try {
@@ -345,13 +371,10 @@ export function mountTenantBridge(ctx: Context, opts: TenantBridgeOptions): { ge
           }
         }
 
-        if (endpoint === 'session.cancel') {
-          const rec = (input && typeof input === 'object' ? (input as Record<string, unknown>) : {}) as Record<
-            string,
-            unknown
-          >
-          if (typeof rec.sessionId === 'string') {
-            opts.quotaManager.releaseRootSession(opts.user.id, rec.sessionId)
+        if (normalized === 'session.cancel') {
+          const fields = extractRpcFields(input)
+          if (typeof fields.sessionId === 'string') {
+            opts.quotaManager.releaseRootSession(opts.user.id, fields.sessionId)
           }
         }
 
@@ -367,7 +390,7 @@ export function mountTenantBridge(ctx: Context, opts: TenantBridgeOptions): { ge
     const rootId = rec.rootSessionId ?? rec.parentSessionId
     const childId = rec.childId
     if (!rootId || !childId) return
-    const admission = opts.quotaManager.admitSubagent(opts.user, opts.quota, rootId, childId)
+    const admission = opts.quotaManager.admitSubagent(opts.user, staticUserCtx.quota, rootId, childId)
     if (!admission.allowed) {
       logWarn(
         'tenant-bridge',
@@ -404,5 +427,8 @@ export function mountTenantBridge(ctx: Context, opts: TenantBridgeOptions): { ge
 
   return {
     getUserPeer: () => cachedPeer,
+    updateQuota: (nextQuota: UserQuota) => {
+      staticUserCtx.quota = nextQuota
+    },
   }
 }

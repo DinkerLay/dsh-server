@@ -157,7 +157,8 @@ export class QuotaConcurrencyManager {
   }
 
   async checkDailyBudget(userId: string, quota: UserQuota): Promise<AdmissionResult> {
-    const usage = await this.getDailyUsageCached(userId)
+    const usage = await this.store.getDailyUsage(userId)
+    this.dailyCache.set(userId, { ...usage, fetchedAt: Date.now() })
 
     if (usage.requestCount >= quota.dailyRequestLimit) {
       return {

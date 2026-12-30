@@ -407,6 +407,7 @@ export interface UserHostInstance {
   webServer: ScopedWebServer
   persistence: TenantPgSessionPersistenceService
   getUserPeer: () => PeerScope | null
+  updateQuota: (nextQuota: UserQuota) => void
   createdAt: number
   lastActivityAt: number
   activeTurns: number
@@ -497,6 +498,7 @@ export class UserHostManager {
     const existing = this.hosts.get(user.id)
     if (existing) {
       existing.lastActivityAt = Date.now()
+      existing.updateQuota(quota)
       return existing
     }
     const inflight = this.booting.get(user.id)
@@ -527,6 +529,7 @@ export class UserHostManager {
     let webServer!: ScopedWebServer
     let persistence!: TenantPgSessionPersistenceService
     let getUserPeer: () => PeerScope | null = () => null
+    let updateQuota: (nextQuota: UserQuota) => void = () => {}
     let activeTurns = 0
     let lastActivityAt = Date.now()
 
@@ -612,6 +615,7 @@ export class UserHostManager {
         },
       })
       getUserPeer = bridge.getUserPeer
+      updateQuota = bridge.updateQuota
     })
 
     if (ctx.fiber.state === FiberState.ACTIVE) {
@@ -625,6 +629,7 @@ export class UserHostManager {
       webServer,
       persistence,
       getUserPeer,
+      updateQuota,
       createdAt: Date.now(),
       get lastActivityAt() {
         return lastActivityAt
