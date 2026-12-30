@@ -1,6 +1,7 @@
+import crypto from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { QuotaConcurrencyManager } from '@dsh-server/quota'
-import type { DshServerStore, LlmProviderId } from '@dsh-server/storage-pg'
+import type { DshServerStore, LlmProviderId, ResolvedProviderKey } from '@dsh-server/storage-pg'
 import {
   getCurrentUserContext,
   runWithUserContext,
@@ -26,6 +27,63 @@ interface GenerateOptionsLike {
   model?: string
   sessionId?: string
 }
+
+interface CatalogModelLike {
+  id: string
+  name: string
+  description?: string
+  reasoning?: {
+    efforts: Array<{ id: string; name: string; description?: string }>
+    defaultEffort?: string
+  }
+  badge?: { text: string; tone?: string }
+}
+
+interface CatalogGroupLike {
+  id: string
+  name: string
+  models: CatalogModelLike[]
+}
+
+interface ModelCatalogLike {
+  auxiliarySlots?: unknown[]
+  auxiliaryAutomatic?: { provider: string; model: string }
+  default?: { provider: string; model: string; reasoningEffort?: string }
+  routableProviders: string[]
+  groups: CatalogGroupLike[]
+  failures?: Array<{ id: string; name: string; message: string }>
+}
+
+const DEFAULT_DEEPSEEK_MODELS: CatalogModelLike[] = [
+  {
+    id: 'deepseek-flash',
+    name: 'DeepSeek-V4.1-Flash',
+    reasoning: {
+      efforts: [
+        { id: 'off', name: 'Off', description: 'Use for simple tasks that do not need reasoning.' },
+        { id: 'low', name: 'Low', description: 'Prefer for routine or latency-sensitive tasks.' },
+        { id: 'high', name: 'High', description: 'The default balance for most tasks.' },
+        { id: 'max', name: 'Max', description: 'Reserve for the hardest quality-first tasks.' },
+      ],
+      defaultEffort: 'high',
+    },
+  },
+  {
+    id: 'deepseek-v4-pro',
+    name: 'DeepSeek-V4-Pro',
+    description:
+      'Stronger agentic coding, knowledge, and difficult reasoning; suited to complex or quality-critical tasks at higher cost.',
+    reasoning: {
+      efforts: [
+        { id: 'off', name: 'Off', description: 'Use for simple tasks that do not need reasoning.' },
+        { id: 'low', name: 'Low', description: 'Prefer for routine or latency-sensitive tasks.' },
+        { id: 'high', name: 'High', description: 'The default balance for most tasks.' },
+        { id: 'max', name: 'Max', description: 'Reserve for the hardest quality-first tasks.' },
+      ],
+      defaultEffort: 'high',
+    },
+  },
+]
 
 /**
  * Map DSH provider route names, environment variable CredentialRefs, or pi-ai
@@ -73,52 +131,244 @@ export function mapCredentialKeyToProvider(key: string): LlmProviderId | undefin
   return normalizeProviderFromHint(id)
 }
 
+function mapByokProviderToPiAiRecordKey(provider: LlmProviderId): string | undefined {
+  switch (provider) {
+    case 'anthropic':
+      return 'llm-pi-ai/anthropic'
+    case 'gemini':
+      return 'llm-pi-ai/google'
+    case 'openai':
+      return 'llm-pi-ai/openai'
+    default:
+      return undefined
+  }
+}
+
+export interface KeyTestResult {
+  ok: boolean
+  provider: LlmProviderId
+  latencyMs: number
+  models: Array<{ id: string; name: string }>
+  status?: number
+  error?: string
+}
+
+/**
+ * Perform a live authenticated connectivity + model listing test against the provider API.
+ * Used by both Admin (`/admin` platform keys) and Users (`/keys` BYOK keys).
+ */
+export async function testProviderKeyConnectivity(opts: {
+  provider: LlmProviderId
+  apiKey: string
+  baseUrl?: string
+}): Promise<KeyTestResult> {
+  const started = Date.now()
+  const key = opts.apiKey.trim()
+  if (!key) {
+    return { ok: false, provider: opts.provider, latencyMs: 0, models: [], error: 'API Key 为空' }
+  }
+
+  let url = ''
+  const headers: Record<string, string> = { accept: 'application/json' }
+  const cleanBase = (opts.baseUrl ?? '').trim().replace(/\/+$/, '')
+
+  switch (opts.provider) {
+    case 'deepseek': {
+      const origin = cleanBase ? new URL(cleanBase).origin : 'https://api.deepseek.com'
+      url = `${origin}/models`
+      headers['x-api-key'] = key
+      headers.authorization = `Bearer ${key}`
+      break
+    }
+    case 'anthropic': {
+      const base = cleanBase || 'https://api.anthropic.com'
+      url = base.endsWith('/v1') ? `${base}/models` : `${base}/v1/models`
+      headers['x-api-key'] = key
+      headers['anthropic-version'] = '2023-06-01'
+      break
+    }
+    case 'gemini': {
+      const base = cleanBase || 'https://generativelanguage.googleapis.com/v1beta'
+      url = `${base}/models?key=${encodeURIComponent(key)}`
+      break
+    }
+    case 'openai':
+    case 'openai-compatible': {
+      const base = cleanBase || 'https://api.openai.com/v1'
+      url = base.endsWith('/models') ? base : `${base}/models`
+      headers.authorization = `Bearer ${key}`
+      break
+    }
+  }
+
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), 12_000)
+  try {
+    const res = await fetch(url, { method: 'GET', headers, signal: ctrl.signal })
+    const latencyMs = Date.now() - started
+    const text = await res.text()
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`
+      try {
+        const j = JSON.parse(text) as { error?: { message?: string } | string; message?: string }
+        const detail = typeof j.error === 'string' ? j.error : j.error?.message ?? j.message
+        if (detail) msg = `${msg}: ${detail}`
+      } catch {
+        if (text.trim()) msg = `${msg}: ${text.trim().slice(0, 160)}`
+      }
+      return { ok: false, provider: opts.provider, latencyMs, models: [], status: res.status, error: msg }
+    }
+
+    const models: Array<{ id: string; name: string }> = []
+    try {
+      const json = JSON.parse(text) as {
+        data?: Array<{ id?: string; display_name?: string; name?: string }>
+        models?: Array<{ id?: string; name?: string; displayName?: string }>
+      }
+      const list = Array.isArray(json.data) ? json.data : Array.isArray(json.models) ? json.models : []
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue
+        const rawId = String(item.id ?? item.name ?? '').replace(/^models\//, '')
+        if (!rawId) continue
+        const label = String((item as { display_name?: string; displayName?: string }).display_name ?? (item as { displayName?: string }).displayName ?? rawId)
+        models.push({ id: rawId, name: label })
+      }
+    } catch {
+      // ok response with non-standard body
+    }
+
+    return { ok: true, provider: opts.provider, latencyMs, models, status: res.status }
+  } catch (err) {
+    return {
+      ok: false,
+      provider: opts.provider,
+      latencyMs: Date.now() - started,
+      models: [],
+      error: err instanceof Error ? err.message : String(err),
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 interface CredentialServiceLike {
   resolve(ref: string): Promise<{ value: string; source: string } | undefined>
   describe(ref: string): Promise<{ configured: boolean; source?: string; writable: boolean }>
   readRecord(key: string): Promise<{ kind: string; key?: string; env?: Record<string, string>; payload?: unknown } | undefined>
   describeRecord?(key: string): Promise<{ configured: boolean; kind?: string; writable: boolean }>
+  listRecords?(): Promise<string[]>
+}
+
+interface LlmServiceLike {
+  listProviders?: () => Array<{ id: string; name: string }>
+  listModels?: (providerId: string) => Promise<CatalogModelLike[]>
+}
+
+interface ModelControllerLike {
+  catalog?: () => Promise<ModelCatalogLike>
 }
 
 /**
- * Install the multi-tenant BYOK Credential & LLM Stream Bridge:
+ * Install the unified Multi-Tenant BYOK + Platform Model Pool Bridge:
  *
- * 1. Hooks `ctx.credentials` (`resolve`, `describe`, `readRecord`, `describeRecord`) so
- *    whenever an LLM provider adapter (`dsh-llm-deepseek-api-key`, `dsh-llm-pi-ai` for
- *    Claude/Gemini/OpenAI/OpenAI-compatible) resolves an API key inside a user's execution
- *    context, it receives THAT user's decrypted AES-256-GCM BYOK key (or admin-authorized
- *    platform fallback key) — with ZERO cross-user contamination and ZERO mutation of host files.
- * 2. Hooks DSH 0.4.0's `llm/stream` waterfall to:
- *    - Resolve the session owner and bind `AsyncLocalStorage` user context before the adapter runs.
- *    - Enforce real `dailyTokenLimit` & `dailyRequestLimit` budgets before upstream LLM I/O.
- *    - Stream every chunk through untouched (100% native real-time streaming) while capturing
- *      authoritative `usage` chunks (`inputTokens`, `cacheReadTokens`, `cacheWriteTokens`,
- *      `outputTokens`) and persisting real token consumption to PostgreSQL `usage_logs`.
+ * 1. Hooks `ctx.credentials` (`resolve`, `describe`, `readRecord`, `describeRecord`, `listRecords`):
+ *    - Strictly isolates every user's credentials to their own BYOK keys + admin-explicitly-enabled
+ *      platform keys in PostgreSQL (`provider_keys`).
+ *    - NEVER falls back to host `.credentials.yaml` or host env for non-admin users!
+ * 2. Hooks `ctx.llm` (`listModels`, `listProviders`) AND `ctx.modelController.catalog()`:
+ *    - Dynamically computes each logged-in user's model catalog from ONLY that user's authorized
+ *      BYOK keys and admin-authorized platform keys (respecting `allowedModels` whitelists).
+ *    - Eliminates cross-user model leakage caused by DSH's process-global model listing cache.
+ *    - Automatically remaps `default` & `auxiliaryAutomatic` to the current user's valid models.
+ * 3. Hooks DSH 0.4.0's `llm/stream` waterfall:
+ *    - Verifies provider + model authorization for the owning user before any upstream API call.
+ *    - Enforces real `dailyTokenLimit` & `dailyRequestLimit` budgets.
+ *    - Streams chunks untouched while capturing authoritative token usage into PostgreSQL `usage_logs`.
  */
 export function installLlmByokBridge(
   ctx: Context,
   store: DshServerStore,
   quota: QuotaConcurrencyManager,
 ): void {
+  // Per-key short-TTL cache for DeepSeek `/models` discovery (NEVER shared across different keys!)
+  const deepseekModelCache = new Map<
+    string,
+    { models: CatalogModelLike[]; authError?: string; expiresAt: number }
+  >()
+
+  const resolveDeepSeekModelsForKey = async (
+    eff: ResolvedProviderKey,
+  ): Promise<{ models: CatalogModelLike[]; authError?: string }> => {
+    const cacheKey = crypto
+      .createHash('sha256')
+      .update(`${eff.baseUrl}|${eff.apiKey}`)
+      .digest('hex')
+    const cached = deepseekModelCache.get(cacheKey)
+    if (cached && cached.expiresAt > Date.now()) {
+      return { models: cached.models, authError: cached.authError }
+    }
+    // Check live DeepSeek `/models` endpoint with this specific user's key; map onto DSH's supported catalog
+    const tested = await testProviderKeyConnectivity({
+      provider: 'deepseek',
+      apiKey: eff.apiKey,
+      baseUrl: eff.baseUrl,
+    })
+    let models: CatalogModelLike[]
+    let authError: string | undefined
+    if (tested.ok && tested.models.length > 0) {
+      const defaultById = new Map(DEFAULT_DEEPSEEK_MODELS.map((m) => [m.id, m]))
+      const matched: CatalogModelLike[] = []
+      for (const m of tested.models) {
+        const known = defaultById.get(m.id)
+        if (known) matched.push(known)
+      }
+      models = matched.length > 0 ? matched : DEFAULT_DEEPSEEK_MODELS
+    } else if (tested.ok) {
+      models = DEFAULT_DEEPSEEK_MODELS
+    } else {
+      // Match DSH's bundled fallback so a newly saved or custom-proxy key still renders in the selector,
+      // while surfacing an unmistakable auth warning badge when HTTP 401/403 is returned.
+      models = DEFAULT_DEEPSEEK_MODELS
+      if (tested.status === 401 || tested.status === 403) {
+        authError = `鉴权失败 ${tested.status}`
+      }
+    }
+    deepseekModelCache.set(cacheKey, { models, authError, expiresAt: Date.now() + 120_000 })
+    if (deepseekModelCache.size > 256) {
+      const first = deepseekModelCache.keys().next().value
+      if (first) deepseekModelCache.delete(first)
+    }
+    return { models, authError }
+  }
+
   const resolveForCurrentUser = async (
     provider: LlmProviderId,
-  ): Promise<{ apiKey: string; scope: 'user' | 'platform'; baseUrl: string; defaultModel: string } | null | undefined> => {
+  ): Promise<ResolvedProviderKey | null | undefined> => {
     const reqCtx = getCurrentUserContext()
     if (!reqCtx) return undefined // outside user execution context -> defer to host credentials
     const resolved = await store.resolveEffectiveProviderKey(reqCtx.user.id, provider)
-    if (resolved) {
-      return {
-        apiKey: resolved.apiKey,
-        scope: resolved.scope,
-        baseUrl: resolved.baseUrl,
-        defaultModel: resolved.defaultModel,
-      }
-    }
-    // Non-admins without platform key permission must NEVER fall back to host `.credentials.yaml` / env
-    if (reqCtx.user.role !== 'admin' && !reqCtx.quota.allowPlatformKeys) {
+    if (resolved) return resolved
+    // CRITICAL SECURITY ISOLATION:
+    // Non-admins MUST NEVER fall back to host `.credentials.yaml` or host process.env,
+    // even when `allowPlatformKeys` is true (`allowPlatformKeys` ONLY permits keys explicitly
+    // configured & enabled by admins inside `dsh-server` PostgreSQL `provider_keys`).
+    if (reqCtx.user.role !== 'admin') {
       return null
     }
+    // Admins may still privately access any legacy host credential until migrated into /admin.
     return undefined
+  }
+
+  const filterModelsForEffectiveKey = (
+    models: CatalogModelLike[],
+    eff: ResolvedProviderKey,
+    isAdmin: boolean,
+  ): CatalogModelLike[] => {
+    if (isAdmin || eff.scope === 'user' || eff.allowedModels.length === 0) {
+      return models
+    }
+    const allowed = new Set(eff.allowedModels.map((m) => m.toLowerCase()))
+    return models.filter((m) => allowed.has(m.id.toLowerCase()))
   }
 
   // ── 1. Wrap `ctx.credentials` per-operation resolution ──────────────────────
@@ -133,6 +383,7 @@ export function installLlmByokBridge(
     const origDescribe = creds.describe?.bind(creds)
     const origReadRecord = creds.readRecord?.bind(creds)
     const origDescribeRecord = creds.describeRecord?.bind(creds)
+    const origListRecords = creds.listRecords?.bind(creds)
 
     creds.resolve = async (ref: string) => {
       const provider = mapCredentialRefToProvider(ref)
@@ -145,6 +396,10 @@ export function installLlmByokBridge(
           }
         }
         if (hit === null) return undefined
+      }
+      const reqCtx = getCurrentUserContext()
+      if (reqCtx && reqCtx.user.role !== 'admin') {
+        return undefined
       }
       return origResolve(ref)
     }
@@ -165,6 +420,10 @@ export function installLlmByokBridge(
             return { configured: false, writable: false }
           }
         }
+        const reqCtx = getCurrentUserContext()
+        if (reqCtx && reqCtx.user.role !== 'admin') {
+          return { configured: false, writable: false }
+        }
         return origDescribe(ref)
       }
     }
@@ -179,6 +438,10 @@ export function installLlmByokBridge(
           }
           if (hit === null) return undefined
         }
+        const reqCtx = getCurrentUserContext()
+        if (reqCtx && reqCtx.user.role !== 'admin') {
+          return undefined
+        }
         return origReadRecord(key)
       }
     }
@@ -191,7 +454,30 @@ export function installLlmByokBridge(
           if (hit) return { configured: true, kind: 'api-key', writable: false }
           if (hit === null) return { configured: false, writable: false }
         }
+        const reqCtx = getCurrentUserContext()
+        if (reqCtx && reqCtx.user.role !== 'admin') {
+          return { configured: false, writable: false }
+        }
         return origDescribeRecord(key)
+      }
+    }
+
+    if (origListRecords) {
+      creds.listRecords = async () => {
+        const reqCtx = getCurrentUserContext()
+        if (!reqCtx) return origListRecords()
+        const effective = await store.listEffectiveProvidersForUser(reqCtx.user.id)
+        const userKeys = new Set<string>()
+        for (const eff of effective) {
+          const recKey = mapByokProviderToPiAiRecordKey(eff.provider)
+          if (recKey) userKeys.add(recKey)
+        }
+        if (reqCtx.user.role !== 'admin') {
+          return [...userKeys]
+        }
+        const hostKeys = await origListRecords()
+        for (const hk of hostKeys) userKeys.add(hk)
+        return [...userKeys]
       }
     }
 
@@ -200,15 +486,168 @@ export function installLlmByokBridge(
       if (origDescribe) creds.describe = origDescribe
       if (origReadRecord) creds.readRecord = origReadRecord
       if (origDescribeRecord) creds.describeRecord = origDescribeRecord
+      if (origListRecords) creds.listRecords = origListRecords
+    })
+  }
+
+  // ── 2. Hook `ctx.llm` & `ctx.modelController.catalog()` for true per-user model catalogs ──
+  const installLlmCatalogHook = (llmCtx: Context): void => {
+    const rawLlm = (llmCtx as unknown as { get?: (k: string) => unknown }).get?.('llm') as LlmServiceLike | undefined
+    const llm = rawLlm ? unwrapCordisService(rawLlm) : undefined
+    if (!llm || typeof llm.listModels !== 'function') return
+
+    const origListModels = llm.listModels.bind(llm)
+    llm.listModels = async (providerId: string) => {
+      const reqCtx = getCurrentUserContext()
+      if (!reqCtx) return origListModels(providerId)
+
+      const byokProvider = normalizeProviderFromHint(providerId)
+      if (!byokProvider) {
+        return reqCtx.user.role === 'admin' ? origListModels(providerId) : []
+      }
+
+      const eff = await store.resolveEffectiveProviderKey(reqCtx.user.id, byokProvider)
+      if (!eff) {
+        // Non-admins NEVER see models for providers they don't have an authorized key for!
+        if (reqCtx.user.role !== 'admin') return []
+        return origListModels(providerId)
+      }
+
+      if (providerId === 'deepseek-official') {
+        const { models } = await resolveDeepSeekModelsForKey(eff)
+        return filterModelsForEffectiveKey(models, eff, reqCtx.user.role === 'admin')
+      }
+
+      const raw = await origListModels(providerId)
+      return filterModelsForEffectiveKey(raw, eff, reqCtx.user.role === 'admin')
+    }
+
+    llmCtx.effect(() => () => {
+      llm.listModels = origListModels
+    })
+  }
+
+  const installModelControllerHook = (mcCtx: Context): void => {
+    const rawMc = (mcCtx as unknown as { get?: (k: string) => unknown }).get?.('modelController') as
+      | ModelControllerLike
+      | undefined
+    const mc = rawMc ? unwrapCordisService(rawMc) : undefined
+    if (!mc || typeof mc.catalog !== 'function') return
+
+    const origCatalog = mc.catalog.bind(mc)
+    mc.catalog = async () => {
+      const reqCtx = getCurrentUserContext()
+      if (!reqCtx) return origCatalog()
+
+      const isAdmin = reqCtx.user.role === 'admin'
+      const effectiveList = await store.listEffectiveProvidersForUser(reqCtx.user.id)
+      const effectiveByProvider = new Map<LlmProviderId, ResolvedProviderKey>()
+      for (const eff of effectiveList) effectiveByProvider.set(eff.provider, eff)
+
+      const dsEff = effectiveByProvider.get('deepseek')
+      const dsResolved = dsEff ? await resolveDeepSeekModelsForKey(dsEff) : undefined
+
+      const base = await origCatalog()
+      const nextGroups: CatalogGroupLike[] = []
+      const seenGroupIds = new Set<string>()
+
+      for (const group of base.groups ?? []) {
+        const byokProvider = normalizeProviderFromHint(group.id)
+        const eff = byokProvider ? effectiveByProvider.get(byokProvider) : undefined
+        if (!eff && !isAdmin) {
+          continue
+        }
+        let models = group.models ?? []
+        if (eff) {
+          models = filterModelsForEffectiveKey(models, eff, isAdmin)
+        }
+        if (models.length === 0) continue
+
+        const authWarn = byokProvider === 'deepseek' && dsResolved?.authError ? ` · ${dsResolved.authError}` : ''
+        const scopeBadge = eff
+          ? (eff.scope === 'user' ? '我的 BYOK' : '平台托管') + authWarn
+          : '宿主机原生 Key · 仅管理员'
+        nextGroups.push({
+          ...group,
+          name: `${group.name} (${scopeBadge})`,
+          models,
+        })
+        seenGroupIds.add(group.id)
+      }
+
+      // Ensure user's DeepSeek BYOK or platform key ALWAYS shows up even if host `.credentials.yaml` is empty
+      const hasDeepSeekGroup = [...seenGroupIds].some((id) => normalizeProviderFromHint(id) === 'deepseek')
+      if (dsEff && dsResolved && !hasDeepSeekGroup) {
+        const dsModels = filterModelsForEffectiveKey(dsResolved.models, dsEff, isAdmin)
+        if (dsModels.length > 0) {
+          const authWarn = dsResolved.authError ? ` · ${dsResolved.authError}` : ''
+          const scopeBadge = (dsEff.scope === 'user' ? '我的 BYOK' : '平台托管') + authWarn
+          nextGroups.unshift({
+            id: 'deepseek-official',
+            name: `DeepSeek API (${scopeBadge})`,
+            models: dsModels,
+          })
+          seenGroupIds.add('deepseek-official')
+        }
+      }
+
+      // Pick valid default model strictly from THIS user's authorized groups
+      const hasCurrentDefault =
+        base.default &&
+        nextGroups.some(
+          (g) => g.id === base.default!.provider && g.models.some((m) => m.id === base.default!.model),
+        )
+
+      let nextDefault = base.default
+      if (!hasCurrentDefault) {
+        const firstGroup = nextGroups[0]
+        if (firstGroup && firstGroup.models[0]) {
+          const byokProvider = normalizeProviderFromHint(firstGroup.id)
+          const eff = byokProvider ? effectiveByProvider.get(byokProvider) : undefined
+          const preferred =
+            eff?.defaultModel && firstGroup.models.find((m) => m.id === eff.defaultModel)
+              ? eff.defaultModel
+              : firstGroup.models[0].id
+          nextDefault = { provider: firstGroup.id, model: preferred }
+        } else {
+          nextDefault = { provider: '', model: '' }
+        }
+      }
+
+      let nextAux = base.auxiliaryAutomatic
+      if (
+        nextAux &&
+        !nextGroups.some((g) => g.id === nextAux!.provider && g.models.some((m) => m.id === nextAux!.model))
+      ) {
+        nextAux =
+          nextGroups[0] && nextGroups[0].models[0]
+            ? { provider: nextGroups[0].id, model: nextGroups[0].models[0].id }
+            : undefined
+      }
+
+      return {
+        ...base,
+        default: nextDefault,
+        ...(nextAux ? { auxiliaryAutomatic: nextAux } : { auxiliaryAutomatic: undefined }),
+        routableProviders: nextGroups.map((g) => g.id),
+        groups: nextGroups,
+        failures: isAdmin ? base.failures ?? [] : [],
+      }
+    }
+
+    mcCtx.effect(() => () => {
+      mc.catalog = origCatalog
     })
   }
 
   const injectFn = (ctx as unknown as { inject?: (deps: string[], cb: (c: Context) => void) => void }).inject
   if (typeof injectFn === 'function') {
     injectFn.call(ctx, ['credentials'], installCredentialHook)
+    injectFn.call(ctx, ['llm'], installLlmCatalogHook)
+    injectFn.call(ctx, ['modelController'], installModelControllerHook)
   }
 
-  // ── 2. Hook `llm/stream` waterfall for user binding, budget gate & real token accounting ──
+  // ── 3. Hook `llm/stream` waterfall for authorization, budget gate & real token accounting ──
   const on = (
     ctx as unknown as {
       on?: (event: string, listener: (...args: any[]) => any, opts?: { prepend?: boolean }) => () => void
@@ -241,8 +680,58 @@ export function installLlmByokBridge(
           }
         }
 
-        // Enforce daily request & real token budget before hitting upstream LLM API
+        // Strict per-user provider & model authorization gate (blocks non-admins from using host keys or disallowed platform models)
         if (reqCtx && reqCtx.user.role !== 'admin') {
+          const byokProvider = options?.provider ? normalizeProviderFromHint(options.provider) : undefined
+          if (!byokProvider) {
+            yield {
+              type: 'finish',
+              reason: {
+                kind: 'error',
+                failure: {
+                  code: 'FORBIDDEN',
+                  message: `未授权的模型提供方 "${options?.provider ?? ''}"，请前往顶部「模型密钥」配置您的 API Key。`,
+                },
+              },
+            } as unknown as StreamChunkLike
+            return
+          }
+
+          const eff = await store.resolveEffectiveProviderKey(reqCtx.user.id, byokProvider)
+          if (!eff) {
+            yield {
+              type: 'finish',
+              reason: {
+                kind: 'error',
+                failure: {
+                  code: 'MISSING_CREDENTIAL',
+                  message: `您尚未配置 ${byokProvider} API Key，且管理员未向您开放该平台模型。请点击顶部「模型密钥」添加您的密钥。`,
+                },
+              },
+            } as unknown as StreamChunkLike
+            return
+          }
+
+          if (
+            eff.scope === 'platform' &&
+            eff.allowedModels.length > 0 &&
+            options?.model &&
+            !eff.allowedModels.some((m) => m.toLowerCase() === options.model!.toLowerCase())
+          ) {
+            yield {
+              type: 'finish',
+              reason: {
+                kind: 'error',
+                failure: {
+                  code: 'FORBIDDEN',
+                  message: `管理员未向普通用户开放平台模型 "${options.model}"，请切换为已授权模型或配置个人 BYOK 密钥。`,
+                },
+              },
+            } as unknown as StreamChunkLike
+            return
+          }
+
+          // Enforce daily request & real token budget before hitting upstream LLM API
           const budget = await quota.checkDailyBudget(reqCtx.user.id, reqCtx.quota)
           if (!budget.allowed) {
             yield {
@@ -269,7 +758,7 @@ export function installLlmByokBridge(
             )
           : next()
 
-        // Note: pull each chunk inside `runWithUserContext` so lazy async generators
+        // Pull each chunk inside `runWithUserContext` so lazy async generators
         // inside adapters (`resolveAuth`, `credentialStoreFrom.read`) always see this user!
         const iterator = innerStream[Symbol.asyncIterator]()
         try {
@@ -289,7 +778,6 @@ export function installLlmByokBridge(
                 (Number(u.cacheReadTokens) || 0) +
                 (Number(u.cacheWriteTokens) || 0)
               const outTok = Number(u.outputTokens) || 0
-              // Some adapters emit cumulative usage chunks; keep max observed per call
               if (inTok > promptTokens) promptTokens = inTok
               if (outTok > completionTokens) completionTokens = outTok
             }

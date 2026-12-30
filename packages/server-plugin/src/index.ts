@@ -20,6 +20,7 @@ import {
   SandboxContainmentError,
 } from '@dsh-server/sandbox'
 import {
+  assertValidProvider,
   createPgPool,
   DEFAULT_USER_FRONTEND_PROFILE,
   DshServerStore,
@@ -46,7 +47,7 @@ import {
   sendJson,
   sendRedirect,
 } from './http-utils.js'
-import { installLlmByokBridge } from './llm-byok-bridge.js'
+import { installLlmByokBridge, testProviderKeyConnectivity } from './llm-byok-bridge.js'
 import {
   deriveUserCapabilities,
   evaluateMethodPolicy,
@@ -65,7 +66,7 @@ import {
   composeUserBootInjections,
   type FeatureClientBundleDescriptor,
 } from './ui-role-gate.js'
-import { runWithUserContext, unwrapCordisService } from './user-context.js'
+import { getCurrentUserContext, runWithUserContext, unwrapCordisService } from './user-context.js'
 import {
   renderAdminPage,
   renderAuthFallbackHeadScript,
@@ -330,6 +331,152 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
       }
     }
     void sanitizeMounted()
+  })
+
+  // Sandbox-jail `ctx.directoryPicker` for non-admin users so DSH's native in-app folder
+  // browser ("Choose workspace" / "New folder") opens directly inside the user's own
+  // `sandboxRoot` and can NEVER view or navigate to host directories or sibling users.
+  ctx.inject(['directoryPicker'], (pickerCtx) => {
+    const rawPicker = (pickerCtx as unknown as { get?: (k: string) => unknown }).get?.('directoryPicker') as
+      | {
+          capability?: () => {
+            kind: string
+            list?: (targetPath?: string, signal?: AbortSignal) => Promise<{
+              path: string
+              home: string
+              crumbs: Array<{ label: string; path: string }>
+              entries: unknown[]
+              truncated: boolean
+            }>
+            createDirectory?: (parentPath: string, name: string) => Promise<string>
+            pick?: (signal?: AbortSignal) => Promise<string | null>
+          }
+        }
+      | undefined
+    const picker = rawPicker ? unwrapCordisService(rawPicker) : undefined
+    if (!picker || typeof picker.capability !== 'function') return
+
+    const origCapability = picker.capability.bind(picker)
+    const buildSandboxCrumbs = (target: string, root: string): Array<{ label: string; path: string }> => {
+      const crumbs: Array<{ label: string; path: string }> = [{ label: 'My Sandbox', path: root }]
+      const rel = path.relative(root, target)
+      if (!rel || rel === '.') return crumbs
+      let acc = root
+      for (const seg of rel.split(path.sep).filter(Boolean)) {
+        acc = path.join(acc, seg)
+        crumbs.push({ label: seg, path: acc })
+      }
+      return crumbs
+    }
+
+    picker.capability = () => {
+      const base = origCapability()
+      if (!base || base.kind !== 'browse') return base
+      return {
+        ...base,
+        list: async (requestedPath?: string, signal?: AbortSignal) => {
+          const reqCtx = getCurrentUserContext()
+          if (!reqCtx || reqCtx.user.role === 'admin') {
+            return base.list!(requestedPath, signal)
+          }
+          const root = await store.ensureUserSandboxDir(reqCtx.user.sandboxRoot)
+          let clamped = root
+          if (requestedPath && requestedPath.trim()) {
+            try {
+              clamped = assertPathInsideRoot(requestedPath.trim(), root)
+            } catch {
+              clamped = root
+            }
+          }
+          const result = await base.list!(clamped, signal)
+          return {
+            ...result,
+            path: clamped,
+            home: root,
+            crumbs: buildSandboxCrumbs(clamped, root),
+          }
+        },
+        createDirectory: async (parentPath: string, name: string) => {
+          const reqCtx = getCurrentUserContext()
+          if (!reqCtx || reqCtx.user.role === 'admin') {
+            return base.createDirectory!(parentPath, name)
+          }
+          const root = await store.ensureUserSandboxDir(reqCtx.user.sandboxRoot)
+          const clampedParent = assertPathInsideRoot(parentPath, root)
+          return base.createDirectory!(clampedParent, name)
+        },
+      }
+    }
+    pickerCtx.effect(() => () => {
+      picker.capability = origCapability
+    })
+  })
+
+  // Auto-provision and claim each user's personal default workspace inside their sandbox root
+  // (replaces desktop-only `xdg-user-dir DOCUMENTS` lookup which fails in headless Linux servers).
+  let workspaceControllerRef:
+    | {
+        create?: (req: { path: string; title?: string }) => Promise<{ workspace?: { workspaceId?: string; id?: string } }>
+        initializeDefault?: (signal?: AbortSignal) => Promise<unknown>
+      }
+    | undefined
+
+  const ensurePersonalDefaultWorkspace = async (user: {
+    id: string
+    role: UserRole
+    sandboxRoot: string
+  }): Promise<{ workspaceId: string; path: string } | undefined> => {
+    const wc = workspaceControllerRef
+    if (!wc || typeof wc.create !== 'function') return undefined
+    const ownedIds = await store.listOwnedResourceIds('workspace', user.id)
+    const firstOwned = ownedIds.values().next().value
+    if (firstOwned) {
+      return { workspaceId: firstOwned, path: path.join(user.sandboxRoot, 'default') }
+    }
+    const sandboxRoot = await store.ensureUserSandboxDir(user.sandboxRoot)
+    const defaultDir = path.join(sandboxRoot, 'default')
+    await fs.mkdir(defaultDir, { recursive: true })
+    try {
+      const created = await wc.create({ path: defaultDir })
+      const wid = created?.workspace?.workspaceId ?? created?.workspace?.id
+      if (wid) {
+        await store.claimResource('workspace', wid, user.id)
+        return { workspaceId: wid, path: defaultDir }
+      }
+    } catch {
+      // non-fatal if workspace controller is not ready yet
+    }
+    return undefined
+  }
+
+  ctx.inject(['workspaceController'], (wcCtx) => {
+    const rawWc = (wcCtx as unknown as { get?: (k: string) => unknown }).get?.('workspaceController') as
+      | typeof workspaceControllerRef
+      | undefined
+    const wc = rawWc ? unwrapCordisService(rawWc) : undefined
+    if (!wc) return
+    workspaceControllerRef = wc
+
+    if (typeof wc.initializeDefault === 'function' && typeof wc.create === 'function') {
+      const origInitDefault = wc.initializeDefault.bind(wc)
+      wc.initializeDefault = async (signal?: AbortSignal) => {
+        const reqCtx = getCurrentUserContext()
+        if (!reqCtx) return origInitDefault(signal)
+        const sandboxRoot = await store.ensureUserSandboxDir(reqCtx.user.sandboxRoot)
+        const defaultDir = path.join(sandboxRoot, 'default')
+        await fs.mkdir(defaultDir, { recursive: true })
+        const res = await wc.create!({ path: defaultDir })
+        const wid = res?.workspace?.workspaceId ?? res?.workspace?.id
+        if (wid) {
+          await store.claimResource('workspace', wid, reqCtx.user.id)
+        }
+        return res?.workspace ? { workspace: res.workspace } : res
+      }
+      wcCtx.effect(() => () => {
+        wc.initializeDefault = origInitDefault
+        if (workspaceControllerRef === wc) workspaceControllerRef = undefined
+      })
+    }
   })
 
   // Peer cache: maps live session token -> { peer, auth }
@@ -880,12 +1027,22 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
         sendJson(res, 401, { error: 'Unauthorized' })
         return
       }
-      const daily = await quota.getDailyUsageCached(resolved.auth.user.id)
+      const [daily, effective] = await Promise.all([
+        quota.getDailyUsageCached(resolved.auth.user.id),
+        store.listEffectiveProvidersForUser(resolved.auth.user.id),
+      ])
       const active = quota.getUserActiveCounts(resolved.auth.user.id)
       sendJson(res, 200, {
         ...deriveUserCapabilities(resolved.auth.user, resolved.auth.quota),
         dailyUsage: daily,
         activeCounts: active,
+        effectiveProviders: effective.map((e) => ({
+          provider: e.provider,
+          scope: e.scope,
+          label: e.label,
+          defaultModel: e.defaultModel,
+          allowedModels: e.allowedModels,
+        })),
       })
     },
   })
@@ -1114,6 +1271,41 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
             details: { provider: created.provider, label: created.label, hint: created.keyHint },
           })
           sendJson(res, 201, { key: created })
+          return
+        }
+
+        if (sub === 'test' && method === 'POST') {
+          if (!userQuota.allowByok && user.role !== 'admin') {
+            sendJson(res, 403, { error: '管理员未开启当前账号的 BYOK 权限' })
+            return
+          }
+          const body = await readJsonBody<{
+            keyId?: string
+            provider?: string
+            apiKey?: string
+            baseUrl?: string
+          }>(req)
+          let provider
+          let apiKey = String(body.apiKey ?? '').trim()
+          let baseUrl = body.baseUrl
+          if (body.keyId) {
+            const saved = await store.getDecryptedProviderKeyById(
+              String(body.keyId),
+              user.id,
+              user.role === 'admin',
+            )
+            if (!saved) {
+              sendJson(res, 404, { error: 'Key not found' })
+              return
+            }
+            provider = saved.provider
+            apiKey = saved.apiKey
+            baseUrl = saved.baseUrl
+          } else {
+            provider = assertValidProvider(String(body.provider ?? ''))
+          }
+          const result = await testProviderKeyConnectivity({ provider, apiKey, baseUrl })
+          sendJson(res, 200, result)
           return
         }
 
@@ -1622,7 +1814,11 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
 
         if (sub === 'users' && method === 'GET') {
           const users = await store.listUsers()
-          sendJson(res, 200, { users })
+          const enriched = users.map((u) => ({
+            ...u,
+            liveActive: quota.getUserActiveCounts(u.id),
+          }))
+          sendJson(res, 200, { users: enriched })
           return
         }
 
@@ -1649,6 +1845,21 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
             details: { username: created.username, role: created.role },
           })
           sendJson(res, 201, { user: created })
+          return
+        }
+
+        const userReleaseMatch = /^users\/([^/]+)\/release-sessions$/.exec(sub)
+        if (userReleaseMatch && method === 'POST') {
+          const targetId = decodeURIComponent(userReleaseMatch[1]!)
+          const released = quota.releaseAllUserSessions(targetId)
+          await store.recordAudit({
+            actorUserId: admin.user.id,
+            action: 'user.release_sessions',
+            targetType: 'user',
+            targetId,
+            details: { released },
+          })
+          sendJson(res, 200, { ok: true, released })
           return
         }
 
@@ -1856,6 +2067,33 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
           return
         }
 
+        if (sub === 'platform-keys/test' && method === 'POST') {
+          const body = await readJsonBody<{
+            keyId?: string
+            provider?: string
+            apiKey?: string
+            baseUrl?: string
+          }>(req)
+          let provider
+          let apiKey = String(body.apiKey ?? '').trim()
+          let baseUrl = body.baseUrl
+          if (body.keyId) {
+            const saved = await store.getDecryptedProviderKeyById(String(body.keyId), admin.user.id, true)
+            if (!saved) {
+              sendJson(res, 404, { error: 'Platform key not found' })
+              return
+            }
+            provider = saved.provider
+            apiKey = saved.apiKey
+            baseUrl = saved.baseUrl
+          } else {
+            provider = assertValidProvider(String(body.provider ?? ''))
+          }
+          const result = await testProviderKeyConnectivity({ provider, apiKey, baseUrl })
+          sendJson(res, 200, result)
+          return
+        }
+
         if (sub === 'platform-keys' && method === 'POST') {
           const body = await readJsonBody<{
             provider?: string
@@ -1863,6 +2101,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
             apiKey?: string
             baseUrl?: string
             defaultModel?: string
+            allowedModels?: string[]
             isDefault?: boolean
           }>(req)
           const created = await store.createProviderKey({
@@ -1873,6 +2112,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
             apiKey: String(body.apiKey ?? ''),
             baseUrl: body.baseUrl,
             defaultModel: body.defaultModel,
+            allowedModels: body.allowedModels,
             isDefault: Boolean(body.isDefault ?? true),
           })
           await store.recordAudit({
@@ -1880,7 +2120,12 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
             action: 'platform_key.create',
             targetType: 'provider_key',
             targetId: created.id,
-            details: { provider: created.provider, label: created.label, hint: created.keyHint },
+            details: {
+              provider: created.provider,
+              label: created.label,
+              hint: created.keyHint,
+              allowedModels: created.allowedModels,
+            },
           })
           sendJson(res, 201, { key: created })
           return
@@ -1895,6 +2140,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
               apiKey?: string
               baseUrl?: string
               defaultModel?: string
+              allowedModels?: string[]
               isDefault?: boolean
               enabled?: boolean
             }>(req)
@@ -1969,6 +2215,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
         const safeMode = safeFlag === '1' || safeFlag === 'true'
         const peer = lookupCachedPeer(req.headers, req.url)
         if (peer) safeModeByPeerId.set(peer.id, safeMode)
+        await ensurePersonalDefaultWorkspace(resolved.auth.user)
         await preloadUserFrontendState(resolved.auth.user.id)
         await requestBootContextStorage.run({ safeMode }, () => next())
         return
@@ -2011,7 +2258,9 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
     table.push({
       kind: 'script',
       placement: 'head',
-      text: renderAuthFallbackHeadScript(),
+      text:
+        renderAuthFallbackHeadScript() +
+        "\n;(function(){try{var u=window.__DSH_SERVER__&&window.__DSH_SERVER__.user;if(!u||!u.id)return;var p=localStorage.getItem('dsh_server_uid');if(p&&p!==u.id){var rm=[];for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);if(k&&k.indexOf('dsh.')===0)rm.push(k);}for(var j=0;j<rm.length;j++)localStorage.removeItem(rm[j]);}localStorage.setItem('dsh_server_uid',u.id);}catch(_){}})();",
     })
     table.push({
       kind: 'script-src',
@@ -2239,24 +2488,53 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
           }
         }
 
-        // Quota & concurrency admission on session creation & prompts
-        if (endpoint === 'session.create' || endpoint === 'session.prompt') {
-          const targetSession = ids.sessionIds[0] ?? `pending_${Date.now()}`
-          const admitted = await quota.admitRootSession(user, userQuota, targetSession)
-          if (!admitted.allowed) {
-            denyBridge(admitted.message ?? 'Quota exceeded', rpcId, 429)
-            return
+        // Concurrency admission ONLY on active prompt turns (NEVER on empty `session.create`,
+        // which previously leaked unreleasable `pending_*` slots and wedged users at 2/2!).
+        if (endpoint === 'session.prompt') {
+          const targetSession = ids.sessionIds[0]
+          if (targetSession) {
+            const admitted = await quota.admitRootSession(user, userQuota, targetSession)
+            if (!admitted.allowed) {
+              denyBridge(admitted.message ?? 'Quota exceeded', rpcId, 429)
+              return
+            }
           }
-          if (endpoint === 'session.prompt') {
-            void store.recordUsage({ userId: user.id, sessionId: ids.sessionIds[0], action: 'prompt' })
-            quota.bumpCachedUsage(user.id, 1, 0)
-          }
+          void store.recordUsage({ userId: user.id, sessionId: targetSession, action: 'prompt' })
+          quota.bumpCachedUsage(user.id, 1, 0)
         }
 
-        // Clamp workspace / session cwd strictly inside user's sandbox root
+        if (endpoint === 'session.cancel' && ids.sessionIds[0]) {
+          quota.releaseRootSession(user.id, ids.sessionIds[0])
+        }
+
+        // Clamp workspace / session `cwd` & `path` strictly inside user's sandbox root (recursively
+        // covering DSH 0.4.0's `payload.args.request` nesting), and auto-remap stale/foreign
+        // `workspaceId` on `session.create` to the user's own personal default workspace.
         if (endpoint === 'session.create' || endpoint === 'workspace.create') {
           await store.ensureUserSandboxDir(user.sandboxRoot)
-          const clampRecord = (rec: Record<string, unknown>): void => {
+          let fallbackWorkspaceId: string | undefined
+          let ownedSet: Set<string> | undefined
+          if (endpoint === 'session.create') {
+            ownedSet = await store.listOwnedResourceIds('workspace', user.id)
+            const firstOwned = ownedSet.values().next().value
+            if (firstOwned) {
+              fallbackWorkspaceId = firstOwned
+            } else {
+              const provisioned = await ensurePersonalDefaultWorkspace(user)
+              if (provisioned?.workspaceId) {
+                fallbackWorkspaceId = provisioned.workspaceId
+                ownedSet.add(provisioned.workspaceId)
+              }
+            }
+          }
+
+          const clampRecursive = (node: unknown, depth = 0): void => {
+            if (!node || typeof node !== 'object' || depth > 6) return
+            if (Array.isArray(node)) {
+              for (const item of node) clampRecursive(item, depth + 1)
+              return
+            }
+            const rec = node as Record<string, unknown>
             if (typeof rec.cwd === 'string') {
               try {
                 rec.cwd = assertPathInsideRoot(rec.cwd, user.sandboxRoot)
@@ -2271,21 +2549,20 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
                 rec.path = user.sandboxRoot
               }
             }
-          }
-          if (parsed && Array.isArray(parsed.args)) {
-            for (const arg of parsed.args) {
-              if (arg && typeof arg === 'object') clampRecord(arg as Record<string, unknown>)
+            if (
+              endpoint === 'session.create' &&
+              typeof rec.workspaceId === 'string' &&
+              ownedSet &&
+              !ownedSet.has(rec.workspaceId) &&
+              fallbackWorkspaceId
+            ) {
+              rec.workspaceId = fallbackWorkspaceId
+            }
+            for (const v of Object.values(rec)) {
+              if (v && typeof v === 'object') clampRecursive(v, depth + 1)
             }
           }
-          if (parsed && parsed.payload && typeof parsed.payload === 'object') {
-            const payload = parsed.payload as Record<string, unknown>
-            clampRecord(payload)
-            if (Array.isArray(payload.args)) {
-              for (const arg of payload.args) {
-                if (arg && typeof arg === 'object') clampRecord(arg as Record<string, unknown>)
-              }
-            }
-          }
+          if (parsed) clampRecursive(parsed)
         }
       }
 

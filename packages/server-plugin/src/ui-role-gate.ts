@@ -15,6 +15,16 @@ import type {
  * admin UI panels from mounting and eliminates noisy 403/forbidden console errors
  * while preserving 100% of chat, workspace, terminal, files, subagents, and approvals.
  */
+/**
+ * Single-user DSH native account/model panels removed for ALL roles (including admins)
+ * so login, BYOK keys, and platform model pools have one single unified source of truth.
+ */
+export const ALWAYS_REMOVED_CLIENT_PLUGINS = new Set<string>([
+  '@deepseek-ai/dsh-client-ui-settings-account',
+  '@deepseek-ai/dsh-client-ui-account-notifications',
+  '@deepseek-ai/dsh-client-ui-settings-models',
+])
+
 export const ADMIN_ONLY_CLIENT_PLUGINS = new Set<string>([
   '@deepseek-ai/dsh-cordis-client-runner',
   '@deepseek-ai/dsh-client-ui-cordis',
@@ -30,9 +40,7 @@ export const ADMIN_ONLY_CLIENT_PLUGINS = new Set<string>([
   '@deepseek-ai/dsh-client-ui-settings-subagent',
   '@deepseek-ai/dsh-client-ui-settings-web-search',
   '@deepseek-ai/dsh-client-ui-connector-account',
-  '@deepseek-ai/dsh-client-ui-directory-picker-browse',
   '@deepseek-ai/dsh-client-ui-directory-picker-native',
-  '@deepseek-ai/dsh-host-directory-picker-auto',
   '@deepseek-ai/dsh-client-remote-connection',
   '@deepseek-ai/dsh-client-ui-device-info',
   '@deepseek-ai/dsh-client-ui-entry-customization',
@@ -276,7 +284,7 @@ export function composeUserBootInjections(
   opts: UserBootComposeOptions,
 ): UserBootComposeResult {
   const safeMode = Boolean(opts.safeMode)
-  const initialToRemove = new Set<string>()
+  const initialToRemove = new Set<string>(ALWAYS_REMOVED_CLIENT_PLUGINS)
   if (opts.role !== 'admin') {
     for (const id of ADMIN_ONLY_CLIENT_PLUGINS) initialToRemove.add(id)
   }

@@ -1,3 +1,4 @@
+import path from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { DshServerStore, VerifiedAuthSession } from '@dsh-server/storage-pg'
 import {
@@ -37,37 +38,81 @@ const FILTERED_STREAM_ENDPOINTS = new Set<string>([
 ])
 
 interface OwnershipLookup {
-  ownsSession(sessionId: string): Promise<boolean>
-  ownsWorkspace(workspaceId: string): Promise<boolean>
+  ownsSession(sessionId: string, insideOwnedWorkspace?: boolean): Promise<boolean>
+  ownsWorkspace(workspaceId: string, workspacePath?: string): Promise<boolean>
+  trackEnvironment?(envId: string): void
+  hasEnvironment?(envId: string): boolean
 }
 
-function createPerStreamOwnershipLookup(store: DshServerStore, userId: string): OwnershipLookup {
-  // Short TTL per-stream memoization avoids hitting PG on every streamed delta frame
-  const sessionCache = new Map<string, { owned: boolean; ts: number }>()
-  const workspaceCache = new Map<string, { owned: boolean; ts: number }>()
-  const TTL_MS = 10_000
+function isInsideSandboxPath(candidate: string | undefined, sandboxRoot: string | undefined): boolean {
+  if (!candidate || !sandboxRoot) return false
+  const normRoot = path.resolve(sandboxRoot)
+  const normCand = path.resolve(candidate)
+  return normCand === normRoot || normCand.startsWith(normRoot + path.sep)
+}
 
-  const check = async (
-    kind: 'session' | 'workspace',
-    id: string,
-    cache: Map<string, { owned: boolean; ts: number }>,
-  ): Promise<boolean> => {
-    const now = Date.now()
-    const hit = cache.get(id)
-    if (hit && now - hit.ts < TTL_MS) return hit.owned
-    const owned = await store.isResourceOwner(kind, id, userId)
-    // Only cache negative results briefly (2s) in case ownership claim is still committing
-    cache.set(id, { owned, ts: owned ? now : now - (TTL_MS - 2000) })
-    if (cache.size > 1024) {
-      const oldest = cache.keys().next().value
-      if (oldest) cache.delete(oldest)
+function createPerStreamOwnershipLookup(
+  store: DshServerStore,
+  userId: string,
+  sandboxRoot?: string,
+): OwnershipLookup {
+  // Memoize POSITIVE ownership hits only (ownership is append-only); never cache negative hits
+  // so brand-new workspaces/sessions created mid-stream are recognized immediately without race!
+  const ownedSessionCache = new Set<string>()
+  const ownedWorkspaceCache = new Set<string>()
+  const ownedEnvironments = new Set<string>()
+
+  const remember = (set: Set<string>, id: string) => {
+    set.add(id)
+    if (set.size > 2048) {
+      const oldest = set.values().next().value
+      if (oldest) set.delete(oldest)
     }
-    return owned
   }
 
   return {
-    ownsSession: (sid) => check('session', sid, sessionCache),
-    ownsWorkspace: (wid) => check('workspace', wid, workspaceCache),
+    ownsSession: async (sid, insideOwnedWorkspace = false) => {
+      if (ownedSessionCache.has(sid)) return true
+      if (await store.isResourceOwner('session', sid, userId)) {
+        remember(ownedSessionCache, sid)
+        return true
+      }
+      // DSH `workspace.follow` emits `upsert` with the new sessionId synchronously INSIDE
+      // `session.create` BEFORE the RPC returns and claims ownership. If the session is attached
+      // to a workspace already owned by this user and has no competing owner, claim it atomically.
+      if (insideOwnedWorkspace) {
+        const existingOwner = await store.getResourceOwner('session', sid)
+        if (!existingOwner || existingOwner === userId) {
+          await store.claimResource('session', sid, userId)
+          remember(ownedSessionCache, sid)
+          return true
+        }
+      }
+      return false
+    },
+    ownsWorkspace: async (wid, workspacePath) => {
+      if (ownedWorkspaceCache.has(wid)) return true
+      if (await store.isResourceOwner('workspace', wid, userId)) {
+        remember(ownedWorkspaceCache, wid)
+        return true
+      }
+      // Similarly, DSH emits `workspace.follow` `upsert` synchronously inside `workspace.create`.
+      // If the workspace's directory lives strictly inside this user's private sandboxRoot and
+      // has no competing owner, claim ownership atomically so live UI updates never race.
+      if (isInsideSandboxPath(workspacePath, sandboxRoot)) {
+        const existingOwner = await store.getResourceOwner('workspace', wid)
+        if (!existingOwner || existingOwner === userId) {
+          await store.claimResource('workspace', wid, userId)
+          remember(ownedWorkspaceCache, wid)
+          return true
+        }
+      }
+      return false
+    },
+    trackEnvironment: (eid) => {
+      if (eid) ownedEnvironments.add(eid)
+    },
+    hasEnvironment: (eid) => ownedEnvironments.has(eid),
   }
 }
 
@@ -110,48 +155,173 @@ export async function filterStreamFrameForUser(
     return { keep: true, value: frame }
   }
 
-  // Handle `workspace.follow`: filter workspaces arrays & nested session lists
+  // Handle `workspace.follow`: strictly filter ALL DSH 0.4.0 WorkspaceFeed frames
+  // (`baseline` with `value.items` / `value.environments`, `upsert`, `remove`, `order`,
+  //  `archived`, `pinned`, `environment`, `environmentRemoved`, plus legacy flat shapes).
   if (endpoint === 'workspace.follow') {
     const copy: Record<string, unknown> = { ...rec }
-    const filterWorkspaceList = async (list: unknown[]): Promise<unknown[]> => {
-      const kept: unknown[] = []
-      for (const item of list) {
-        if (!item || typeof item !== 'object') continue
-        const ws = item as Record<string, unknown>
-        const wid = String(ws.id ?? ws.workspaceId ?? '')
-        if (wid && !(await lookup.ownsWorkspace(wid))) continue
-        const wsCopy: Record<string, unknown> = { ...ws }
-        if (Array.isArray(wsCopy.sessions)) {
-          const keptSessions: unknown[] = []
-          for (const s of wsCopy.sessions) {
-            const sid =
-              typeof s === 'string'
-                ? s
-                : s && typeof s === 'object'
-                  ? String((s as Record<string, unknown>).id ?? (s as Record<string, unknown>).sessionId ?? '')
-                  : ''
-            if (!sid || (await lookup.ownsSession(sid))) keptSessions.push(s)
-          }
-          wsCopy.sessions = keptSessions
-        }
-        kept.push(wsCopy)
+
+    const filterSessionIdList = async (ids: unknown[], insideOwnedWorkspace = false): Promise<string[]> => {
+      const kept: string[] = []
+      for (const item of ids) {
+        if (typeof item !== 'string' || !item) continue
+        if (await lookup.ownsSession(item, insideOwnedWorkspace)) kept.push(item)
       }
       return kept
     }
 
+    const filterSingleWorkspace = async (
+      ws: Record<string, unknown>,
+    ): Promise<{ keep: boolean; workspace: Record<string, unknown>; envId?: string }> => {
+      const wid = String(ws.workspaceId ?? ws.id ?? '')
+      const wsPath = typeof ws.path === 'string' ? ws.path : undefined
+      if (wid && !(await lookup.ownsWorkspace(wid, wsPath))) {
+        return { keep: false, workspace: ws }
+      }
+      const wsCopy: Record<string, unknown> = { ...ws }
+      if (Array.isArray(wsCopy.sessionIds)) {
+        wsCopy.sessionIds = await filterSessionIdList(wsCopy.sessionIds, true)
+      }
+      if (Array.isArray(wsCopy.sessions)) {
+        const keptSessions: unknown[] = []
+        for (const s of wsCopy.sessions) {
+          const sid =
+            typeof s === 'string'
+              ? s
+              : s && typeof s === 'object'
+                ? String((s as Record<string, unknown>).id ?? (s as Record<string, unknown>).sessionId ?? '')
+                : ''
+          if (!sid || (await lookup.ownsSession(sid, true))) keptSessions.push(s)
+        }
+        wsCopy.sessions = keptSessions
+      }
+      const envId =
+        typeof wsCopy.defaultEnvironmentId === 'string' && wsCopy.defaultEnvironmentId
+          ? wsCopy.defaultEnvironmentId
+          : undefined
+      return { keep: true, workspace: wsCopy, envId }
+    }
+
+    const filterWorkspaceList = async (
+      list: unknown[],
+    ): Promise<{ items: unknown[]; ownedEnvIds: Set<string> }> => {
+      const kept: unknown[] = []
+      const ownedEnvIds = new Set<string>()
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue
+        const res = await filterSingleWorkspace(item as Record<string, unknown>)
+        if (!res.keep) continue
+        if (res.envId) {
+          ownedEnvIds.add(res.envId)
+          lookup.trackEnvironment?.(res.envId)
+        }
+        kept.push(res.workspace)
+      }
+      return { items: kept, ownedEnvIds }
+    }
+
+    const frameType = typeof copy.type === 'string' ? copy.type : undefined
+
+    // 1. DSH 0.4.0 `baseline` frame: `{ type: 'baseline', value: { items, environments, archivedSessionIds, pinnedSessionIds } }`
+    if (frameType === 'baseline' && copy.value && typeof copy.value === 'object') {
+      const val = { ...(copy.value as Record<string, unknown>) }
+      const ownedEnvIds = new Set<string>()
+      if (Array.isArray(val.items)) {
+        const res = await filterWorkspaceList(val.items)
+        val.items = res.items
+        for (const eid of res.ownedEnvIds) ownedEnvIds.add(eid)
+      }
+      if (Array.isArray(val.environments)) {
+        val.environments = val.environments.filter((env) => {
+          if (!env || typeof env !== 'object') return false
+          const eid = String((env as Record<string, unknown>).environmentId ?? (env as Record<string, unknown>).id ?? '')
+          return !eid || ownedEnvIds.has(eid)
+        })
+      }
+      if (Array.isArray(val.archivedSessionIds)) {
+        val.archivedSessionIds = await filterSessionIdList(val.archivedSessionIds)
+      }
+      if (Array.isArray(val.pinnedSessionIds)) {
+        val.pinnedSessionIds = await filterSessionIdList(val.pinnedSessionIds)
+      }
+      copy.value = val
+      return { keep: true, value: copy }
+    }
+
+    // 2. DSH 0.4.0 `upsert` frame: `{ type: 'upsert', workspace, defaultEnv }`
+    if (frameType === 'upsert' && copy.workspace && typeof copy.workspace === 'object') {
+      const res = await filterSingleWorkspace(copy.workspace as Record<string, unknown>)
+      if (!res.keep) return { keep: false, value: undefined }
+      if (res.envId) lookup.trackEnvironment?.(res.envId)
+      copy.workspace = res.workspace
+      return { keep: true, value: copy }
+    }
+
+    // 3. DSH 0.4.0 `remove` frame: `{ type: 'remove', workspaceId }`
+    if (frameType === 'remove' && typeof copy.workspaceId === 'string') {
+      if (!(await lookup.ownsWorkspace(copy.workspaceId))) {
+        return { keep: false, value: undefined }
+      }
+      return { keep: true, value: copy }
+    }
+
+    // 4. DSH 0.4.0 `order` frame: `{ type: 'order', workspaceIds }`
+    if (frameType === 'order' && Array.isArray(copy.workspaceIds)) {
+      const keptIds: string[] = []
+      for (const wid of copy.workspaceIds) {
+        if (typeof wid === 'string' && (await lookup.ownsWorkspace(wid))) keptIds.push(wid)
+      }
+      copy.workspaceIds = keptIds
+      return { keep: true, value: copy }
+    }
+
+    // 5. DSH 0.4.0 `archived` / `pinned` frames
+    if (frameType === 'archived' && Array.isArray(copy.archivedSessionIds)) {
+      copy.archivedSessionIds = await filterSessionIdList(copy.archivedSessionIds)
+      return { keep: true, value: copy }
+    }
+    if (frameType === 'pinned' && Array.isArray(copy.pinnedSessionIds)) {
+      copy.pinnedSessionIds = await filterSessionIdList(copy.pinnedSessionIds)
+      return { keep: true, value: copy }
+    }
+
+    // 6. DSH 0.4.0 `environment` / `environmentRemoved` frames
+    if (frameType === 'environment' && copy.environment && typeof copy.environment === 'object') {
+      const eid = String(
+        (copy.environment as Record<string, unknown>).environmentId ??
+          (copy.environment as Record<string, unknown>).id ??
+          '',
+      )
+      if (eid && lookup.hasEnvironment && !lookup.hasEnvironment(eid)) {
+        return { keep: false, value: undefined }
+      }
+      return { keep: true, value: copy }
+    }
+    if (frameType === 'environmentRemoved' && typeof copy.environmentId === 'string') {
+      if (lookup.hasEnvironment && !lookup.hasEnvironment(copy.environmentId)) {
+        return { keep: false, value: undefined }
+      }
+      return { keep: true, value: copy }
+    }
+
+    // Legacy / flat shapes (preserved for backward compatibility and unit tests)
     if (Array.isArray(copy.workspaces)) {
-      copy.workspaces = await filterWorkspaceList(copy.workspaces)
+      copy.workspaces = (await filterWorkspaceList(copy.workspaces)).items
       return { keep: true, value: copy }
     }
     if (Array.isArray(copy.items)) {
-      copy.items = await filterWorkspaceList(copy.items)
+      copy.items = (await filterWorkspaceList(copy.items)).items
       return { keep: true, value: copy }
     }
     const singleWid =
       typeof copy.workspaceId === 'string'
         ? copy.workspaceId
         : copy.workspace && typeof copy.workspace === 'object'
-          ? String((copy.workspace as Record<string, unknown>).id ?? '')
+          ? String(
+              (copy.workspace as Record<string, unknown>).workspaceId ??
+                (copy.workspace as Record<string, unknown>).id ??
+                '',
+            )
           : undefined
     if (singleWid && !(await lookup.ownsWorkspace(singleWid))) {
       return { keep: false, value: undefined }
@@ -334,7 +504,7 @@ export function installStreamIsolationGuard(
         return rawStream
       }
 
-      const lookup = createPerStreamOwnershipLookup(store, user.id)
+      const lookup = createPerStreamOwnershipLookup(store, user.id, user.sandboxRoot)
       async function* filteredStream(): AsyncGenerator<unknown> {
         for await (const frame of rawStream) {
           const checked = await filterStreamFrameForUser(normalized, frame, lookup)

@@ -24,6 +24,7 @@ export interface ProviderKeyRecord {
   label: string
   baseUrl: string
   defaultModel: string
+  allowedModels: string[]
   keyHint: string
   isDefault: boolean
   enabled: boolean
@@ -40,6 +41,7 @@ export interface ResolvedProviderKey {
   apiKey: string
   baseUrl: string
   defaultModel: string
+  allowedModels: string[]
 }
 
 export interface UserQuota {
@@ -922,6 +924,27 @@ export class DshServerStore {
 
   // ── Provider API Keys (Per-User BYOK & Platform Shared Keys) ────────────────
 
+  private parseAllowedModels(raw: unknown): string[] {
+    let arr: unknown[] = []
+    if (Array.isArray(raw)) {
+      arr = raw
+    } else if (typeof raw === 'string' && raw.trim()) {
+      try {
+        const parsed = JSON.parse(raw)
+        if (Array.isArray(parsed)) arr = parsed
+      } catch {
+        arr = raw.split(',')
+      }
+    }
+    const clean = new Set<string>()
+    for (const item of arr) {
+      if (typeof item !== 'string') continue
+      const s = item.trim().slice(0, 128)
+      if (s) clean.add(s)
+    }
+    return [...clean]
+  }
+
   private mapProviderKeyRow(row: Record<string, unknown>): ProviderKeyRecord {
     return {
       id: String(row.id),
@@ -931,6 +954,7 @@ export class DshServerStore {
       label: String(row.label),
       baseUrl: String(row.base_url ?? ''),
       defaultModel: String(row.default_model ?? ''),
+      allowedModels: this.parseAllowedModels(row.allowed_models),
       keyHint: String(row.key_hint),
       isDefault: Boolean(row.is_default),
       enabled: Boolean(row.enabled),
@@ -948,6 +972,7 @@ export class DshServerStore {
     apiKey: string
     baseUrl?: string
     defaultModel?: string
+    allowedModels?: string[]
     isDefault?: boolean
   }): Promise<ProviderKeyRecord> {
     const provider = assertValidProvider(input.provider)
@@ -956,6 +981,7 @@ export class DshServerStore {
     const label = (input.label.trim() || `${providerMeta.name} Key`).slice(0, 80)
     const baseUrl = (input.baseUrl?.trim() || providerMeta.defaultBaseUrl).slice(0, 256)
     const defaultModel = (input.defaultModel?.trim() || providerMeta.suggestedModels[0] || '').slice(0, 128)
+    const allowedModels = this.parseAllowedModels(input.allowedModels ?? [])
     const ciphertext = encryptApiKey(input.apiKey)
     const hint = maskApiKey(input.apiKey)
     const userId = input.scope === 'platform' ? null : (input.userId ?? null)
@@ -984,11 +1010,23 @@ export class DshServerStore {
 
       const { rows } = await client.query(
         `INSERT INTO provider_keys (
-           id, scope, user_id, provider, label, base_url, default_model,
+           id, scope, user_id, provider, label, base_url, default_model, allowed_models,
            key_ciphertext, key_hint, is_default, enabled
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,TRUE)
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,TRUE)
          RETURNING *`,
-        [id, input.scope, userId, provider, label, baseUrl, defaultModel, ciphertext, hint, Boolean(input.isDefault)],
+        [
+          id,
+          input.scope,
+          userId,
+          provider,
+          label,
+          baseUrl,
+          defaultModel,
+          JSON.stringify(allowedModels),
+          ciphertext,
+          hint,
+          Boolean(input.isDefault),
+        ],
       )
       await client.query('COMMIT')
       return this.mapProviderKeyRow(rows[0]!)
@@ -1020,9 +1058,11 @@ export class DshServerStore {
   }
 
   /** Sanitized summary of enabled platform providers visible to ordinary users (NO key material or hints). */
-  async listAvailablePlatformProviders(): Promise<Array<{ provider: LlmProviderId; label: string; defaultModel: string }>> {
+  async listAvailablePlatformProviders(): Promise<
+    Array<{ provider: LlmProviderId; label: string; defaultModel: string; allowedModels: string[] }>
+  > {
     const { rows } = await this.pool.query(
-      `SELECT DISTINCT ON (provider) provider, label, default_model
+      `SELECT DISTINCT ON (provider) provider, label, default_model, allowed_models
        FROM provider_keys
        WHERE scope = 'platform' AND enabled = TRUE
        ORDER BY provider ASC, is_default DESC, updated_at DESC`,
@@ -1031,7 +1071,34 @@ export class DshServerStore {
       provider: r.provider as LlmProviderId,
       label: String(r.label),
       defaultModel: String(r.default_model ?? ''),
+      allowedModels: this.parseAllowedModels(r.allowed_models),
     }))
+  }
+
+  async getDecryptedProviderKeyById(
+    keyId: string,
+    actorUserId: string,
+    isAdmin: boolean,
+  ): Promise<ResolvedProviderKey | undefined> {
+    const { rows } = await this.pool.query('SELECT * FROM provider_keys WHERE id = $1', [keyId])
+    const r = rows[0]
+    if (!r) return undefined
+    if (r.scope === 'platform' && !isAdmin) {
+      throw new Error('Only administrators may access platform API keys')
+    }
+    if (r.scope === 'user' && r.user_id !== actorUserId && !isAdmin) {
+      throw new Error('Access denied: key belongs to another user')
+    }
+    return {
+      id: String(r.id),
+      scope: r.scope as 'user' | 'platform',
+      provider: r.provider as LlmProviderId,
+      label: String(r.label),
+      apiKey: decryptApiKey(String(r.key_ciphertext)),
+      baseUrl: String(r.base_url ?? ''),
+      defaultModel: String(r.default_model ?? ''),
+      allowedModels: this.parseAllowedModels(r.allowed_models),
+    }
   }
 
   async updateProviderKey(
@@ -1043,6 +1110,7 @@ export class DshServerStore {
       apiKey?: string
       baseUrl?: string
       defaultModel?: string
+      allowedModels?: string[]
       isDefault?: boolean
       enabled?: boolean
     },
@@ -1074,6 +1142,10 @@ export class DshServerStore {
     if (patch.defaultModel !== undefined) {
       sets.push(`default_model = $${idx++}`)
       values.push(patch.defaultModel.trim().slice(0, 128))
+    }
+    if (patch.allowedModels !== undefined) {
+      sets.push(`allowed_models = $${idx++}::jsonb`)
+      values.push(JSON.stringify(this.parseAllowedModels(patch.allowedModels)))
     }
     if (patch.apiKey !== undefined && patch.apiKey.trim().length > 0) {
       sets.push(`key_ciphertext = $${idx++}`)
@@ -1168,6 +1240,7 @@ export class DshServerStore {
           apiKey: decryptApiKey(String(r.key_ciphertext)),
           baseUrl: String(r.base_url ?? ''),
           defaultModel: String(r.default_model ?? ''),
+          allowedModels: this.parseAllowedModels(r.allowed_models),
         }
       }
     }
@@ -1191,11 +1264,69 @@ export class DshServerStore {
           apiKey: decryptApiKey(String(r.key_ciphertext)),
           baseUrl: String(r.base_url ?? ''),
           defaultModel: String(r.default_model ?? ''),
+          allowedModels: this.parseAllowedModels(r.allowed_models),
         }
       }
     }
 
     return undefined
+  }
+
+  /**
+   * List ALL effective authorized providers for `userId` (user BYOK overrides platform per provider).
+   * Used to dynamically construct per-user `models/catalog` and `credentials.listRecords()`.
+   */
+  async listEffectiveProvidersForUser(userId: string): Promise<ResolvedProviderKey[]> {
+    const user = await this.findUserById(userId)
+    if (!user || user.status !== 'active') return []
+    const byProvider = new Map<LlmProviderId, ResolvedProviderKey>()
+
+    if (user.quota.allowPlatformKeys || user.role === 'admin') {
+      const { rows } = await this.pool.query(
+        `SELECT DISTINCT ON (provider) *
+         FROM provider_keys
+         WHERE scope = 'platform' AND enabled = TRUE
+         ORDER BY provider ASC, is_default DESC, updated_at DESC`,
+      )
+      for (const r of rows) {
+        const provider = r.provider as LlmProviderId
+        byProvider.set(provider, {
+          id: String(r.id),
+          scope: 'platform',
+          provider,
+          label: String(r.label),
+          apiKey: decryptApiKey(String(r.key_ciphertext)),
+          baseUrl: String(r.base_url ?? ''),
+          defaultModel: String(r.default_model ?? ''),
+          allowedModels: this.parseAllowedModels(r.allowed_models),
+        })
+      }
+    }
+
+    if (user.quota.allowByok || user.role === 'admin') {
+      const { rows } = await this.pool.query(
+        `SELECT DISTINCT ON (provider) *
+         FROM provider_keys
+         WHERE scope = 'user' AND user_id = $1 AND enabled = TRUE
+         ORDER BY provider ASC, is_default DESC, updated_at DESC`,
+        [userId],
+      )
+      for (const r of rows) {
+        const provider = r.provider as LlmProviderId
+        byProvider.set(provider, {
+          id: String(r.id),
+          scope: 'user',
+          provider,
+          label: String(r.label),
+          apiKey: decryptApiKey(String(r.key_ciphertext)),
+          baseUrl: String(r.base_url ?? ''),
+          defaultModel: String(r.default_model ?? ''),
+          allowedModels: this.parseAllowedModels(r.allowed_models),
+        })
+      }
+    }
+
+    return [...byProvider.values()]
   }
 
   /**

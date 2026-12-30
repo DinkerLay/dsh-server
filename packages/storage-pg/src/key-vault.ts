@@ -12,7 +12,7 @@ export const SUPPORTED_LLM_PROVIDERS: ReadonlyArray<{
     id: 'deepseek',
     name: 'DeepSeek',
     defaultBaseUrl: 'https://api.deepseek.com',
-    suggestedModels: ['deepseek-chat', 'deepseek-reasoner'],
+    suggestedModels: ['deepseek-flash', 'deepseek-v4-pro', 'deepseek-chat', 'deepseek-reasoner'],
   },
   {
     id: 'anthropic',

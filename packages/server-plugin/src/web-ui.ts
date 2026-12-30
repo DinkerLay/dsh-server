@@ -452,7 +452,7 @@ export function renderAdminPage(): string {
     <div class="tabs">
       <button class="tab-btn active" data-tab="users">用户与配额</button>
       <button class="tab-btn" data-tab="live">实时活跃会话与沙箱</button>
-      <button class="tab-btn" data-tab="keys">平台模型密钥</button>
+      <button class="tab-btn" data-tab="keys">平台模型与密钥</button>
       <button class="tab-btn" data-tab="invites">邀请码管理</button>
       <button class="tab-btn" data-tab="limits">并发与安全策略</button>
       <button class="tab-btn" data-tab="audit">审计日志</button>
@@ -473,7 +473,7 @@ export function renderAdminPage(): string {
         <table>
           <thead>
             <tr>
-              <th>用户</th><th>角色</th><th>状态</th><th>会话 / 在线</th><th>今日用量</th><th>并发配额 (会话/子树/总Agent)</th><th>沙箱完全授权 / BYOK</th><th>操作</th>
+              <th>用户</th><th>角色</th><th>状态</th><th>实时活跃 / 历史会话</th><th>今日用量</th><th>并发配额 (会话/子树/总Agent)</th><th>沙箱授权 / 密钥策略</th><th>操作</th>
             </tr>
           </thead>
           <tbody id="tb-users"></tbody>
@@ -497,8 +497,13 @@ export function renderAdminPage(): string {
     </section>
 
     <section class="card section hide" id="tab-keys">
-      <div class="section-head">
-        <h2>平台共享模型密钥（AES-256-GCM 加密存储 · 普通用户不可见明文）</h2>
+      <div class="section-head" style="flex-direction:column;align-items:stretch">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+          <h2>平台共享模型与密钥中心（AES-256-GCM 加密 · 严格多租户隔离）</h2>
+        </div>
+        <div style="background:rgba(79,140,255,.1);border:1px solid rgba(79,140,255,.28);border-radius:10px;padding:10px 14px;font-size:12.5px;color:#cbd5e1;line-height:1.6">
+          <b>隔离说明：</b>宿主机原生 <code>.credentials.yaml</code> 与管理员个人密钥<b>绝不会</b>暴露给普通用户。普通用户在工作台只能看到「自己在 <code>/keys</code> 添加的个人 BYOK 密钥」以及「下方已启用且在开放白名单内的平台共享密钥」（同时受用户配额中的「允许使用平台共享 Key」开关控制）。
+        </div>
         <form class="inline-form" id="f-create-pkey">
           <select class="input" name="provider">
             <option value="deepseek">DeepSeek</option>
@@ -509,15 +514,18 @@ export function renderAdminPage(): string {
           </select>
           <input class="input" name="label" placeholder="名称（如 团队DeepSeek）" required />
           <input class="input" name="apiKey" type="password" placeholder="API Key (sk-...)" required minlength="8" />
-          <input class="input" name="defaultModel" placeholder="默认模型（选填）" />
+          <input class="input" name="defaultModel" placeholder="默认模型（如 deepseek-flash）" />
+          <input class="input" name="allowedModels" placeholder="开放模型白名单（逗号分隔，留空=全部）" style="min-width:240px" />
           <input class="input" name="baseUrl" placeholder="Base URL（选填）" />
+          <button class="btn btn-sm" type="button" id="btn-test-new-pkey">测试连通 & 拉取模型</button>
           <button class="btn btn-primary btn-sm" type="submit">+ 添加平台密钥</button>
         </form>
+        <div id="pkey-test-out" style="font-size:12.5px;color:var(--muted);min-height:18px"></div>
       </div>
       <div style="overflow-x:auto">
         <table>
           <thead>
-            <tr><th>供应商</th><th>名称</th><th>掩码</th><th>默认模型</th><th>Base URL</th><th>状态</th><th>操作</th></tr>
+            <tr><th>供应商</th><th>名称</th><th>掩码</th><th>默认模型</th><th>开放模型白名单</th><th>Base URL</th><th>状态</th><th>操作</th></tr>
           </thead>
           <tbody id="tb-pkeys"></tbody>
         </table>
@@ -556,9 +564,10 @@ export function renderAdminPage(): string {
       </form>
       <div style="margin-top:20px;color:var(--muted);font-size:13px;line-height:1.7">
         <div><b>已生效的安全不变量：</b></div>
+        <div>• 已关闭单机 DeepSeek 账号登录与宿主机原生 Models 配置入口，统一由 DSH Server 账号 + 个人 BYOK / 平台共享密钥体系驱动。</div>
         <div>• 普通用户已锁定所有 Cordis 插件管理、插件市场、动态 Cordis 执行、全局 Credentials 与全局 Settings 修改接口，并在前端 <code>__DSH_BOOT__</code> 自动裁剪管理面板插件。</div>
-        <div>• 已封禁宿主机 <code>danger-full-access</code>，仅开放 <code>read-only</code>、<code>workspace-write</code> 与 <code>workspace-auto</code>（沙箱内完全授权）；<code>web_fetch</code> 已启用双层 SSRF 内网/元数据防护。</div>
-        <div>• WebSocket <code>/api/remote.mux</code> 与 <code>$events</code> 流已按用户逐帧隔离，BYOK 密钥运行时动态注入 LLM 并在流式回调中实时核算 Token 写入 PostgreSQL。</div>
+        <div>• 已封禁宿主机 <code>danger-full-access</code>，仅开放 <code>read-only</code>、<code>workspace-write</code> 与 <code>workspace-auto</code>（沙箱内完全授权）；<code>directoryPicker</code> 严格囚禁在个人沙箱目录内。</div>
+        <div>• WebSocket <code>/api/remote.mux</code>、<code>workspace.follow</code> 与 <code>$events</code> 流已按用户逐帧隔离，BYOK 密钥运行时动态注入 LLM 并在流式回调中实时核算 Token 写入 PostgreSQL。</div>
       </div>
     </section>
 
@@ -617,7 +626,12 @@ export function renderAdminPage(): string {
       return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
     }
 
+    function parseModelList(raw) {
+      return String(raw || '').split(/[,\\s]+/).map(s => s.trim()).filter(Boolean);
+    }
+
     let usersCache = [];
+    let pkeysCache = [];
 
     async function refreshAll() {
       const [ov, users, liveOps, pkeys, invites, audit] = await Promise.all([
@@ -629,6 +643,7 @@ export function renderAdminPage(): string {
         api('/api/dsh-server/admin/audit?limit=80'),
       ]);
       usersCache = users.users || [];
+      pkeysCache = pkeys.keys || [];
 
       const l = ov.live;
       const s = ov.stats;
@@ -647,16 +662,22 @@ export function renderAdminPage(): string {
 
       document.getElementById('tb-users').innerHTML = usersCache.map(u => {
         const q = u.quota;
+        const la = u.liveActive || { rootSessions: 0, subagents: 0, totalAgents: 0, ws: 0 };
         return '<tr>' +
           '<td><b>' + esc(u.username) + '</b><div style="color:var(--muted);font-size:12px">' + esc(u.displayName) + '</div></td>' +
           '<td><span class="badge ' + (u.role === 'admin' ? 'badge-admin' : 'badge-user') + '">' + esc(u.role) + '</span></td>' +
           '<td><span class="badge ' + (u.status === 'active' ? 'badge-active' : 'badge-disabled') + '">' + (u.status === 'active' ? '启用' : '已禁用') + '</span></td>' +
-          '<td>' + (u.ownedSessions ?? 0) + ' 会话 · ' + (u.activeAuthSessions ?? 0) + ' 在线</td>' +
+          '<td><div>活跃 <code>' + la.rootSessions + '/' + q.maxActiveSessions + '</code> · WS <code>' + la.ws + '</code></div><div style="color:var(--muted);font-size:12px">历史 ' + (u.ownedSessions ?? 0) + ' 会话 · ' + (u.activeAuthSessions ?? 0) + ' 登录态</div></td>' +
           '<td>' + (u.todayRequests ?? 0) + ' 次 · ' + (u.todayTokens ?? 0) + ' tok</td>' +
           '<td><code>' + q.maxActiveSessions + ' / ' + q.maxSubagentsPerTree + ' / ' + q.maxTotalActiveAgents + '</code></td>' +
-          '<td>' + (q.allowSandboxAuto ? '<span class="badge badge-active">沙箱Auto</span>' : '<span class="badge badge-disabled">禁Auto</span>') + ' ' + (q.allowByok ? '<span class="badge badge-admin">BYOK</span>' : '') + '</td>' +
+          '<td>' +
+            (q.allowSandboxAuto ? '<span class="badge badge-active">沙箱Auto</span> ' : '<span class="badge badge-disabled">禁Auto</span> ') +
+            (q.allowByok ? '<span class="badge badge-admin">BYOK</span> ' : '') +
+            (q.allowPlatformKeys ? '<span class="badge badge-active">平台Key</span>' : '<span class="badge badge-disabled">禁平台Key</span>') +
+          '</td>' +
           '<td class="row-actions">' +
             '<button class="btn btn-sm" onclick="openQuota(\\'' + esc(u.id) + '\\')">配额</button>' +
+            '<button class="btn btn-sm" onclick="releaseUserSessions(\\'' + esc(u.id) + '\\',\\'' + esc(u.username) + '\\')">释放会话槽</button>' +
             '<button class="btn btn-sm" onclick="toggleStatus(\\'' + esc(u.id) + '\\',\\'' + (u.status === 'active' ? 'disabled' : 'active') + '\\')">' + (u.status === 'active' ? '禁用' : '启用') + '</button>' +
             '<button class="btn btn-sm" onclick="toggleRole(\\'' + esc(u.id) + '\\',\\'' + (u.role === 'admin' ? 'user' : 'admin') + '\\')">改角色</button>' +
             '<button class="btn btn-sm" onclick="resetPw(\\'' + esc(u.id) + '\\')">改密</button>' +
@@ -679,19 +700,25 @@ export function renderAdminPage(): string {
         '</tr>'
       ).join('') || '<tr><td colspan="7" style="color:var(--muted)">当前没有运行中的活跃会话或 Subagent。</td></tr>';
 
-      document.getElementById('tb-pkeys').innerHTML = (pkeys.keys || []).map(k =>
-        '<tr>' +
+      document.getElementById('tb-pkeys').innerHTML = pkeysCache.map(k => {
+        const allowList = Array.isArray(k.allowedModels) && k.allowedModels.length > 0
+          ? k.allowedModels.map(m => '<code>' + esc(m) + '</code>').join(' ')
+          : '<span style="color:var(--muted)">全部模型</span>';
+        return '<tr>' +
           '<td><span class="badge badge-admin">' + esc(k.provider) + '</span></td>' +
           '<td><b>' + esc(k.label) + '</b>' + (k.isDefault ? ' <span class="badge badge-active">默认</span>' : '') + '</td>' +
           '<td><code>' + esc(k.keyHint) + '</code></td>' +
           '<td><code>' + esc(k.defaultModel || '-') + '</code></td>' +
+          '<td style="max-width:220px;line-height:1.7">' + allowList + '</td>' +
           '<td style="color:var(--muted);font-size:12px">' + esc(k.baseUrl || '-') + '</td>' +
           '<td><span class="badge ' + (k.enabled ? 'badge-active' : 'badge-disabled') + '">' + (k.enabled ? '启用' : '停用') + '</span></td>' +
           '<td class="row-actions">' +
+            '<button class="btn btn-sm" onclick="testSavedPKey(\\'' + esc(k.id) + '\\',\\'' + esc(k.label) + '\\')">测试连通</button>' +
+            '<button class="btn btn-sm" onclick="editPKeyModels(\\'' + esc(k.id) + '\\')">开放模型</button>' +
             '<button class="btn btn-sm" onclick="togglePKey(\\'' + esc(k.id) + '\\',' + (!k.enabled) + ')">' + (k.enabled ? '停用' : '启用') + '</button>' +
             '<button class="btn btn-sm btn-danger" onclick="delPKey(\\'' + esc(k.id) + '\\')">删除</button>' +
-          '</td></tr>'
-      ).join('') || '<tr><td colspan="7" style="color:var(--muted)">尚未配置平台共享密钥，用户仍可在「我的模型密钥」页配置个人 DeepSeek / Claude / Gemini Key。</td></tr>';
+          '</td></tr>';
+      }).join('') || '<tr><td colspan="8" style="color:var(--muted)">尚未配置平台共享密钥。普通用户仅能使用在「我的模型密钥 (/keys)」中配置的个人 BYOK 密钥。</td></tr>';
 
       document.getElementById('tb-invites').innerHTML = (invites.invites || []).map(inv => {
         const regUrl = location.origin + '/register?code=' + encodeURIComponent(inv.code);
@@ -754,6 +781,11 @@ export function renderAdminPage(): string {
       await refreshAll();
     };
 
+    window.releaseUserSessions = async (uid, username) => {
+      const res = await api('/api/dsh-server/admin/users/' + encodeURIComponent(uid) + '/release-sessions', { method: 'POST' });
+      alert('已释放用户 ' + username + ' 的活跃会话并发槽（共释放 ' + (res.released || 0) + ' 个）');
+      await refreshAll();
+    };
     window.toggleStatus = async (uid, status) => {
       await api('/api/dsh-server/admin/users/' + encodeURIComponent(uid), { method: 'PATCH', body: JSON.stringify({ status }) });
       await refreshAll();
@@ -792,6 +824,38 @@ export function renderAdminPage(): string {
       await api('/api/dsh-server/admin/invites/' + encodeURIComponent(code), { method: 'DELETE' });
       await refreshAll();
     };
+    function renderKeyTestResult(el, label, r) {
+      if (r.ok) {
+        const ids = (r.models || []).slice(0, 12).map(m => '<code>' + esc(m.id) + '</code>').join(' ');
+        const more = (r.models || []).length > 12 ? ' 等共 ' + r.models.length + ' 个' : '';
+        el.innerHTML = '<span class="ok">✓ [' + esc(label) + '] 连通成功（' + r.latencyMs + 'ms）</span>' +
+          (ids ? ' · 发现模型：' + ids + more : ' · 接口可用');
+      } else {
+        el.innerHTML = '<span class="err">✗ [' + esc(label) + '] 连通失败（' + (r.latencyMs || 0) + 'ms）：' + esc(r.error || '未知错误') + '</span>';
+      }
+    }
+    window.testSavedPKey = async (id, label) => {
+      const out = document.getElementById('pkey-test-out');
+      out.textContent = '正在测试平台密钥「' + label + '」连通性...';
+      try {
+        const r = await api('/api/dsh-server/admin/platform-keys/test', { method: 'POST', body: JSON.stringify({ keyId: id }) });
+        renderKeyTestResult(out, label, r);
+      } catch (err) {
+        out.innerHTML = '<span class="err">测试异常：' + esc(err.message) + '</span>';
+      }
+    };
+    window.editPKeyModels = async (id) => {
+      const k = pkeysCache.find(x => x.id === id);
+      if (!k) return;
+      const cur = Array.isArray(k.allowedModels) ? k.allowedModels.join(', ') : '';
+      const next = prompt('请输入允许向普通用户开放的模型 ID 白名单（逗号分隔，留空表示开放该渠道全部模型）：', cur);
+      if (next === null) return;
+      await api('/api/dsh-server/admin/platform-keys/' + encodeURIComponent(id), {
+        method: 'PATCH',
+        body: JSON.stringify({ allowedModels: parseModelList(next) }),
+      });
+      await refreshAll();
+    };
     window.togglePKey = async (id, enabled) => {
       await api('/api/dsh-server/admin/platform-keys/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ enabled }) });
       await refreshAll();
@@ -799,6 +863,27 @@ export function renderAdminPage(): string {
     window.delPKey = async (id) => {
       await api('/api/dsh-server/admin/platform-keys/' + encodeURIComponent(id), { method: 'DELETE' });
       await refreshAll();
+    };
+
+    document.getElementById('btn-test-new-pkey').onclick = async () => {
+      const out = document.getElementById('pkey-test-out');
+      const fd = new FormData(document.getElementById('f-create-pkey'));
+      const apiKey = String(fd.get('apiKey') || '').trim();
+      if (!apiKey) { out.innerHTML = '<span class="err">请先填入 API Key 再测试</span>'; return; }
+      out.textContent = '正在测试密钥连通性并拉取可用模型...';
+      try {
+        const r = await api('/api/dsh-server/admin/platform-keys/test', {
+          method: 'POST',
+          body: JSON.stringify({
+            provider: fd.get('provider'),
+            apiKey,
+            baseUrl: fd.get('baseUrl'),
+          }),
+        });
+        renderKeyTestResult(out, String(fd.get('label') || fd.get('provider')), r);
+      } catch (err) {
+        out.innerHTML = '<span class="err">测试失败：' + esc(err.message) + '</span>';
+      }
     };
 
     document.getElementById('f-create-user').onsubmit = async (e) => {
@@ -827,6 +912,7 @@ export function renderAdminPage(): string {
           label: fd.get('label'),
           apiKey: fd.get('apiKey'),
           defaultModel: fd.get('defaultModel'),
+          allowedModels: parseModelList(fd.get('allowedModels')),
           baseUrl: fd.get('baseUrl'),
           isDefault: true,
         }),
@@ -918,7 +1004,7 @@ export function renderUserKeysPage(): string {
         <div>
           <label>模型供应商</label>
           <select class="input" name="provider" id="sel-prov">
-            <option value="deepseek">DeepSeek (deepseek-chat / deepseek-reasoner)</option>
+            <option value="deepseek">DeepSeek (deepseek-flash / deepseek-v4-pro / deepseek-chat)</option>
             <option value="anthropic">Anthropic Claude (claude-sonnet-4 / opus)</option>
             <option value="gemini">Google Gemini (gemini-2.5-pro / flash)</option>
             <option value="openai">OpenAI (gpt-4.1 / o4-mini)</option>
@@ -927,10 +1013,14 @@ export function renderUserKeysPage(): string {
         </div>
         <div><label>备注名称</label><input class="input" name="label" placeholder="如：我的 DeepSeek / 个人 Claude" required /></div>
         <div><label>API Key（加密存储）</label><input class="input" name="apiKey" type="password" placeholder="sk-... / AIza..." required minlength="8" /></div>
-        <div><label>默认模型（选填）</label><input class="input" name="defaultModel" placeholder="留空使用供应商推荐模型" /></div>
+        <div><label>默认模型（选填）</label><input class="input" name="defaultModel" id="inp-def-model" placeholder="留空使用供应商推荐模型" /></div>
         <div><label>自定义 Base URL（选填）</label><input class="input" name="baseUrl" placeholder="留空使用官方 API 地址" /></div>
-        <div style="display:flex;align-items:flex-end"><button class="btn btn-primary" style="width:100%" type="submit">保存加密密钥</button></div>
+        <div style="display:flex;align-items:flex-end;gap:8px">
+          <button class="btn" type="button" id="btn-test-key" style="flex:1">测试连通 & 拉取模型</button>
+          <button class="btn btn-primary" type="submit" style="flex:1">保存加密密钥</button>
+        </div>
       </form>
+      <div id="key-test-out" style="font-size:12.5px;color:var(--muted);margin-top:10px;line-height:1.7"></div>
       <div class="err" id="err"></div>
     </div>
 
@@ -944,11 +1034,25 @@ export function renderUserKeysPage(): string {
 
     <div class="card">
       <h2 style="margin:0 0 6px;font-size:16px">平台管理员已开放的共享渠道（无需自备 Key）</h2>
-      <div id="plat-list" style="color:var(--muted);font-size:13px;margin-top:8px"></div>
+      <div id="plat-list" style="color:var(--muted);font-size:13px;margin-top:8px;line-height:1.8"></div>
     </div>
   </main>
   <script>
     function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+    function renderTestOut(label, r) {
+      const out = document.getElementById('key-test-out');
+      if (r.ok) {
+        const pills = (r.models || []).slice(0, 12).map(m =>
+          '<button type="button" class="btn btn-sm" style="margin:2px 4px 2px 0;padding:2px 8px;font-size:11.5px" onclick="pickModel(\\'' + esc(m.id) + '\\')">' + esc(m.id) + '</button>'
+        ).join('');
+        const more = (r.models || []).length > 12 ? ' 等共 ' + r.models.length + ' 个' : '';
+        out.innerHTML = '<span class="ok">✓ [' + esc(label) + '] 连通成功（' + r.latencyMs + 'ms）</span>' +
+          (pills ? '<div style="margin-top:4px">可用模型（点击填入默认模型）：' + pills + more + '</div>' : ' · 接口认证通过');
+      } else {
+        out.innerHTML = '<span class="err">✗ [' + esc(label) + '] 连通失败（' + (r.latencyMs || 0) + 'ms）：' + esc(r.error || '认证或网络错误') + '</span>';
+      }
+    }
+    window.pickModel = (id) => { document.getElementById('inp-def-model').value = id; };
     async function load(){
       const res = await fetch('/api/dsh-server/keys');
       const data = await res.json();
@@ -960,7 +1064,8 @@ export function renderUserKeysPage(): string {
           '<td><code>' + esc(k.keyHint) + '</code></td>' +
           '<td><code>' + esc(k.defaultModel || '-') + '</code></td>' +
           '<td><span class="badge ' + (k.enabled ? 'badge-active' : 'badge-disabled') + '">' + (k.enabled ? '启用' : '停用') + '</span></td>' +
-          '<td style="display:flex;gap:6px">' +
+          '<td style="display:flex;gap:6px;flex-wrap:wrap">' +
+            '<button class="btn btn-sm" onclick="testSaved(\\'' + esc(k.id) + '\\',\\'' + esc(k.label) + '\\')">测试连通</button>' +
             '<button class="btn btn-sm" onclick="setDef(\\'' + esc(k.id) + '\\')">设为默认</button>' +
             '<button class="btn btn-sm" onclick="toggle(\\'' + esc(k.id) + '\\',' + (!k.enabled) + ')">' + (k.enabled ? '停用' : '启用') + '</button>' +
             '<button class="btn btn-sm btn-danger" onclick="del(\\'' + esc(k.id) + '\\')">删除</button>' +
@@ -969,12 +1074,47 @@ export function renderUserKeysPage(): string {
 
       const plats = data.platformProviders || [];
       document.getElementById('plat-list').innerHTML = plats.length
-        ? plats.map(p => '<span class="badge badge-active" style="margin-right:8px">' + esc(p.provider) + ' · ' + esc(p.defaultModel || p.label) + '</span>').join('')
-        : '当前管理员未配置平台共享渠道，请添加你的个人 API Key。';
+        ? plats.map(p => {
+            const allow = Array.isArray(p.allowedModels) && p.allowedModels.length > 0
+              ? ' · 开放模型: ' + p.allowedModels.join(', ')
+              : ' · 开放全部模型';
+            return '<div style="margin-bottom:6px"><span class="badge badge-active">' + esc(p.provider) + '</span> <b>' + esc(p.label) + '</b>' + esc(allow) + '</div>';
+          }).join('')
+        : '当前管理员未向普通用户开放平台共享渠道，请先在上方添加你的个人 API Key。';
     }
+    window.testSaved = async (id, label) => {
+      const out = document.getElementById('key-test-out');
+      out.textContent = '正在测试密钥「' + label + '」连通性...';
+      const res = await fetch('/api/dsh-server/keys/test', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ keyId: id }),
+      });
+      const r = await res.json().catch(() => ({ ok: false, error: 'HTTP ' + res.status }));
+      renderTestOut(label, r);
+    };
     window.setDef = async (id) => { await fetch('/api/dsh-server/keys/' + encodeURIComponent(id), { method:'PATCH', headers:{'content-type':'application/json'}, body: JSON.stringify({ isDefault: true }) }); await load(); };
     window.toggle = async (id, enabled) => { await fetch('/api/dsh-server/keys/' + encodeURIComponent(id), { method:'PATCH', headers:{'content-type':'application/json'}, body: JSON.stringify({ enabled }) }); await load(); };
     window.del = async (id) => { await fetch('/api/dsh-server/keys/' + encodeURIComponent(id), { method:'DELETE' }); await load(); };
+    document.getElementById('btn-test-key').onclick = async () => {
+      const err = document.getElementById('err'); err.textContent = '';
+      const out = document.getElementById('key-test-out');
+      const fd = new FormData(document.getElementById('f-add'));
+      const apiKey = String(fd.get('apiKey') || '').trim();
+      if (!apiKey) { out.innerHTML = '<span class="err">请先填入 API Key 再测试</span>'; return; }
+      out.textContent = '正在测试密钥连通性并拉取可用模型...';
+      const res = await fetch('/api/dsh-server/keys/test', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          provider: fd.get('provider'),
+          apiKey,
+          baseUrl: fd.get('baseUrl'),
+        }),
+      });
+      const r = await res.json().catch(() => ({ ok: false, error: 'HTTP ' + res.status }));
+      renderTestOut(String(fd.get('label') || fd.get('provider')), r);
+    };
     document.getElementById('f-add').onsubmit = async (e) => {
       e.preventDefault();
       const err = document.getElementById('err'); err.textContent = '';
@@ -1228,6 +1368,22 @@ export function renderUserOverlayScript(): string {
   bar.appendChild(logoutLink);
 
   document.body.appendChild(bar);
+
+  if (!info.isAdmin && typeof fetch === 'function') {
+    fetch('/api/dsh-server/me', { credentials: 'same-origin' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (me) {
+        if (!me || !Array.isArray(me.effectiveProviders)) return;
+        if (me.effectiveProviders.length === 0) {
+          keysLink.textContent = '模型密钥 · 待配置';
+          keysLink.style.background = 'rgba(245,158,11,.26)';
+          keysLink.style.borderColor = 'rgba(245,158,11,.55)';
+          keysLink.style.color = '#fde68a';
+          keysLink.title = '当前账号尚无可用模型密钥，请先添加个人 BYOK Key 或联系管理员开放平台共享密钥';
+        }
+      })
+      .catch(function () {});
+  }
 })();`
 }
 

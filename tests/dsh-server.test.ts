@@ -200,7 +200,7 @@ describe('Cordis RBAC Lockdown & Sandboxed Full Access Ceiling', () => {
       'settings.mutate',
       'settings.replace',
       'models.initializeDefaultModel',
-      'directoryPicker.list',
+      'directoryPicker.pick',
       'desktopFiles.open',
       'cuaAccess.requestPermission',
       'remoteConnection.create',
@@ -211,6 +211,10 @@ describe('Cordis RBAC Lockdown & Sandboxed Full Access Ceiling', () => {
       expect(evaluateMethodPolicy(bob, bob.quota, ep).allowed, `expected ${ep} denied for user`).toBe(false)
       expect(evaluateMethodPolicy(admin, admin.quota, ep).allowed, `expected ${ep} allowed for admin`).toBe(true)
     }
+
+    // Sandbox-jailed directoryPicker browse & folder creation are allowed for ordinary users
+    expect(evaluateMethodPolicy(bob, bob.quota, 'directoryPicker.list').allowed).toBe(true)
+    expect(evaluateMethodPolicy(bob, bob.quota, 'directoryPicker.createDirectory').allowed).toBe(true)
   })
 
   it('hard-blocks danger-full-access and auto, while gating workspace-auto by per-user quota', async () => {
@@ -1017,6 +1021,325 @@ describe('Phases 1-4: Plugin Compiler, Per-User Frontend Profiles/Plugins, Boot 
     expect(sanitizeOpenUiUrl('//evil.example/xss')).toBeNull()
   })
 })
+
+describe('Unified Multi-Tenant Isolation (WorkspaceFeed 0.4.0, Models/BYOK, UI Strip, Quota Recovery)', () => {
+  it('filters DSH 0.4.0 WorkspaceFeed baseline.value.items, environments, upsert, order, archived and pinned frames strictly per user', async () => {
+    const bob = (await store.findUserByUsername('bob'))!
+    const ownedWorkspaces = new Set(['ws_bob_default'])
+    const ownedSessions = new Set(['sess_bob_1'])
+    const ownedEnvs = new Set<string>()
+    const lookup = {
+      ownsWorkspace: async (id: string) => ownedWorkspaces.has(id),
+      ownsSession: async (id: string) => ownedSessions.has(id),
+      trackEnvironment: (envId: string) => ownedEnvs.add(envId),
+      hasEnvironment: (envId: string) => ownedEnvs.has(envId),
+    }
+
+    // 1. Baseline frame containing both admin's folders and bob's workspace (exact DSH 0.4.0 WorkspaceFeed wire format)
+    const baseline = {
+      type: 'baseline',
+      value: {
+        items: [
+          {
+            workspaceId: 'ws_admin_1',
+            title: 'workspace',
+            path: '/dsh/workspace',
+            defaultEnvironmentId: 'env_admin',
+            sessionIds: ['sess_admin_1'],
+          },
+          {
+            workspaceId: 'ws_bob_default',
+            title: 'default',
+            path: `${bob.sandboxRoot}/default`,
+            defaultEnvironmentId: 'env_bob',
+            sessionIds: ['sess_bob_1', 'sess_other_leak'],
+          },
+        ],
+        environments: [
+          { environmentId: 'env_admin', name: 'Admin Host' },
+          { environmentId: 'env_bob', name: 'Bob Sandbox' },
+        ],
+        archivedSessionIds: ['sess_admin_1', 'sess_bob_1'],
+        pinnedSessionIds: ['sess_admin_1', 'sess_bob_1'],
+      },
+    }
+
+    const filteredBaselineRes = await filterStreamFrameForUser('workspace.follow', baseline, lookup)
+    expect(filteredBaselineRes.keep).toBe(true)
+    const filteredBaseline = filteredBaselineRes.value as any
+    expect(filteredBaseline.value.items).toHaveLength(1)
+    expect(filteredBaseline.value.items[0].workspaceId).toBe('ws_bob_default')
+    expect(filteredBaseline.value.items[0].sessionIds).toEqual(['sess_bob_1'])
+    expect(filteredBaseline.value.environments.map((e: any) => e.environmentId)).toEqual(['env_bob'])
+    expect(filteredBaseline.value.archivedSessionIds).toEqual(['sess_bob_1'])
+    expect(filteredBaseline.value.pinnedSessionIds).toEqual(['sess_bob_1'])
+
+    // 2. Incremental upsert of admin's workspace MUST be dropped completely
+    const adminUpsert = await filterStreamFrameForUser(
+      'workspace.follow',
+      { type: 'upsert', workspace: { workspaceId: 'ws_admin_2', title: 'test', sessionIds: [] } },
+      lookup,
+    )
+    expect(adminUpsert.keep).toBe(false)
+
+    // 3. Incremental order/archived/pinned MUST strip foreign IDs
+    const orderFrameRes = await filterStreamFrameForUser(
+      'workspace.follow',
+      { type: 'order', workspaceIds: ['ws_admin_1', 'ws_bob_default', 'ws_admin_2'] },
+      lookup,
+    )
+    expect(orderFrameRes.keep).toBe(true)
+    expect((orderFrameRes.value as any).workspaceIds).toEqual(['ws_bob_default'])
+
+    // 4. Environment update for foreign env MUST be dropped; owned env passes
+    expect(
+      (
+        await filterStreamFrameForUser(
+          'workspace.follow',
+          { type: 'environment', environment: { environmentId: 'env_admin' } },
+          lookup,
+        )
+      ).keep,
+    ).toBe(false)
+    expect(
+      (
+        await filterStreamFrameForUser(
+          'workspace.follow',
+          { type: 'environment', environment: { environmentId: 'env_bob' } },
+          lookup,
+        )
+      ).keep,
+    ).toBe(true)
+  })
+
+  it('strips single-user DeepSeek Account & native Models UI plugins for BOTH admins and users', () => {
+    const graph = {
+      entries: [
+        { id: '@deepseek-ai/dsh-client-ui-conversation', url: '/conv.js', rev: '1' },
+        { id: '@deepseek-ai/dsh-client-ui-settings-account', url: '/acc.js', rev: '1' },
+        { id: '@deepseek-ai/dsh-client-ui-account-notifications', url: '/notif.js', rev: '1' },
+        { id: '@deepseek-ai/dsh-client-ui-settings-models', url: '/models.js', rev: '1' },
+        { id: '@deepseek-ai/dsh-client-ui-directory-picker-browse', url: '/picker.js', rev: '1' },
+      ],
+      batches: [
+        {
+          phase: 'application',
+          url: '/app.js',
+          rev: '1',
+          entries: [
+            '@deepseek-ai/dsh-client-ui-conversation',
+            '@deepseek-ai/dsh-client-ui-settings-account',
+            '@deepseek-ai/dsh-client-ui-account-notifications',
+            '@deepseek-ai/dsh-client-ui-settings-models',
+            '@deepseek-ai/dsh-client-ui-directory-picker-browse',
+          ],
+        },
+      ],
+    }
+
+    for (const role of ['admin', 'user'] as const) {
+      const table: any[] = [{ kind: 'global', name: '__DSH_BOOT__', value: graph }]
+      const res = composeUserBootInjections(table, {
+        role,
+        profile: DEFAULT_USER_FRONTEND_PROFILE,
+        userPlugins: [],
+        featuresCatalog: {},
+      })
+      const ids = new Set(table[0].value.entries.map((e: any) => e.id))
+      expect(ids.has('@deepseek-ai/dsh-client-ui-settings-account')).toBe(false)
+      expect(ids.has('@deepseek-ai/dsh-client-ui-account-notifications')).toBe(false)
+      expect(ids.has('@deepseek-ai/dsh-client-ui-settings-models')).toBe(false)
+      // Sandbox-jailed directory picker remains available for both admin & user
+      expect(ids.has('@deepseek-ai/dsh-client-ui-directory-picker-browse')).toBe(true)
+      expect(res.removed).toContain('@deepseek-ai/dsh-client-ui-settings-models')
+    }
+  })
+
+  it('recovers stale/stuck concurrency slots via releaseAllUserSessions and pruneStaleSessions', async () => {
+    const bob = (await store.findUserByUsername('bob'))!
+    const qm = new QuotaConcurrencyManager(store)
+    const fakeQuota = {
+      maxActiveSessions: 2,
+      maxSubagentsPerTree: 2,
+      maxTotalActiveAgents: 4,
+      dailyRequestLimit: 100,
+      dailyTokenLimit: 100_000,
+      workspaceQuotaMb: 1024,
+      allowSandboxAuto: true,
+      allowSandboxNetwork: false,
+      allowByok: true,
+      allowPlatformKeys: true,
+    }
+    expect((await qm.admitRootSession(bob, fakeQuota, 'sess_1')).allowed).toBe(true)
+    expect((await qm.admitRootSession(bob, fakeQuota, 'sess_2')).allowed).toBe(true)
+    expect((await qm.admitRootSession(bob, fakeQuota, 'sess_3')).allowed).toBe(false)
+
+    // Admin force-release frees all stuck slots cleanly
+    expect(qm.releaseAllUserSessions(bob.id)).toBe(2)
+    expect(qm.getUserActiveCounts(bob.id).rootSessions).toBe(0)
+    expect((await qm.admitRootSession(bob, fakeQuota, 'sess_3')).allowed).toBe(true)
+
+    // Prune with maxAgeMs=-1 sweeps stale entries immediately
+    expect(qm.pruneStaleSessions(-1)).toBeGreaterThanOrEqual(1)
+    expect(qm.getUserActiveCounts(bob.id).rootSessions).toBe(0)
+  })
+
+  it('strictly isolates host credentials from non-admins and enforces platform allowedModels whitelist', async () => {
+    const admin = (await store.findUserByUsername('admin1'))!
+    const isolatedUser = await store.createUser({
+      username: 'isolated_no_keys',
+      password: 'password-isolated-1',
+      role: 'user',
+    })
+
+    // Ensure no platform keys exist right now
+    for (const pk of await store.listPlatformProviderKeys()) {
+      await store.deleteProviderKey(pk.id, admin.id, true)
+    }
+
+    // Fake Cordis host with a host-level native DeepSeek key in `.credentials.yaml`
+    const listeners = new Map<string, Array<(...args: any[]) => any>>()
+    const registerOn = (name: string, fn: (...args: any[]) => any) => {
+      const arr = listeners.get(name) ?? []
+      arr.push(fn)
+      listeners.set(name, arr)
+      return () => {}
+    }
+    const hostCreds = {
+      resolve: async (ref: string) =>
+        ref === 'DEEPSEEK_API_KEY' ? { value: 'sk-host-secret-admin-only', source: 'file' } : undefined,
+      describe: async (ref: string) => ({
+        configured: ref === 'DEEPSEEK_API_KEY',
+        source: 'file',
+        writable: true,
+      }),
+      readRecord: async (key: string) =>
+        key === 'llm-pi-ai/openai' ? { kind: 'api-key', key: 'sk-host-openai' } : undefined,
+      describeRecord: async (key: string) => ({
+        configured: key === 'llm-pi-ai/openai',
+        kind: 'api-key',
+        writable: true,
+      }),
+      listRecords: async () => ['llm-pi-ai/openai'],
+    }
+    const fakeCatalog = {
+      catalog: async () => ({
+        routableProviders: ['deepseek-api-key', 'openai'],
+        default: { provider: 'deepseek-api-key', model: 'deepseek-flash' },
+        groups: [
+          {
+            id: 'deepseek-api-key',
+            name: 'DeepSeek API',
+            models: [
+              { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash' },
+              { id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro' },
+            ],
+          },
+        ],
+      }),
+    }
+    const fakeLlm = {
+      listModels: async () => [],
+    }
+    const noopLogger = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }
+    const fakeCtx: any = {
+      inject: (deps: string[], fn: (c: any) => void) => {
+        if (deps.includes('credentials')) {
+          fn({ get: () => hostCreds, effect: (cb: () => void) => cb(), logger: () => noopLogger })
+        }
+        if (deps.includes('modelController')) {
+          fn({ get: () => fakeCatalog, effect: (cb: () => void) => cb(), logger: () => noopLogger })
+        }
+        if (deps.includes('llm')) {
+          fn({
+            get: () => fakeLlm,
+            effect: (cb: () => void) => cb(),
+            logger: () => noopLogger,
+          })
+        }
+      },
+      on: registerOn,
+      logger: () => noopLogger,
+      get: () => undefined,
+    }
+    const qm = new QuotaConcurrencyManager(store)
+    installLlmByokBridge(fakeCtx, store, qm)
+
+    const userCtx = {
+      user: isolatedUser,
+      quota: isolatedUser.quota,
+      sessionToken: 'tok-iso',
+      isAdmin: false,
+    }
+    const adminCtx = {
+      user: admin,
+      quota: admin.quota,
+      sessionToken: 'tok-adm',
+      isAdmin: true,
+    }
+
+    // 1. Non-admin with NO personal/platform keys MUST NOT see host credentials or host models!
+    await runWithUserContext(userCtx, async () => {
+      expect(await hostCreds.resolve('DEEPSEEK_API_KEY')).toBeUndefined()
+      expect(await hostCreds.listRecords()).toEqual([])
+      const cat = await fakeCatalog.catalog()
+      expect(cat.groups).toHaveLength(0)
+      expect(cat.routableProviders).toHaveLength(0)
+    })
+
+    // 2. Admin STILL sees host native key cleanly
+    await runWithUserContext(adminCtx, async () => {
+      const resolved = await hostCreds.resolve('DEEPSEEK_API_KEY')
+      expect(resolved?.value).toBe('sk-host-secret-admin-only')
+      const cat = await fakeCatalog.catalog()
+      expect(cat.groups.length).toBeGreaterThanOrEqual(1)
+    })
+
+    // 3. Admin adds a Platform DeepSeek key with allowedModels = ['deepseek-flash'] ONLY
+    const platKey = await store.createProviderKey({
+      scope: 'platform',
+      userId: null,
+      provider: 'deepseek',
+      label: 'Shared Flash Only',
+      apiKey: 'sk-platform-flash-only-123456',
+      defaultModel: 'deepseek-flash',
+      allowedModels: ['deepseek-flash'],
+      isDefault: true,
+    })
+
+    await runWithUserContext(userCtx, async () => {
+      // Credential resolves to the platform key, NOT the host key
+      const resolved = await hostCreds.resolve('DEEPSEEK_API_KEY')
+      expect(resolved?.value).toBe('sk-platform-flash-only-123456')
+
+      // Model catalog ONLY includes `deepseek-flash` (NOT `deepseek-v4-pro`)!
+      const cat = await fakeCatalog.catalog()
+      expect(cat.groups).toHaveLength(1)
+      expect(cat.groups[0]!.name).toContain('平台托管')
+      expect(cat.groups[0]!.models.map((m: any) => m.id)).toEqual(['deepseek-flash'])
+
+      // llm/stream waterfall MUST reject disallowed model `deepseek-v4-pro` with MODEL_NOT_ALLOWED / FORBIDDEN
+      const streamHook = listeners.get('llm/stream')![0]!
+      const chunks: any[] = []
+      for await (const chunk of streamHook(
+        { provider: 'deepseek-api-key', model: 'deepseek-v4-pro' },
+        () => (async function* () {
+          yield { type: 'text', text: 'SHOULD_NOT_RUN' }
+        })(),
+      )) {
+        chunks.push(chunk)
+      }
+      expect(chunks).toHaveLength(1)
+      expect(chunks[0]?.type).toBe('finish')
+      expect(chunks[0]?.reason?.kind).toBe('error')
+      expect(String(chunks[0]?.reason?.failure?.message ?? '')).toMatch(/未向普通用户开放平台模型/)
+    })
+
+    // Cleanup platform key
+    await store.deleteProviderKey(platKey.id, admin.id, true)
+  })
+})
+
 
 
 

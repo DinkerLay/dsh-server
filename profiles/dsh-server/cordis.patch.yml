@@ -47,6 +47,20 @@
 - id: authentication-token
   disabled: true
 
+# Disable single-user DeepSeek Account login & host-global Models settings UI
+# so multi-user login and per-user BYOK / platform model pools have one single source of truth.
+- id: llm-deepseek-account
+  disabled: true
+
+- id: ui-settings-account
+  disabled: true
+
+- id: ui-account-notifications
+  disabled: true
+
+- id: ui-settings-models
+  disabled: true
+
 # ── 1b. Enable right-sidebar sandboxed iframe browser (per-user toggleable via Boot Composer) ──
 - id: ui-sidebar-browser
   disabled: false

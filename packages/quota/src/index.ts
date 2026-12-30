@@ -87,7 +87,36 @@ export class QuotaConcurrencyManager {
     return { ...this.globalLimits }
   }
 
+  /** Auto-expire abandoned active session slots so crashed turns can never permanently lock out a user. */
+  pruneStaleSessions(maxAgeMs = Number(process.env.DSH_ACTIVE_SESSION_TTL_MS ?? 15 * 60_000)): number {
+    const now = Date.now()
+    let pruned = 0
+    for (const [userId, set] of [...this.userRootSessions.entries()]) {
+      for (const sid of [...set]) {
+        const startedAt = this.sessionStartTimes.get(sid) ?? 0
+        const limit = sid.startsWith('pending_') ? 60_000 : maxAgeMs
+        if (startedAt === 0 || now - startedAt > limit) {
+          this.releaseRootSession(userId, sid)
+          pruned++
+        }
+      }
+    }
+    return pruned
+  }
+
+  /** Force-release all active root sessions & subagent slots for a specific user (admin action / kick). */
+  releaseAllUserSessions(userId: string): number {
+    const set = this.userRootSessions.get(userId)
+    if (!set) return 0
+    const sids = [...set]
+    for (const sid of sids) {
+      this.releaseRootSession(userId, sid)
+    }
+    return sids.length
+  }
+
   getTotalActiveAgents(): number {
+    this.pruneStaleSessions()
     let total = 0
     for (const s of this.userRootSessions.values()) total += s.size
     for (const trees of this.userSubagents.values()) {
@@ -102,6 +131,7 @@ export class QuotaConcurrencyManager {
     totalAgents: number
     ws: number
   } {
+    this.pruneStaleSessions()
     const rootSessions = this.userRootSessions.get(userId)?.size ?? 0
     let subagents = 0
     const trees = this.userSubagents.get(userId)
@@ -159,8 +189,10 @@ export class QuotaConcurrencyManager {
     quota: UserQuota,
     sessionId: string,
   ): Promise<AdmissionResult> {
+    this.pruneStaleSessions()
     const existingSet = this.userRootSessions.get(user.id)
     if (existingSet?.has(sessionId)) {
+      this.sessionStartTimes.set(sessionId, Date.now())
       return { allowed: true }
     }
 
@@ -202,9 +234,7 @@ export class QuotaConcurrencyManager {
       this.userRootSessions.set(user.id, set)
     }
     set.add(sessionId)
-    if (!this.sessionStartTimes.has(sessionId)) {
-      this.sessionStartTimes.set(sessionId, Date.now())
-    }
+    this.sessionStartTimes.set(sessionId, Date.now())
     return { allowed: true }
   }
 

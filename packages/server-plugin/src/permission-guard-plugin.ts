@@ -51,10 +51,23 @@ export function apply(ctx: Context): void {
     on.call(ctx, 'agent/turn-stopping', (info: unknown) => {
       const server = getServer()
       if (!server || !info || typeof info !== 'object') return
-      const rec = info as { sessionId?: string }
-      if (!rec.sessionId) return
-      void server.store.getResourceOwner('session', rec.sessionId).then((ownerId) => {
-        if (ownerId) server.quota.releaseRootSession(ownerId, rec.sessionId!)
+      const rec = info as { sessionId?: string; agent?: { session?: { id?: string } } }
+      const sid = rec.sessionId ?? rec.agent?.session?.id
+      if (!sid) return
+      void server.store.getResourceOwner('session', sid).then((ownerId) => {
+        if (ownerId) server.quota.releaseRootSession(ownerId, sid)
+      })
+    })
+
+    on.call(ctx, 'agent/status', (info: unknown) => {
+      const server = getServer()
+      if (!server || !info || typeof info !== 'object') return
+      const rec = info as { status?: string; sessionId?: string; agent?: { session?: { id?: string } } }
+      if (!rec.status || rec.status === 'running') return
+      const sid = rec.sessionId ?? rec.agent?.session?.id
+      if (!sid) return
+      void server.store.getResourceOwner('session', sid).then((ownerId) => {
+        if (ownerId) server.quota.releaseRootSession(ownerId, sid)
       })
     })
   } catch {

@@ -27,7 +27,6 @@ export const ADMIN_ONLY_NAMESPACES = new Set<string>([
   'desktopFiles',
   'remoteConnection',
   'liveshareShares',
-  'directoryPicker',
   'execHostOption',
   'officePreview',
   'frameForwarding',
@@ -59,7 +58,7 @@ export const USER_ALLOWED_METHODS = new Set<string>([
   'session.wait',
   'session.attachment',
 
-  // Workspaces (ownership-checked + cwd forced inside user sandbox)
+  // Workspaces & sandbox-jailed directory browser (ownership-checked + cwd forced inside user sandbox)
   'workspace.create',
   'workspace.initializeDefault',
   'workspace.follow',
@@ -75,6 +74,8 @@ export const USER_ALLOWED_METHODS = new Set<string>([
   'workspace.unarchiveSession',
   'workspace.unpinSession',
   'workspace.updateEnvironment',
+  'directoryPicker.list',
+  'directoryPicker.createDirectory',
 
   // Workspace files & uploads (ownership + strict path containment)
   'workspaceFiles.changes',

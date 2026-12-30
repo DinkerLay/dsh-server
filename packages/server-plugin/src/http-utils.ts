@@ -182,6 +182,8 @@ export function isTrustedServerRequest(
 }
 
 export function getClientIp(req: IncomingMessage): string {
+  const cfIp = readHeader(req.headers, 'cf-connecting-ip')?.trim()
+  if (cfIp) return cfIp
   const xff = readHeader(req.headers, 'x-forwarded-for')
   if (xff) return xff.split(',')[0]?.trim() ?? ''
   return req.socket?.remoteAddress ?? ''
