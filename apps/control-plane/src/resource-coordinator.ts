@@ -30,26 +30,55 @@ export interface AutoscalerConfig {
   hostContentionMemPct: number
 }
 
-export const DEFAULT_AUTOSCALE_CONFIG: AutoscalerConfig = {
-  enabled: process.env.DSH_AUTOSCALE_ENABLED !== 'false',
-  tickIntervalMs: Math.max(2_000, Number(process.env.DSH_AUTOSCALE_TICK_MS ?? 5_000)),
-  minWorkers: Math.max(1, Number(process.env.DSH_AUTOSCALE_MIN_WORKERS ?? 2)),
-  maxWorkers: Math.max(2, Number(process.env.DSH_AUTOSCALE_MAX_WORKERS ?? 5)),
-  sandboxMinSlots: Math.max(1, Number(process.env.DSH_AUTOSCALE_SBX_MIN_SLOTS ?? 3)),
-  sandboxBaseSlots: Math.max(2, Number(process.env.DSH_AUTOSCALE_SBX_BASE_SLOTS ?? 6)),
-  sandboxMaxSlots: Math.max(4, Number(process.env.DSH_AUTOSCALE_SBX_MAX_SLOTS ?? 12)),
-  sandboxPerUserMin: Math.max(1, Number(process.env.DSH_AUTOSCALE_SBX_PER_USER_MIN ?? 2)),
-  sandboxPerUserMax: Math.max(2, Number(process.env.DSH_AUTOSCALE_SBX_PER_USER_MAX ?? 4)),
-  workerScaleUpElP99Ms: Number(process.env.DSH_AUTOSCALE_WORKER_EL_P99_MS ?? 80),
-  workerScaleUpAgentsPerWorker: Number(process.env.DSH_AUTOSCALE_WORKER_AGENTS_PER_NODE ?? 10),
-  workerScaleUpUsersPerWorker: Number(process.env.DSH_AUTOSCALE_WORKER_USERS_PER_NODE ?? 8),
-  workerScaleUpConsecutiveTicks: Math.max(1, Number(process.env.DSH_AUTOSCALE_UP_TICKS ?? 3)),
-  workerScaleDownConsecutiveTicks: Math.max(2, Number(process.env.DSH_AUTOSCALE_DOWN_TICKS ?? 24)),
-  workerScaleUpCooldownMs: Math.max(5_000, Number(process.env.DSH_AUTOSCALE_UP_COOLDOWN_MS ?? 45_000)),
-  workerScaleDownCooldownMs: Math.max(10_000, Number(process.env.DSH_AUTOSCALE_DOWN_COOLDOWN_MS ?? 120_000)),
-  hostContentionCpuPct: Number(process.env.DSH_AUTOSCALE_CONTENTION_CPU_PCT ?? 82),
-  hostContentionMemPct: Number(process.env.DSH_AUTOSCALE_CONTENTION_MEM_PCT ?? 80),
+function finiteNum(raw: unknown, fallback: number, min?: number, max?: number): number {
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return fallback
+  let v = n
+  if (min !== undefined && v < min) v = min
+  if (max !== undefined && v > max) v = max
+  return v
 }
+
+export function readDefaultAutoscaleConfig(env: NodeJS.ProcessEnv = process.env): AutoscalerConfig {
+  const minWorkers = Math.floor(finiteNum(env.DSH_AUTOSCALE_MIN_WORKERS, 2, 1, 8))
+  const maxWorkers = Math.max(minWorkers, Math.floor(finiteNum(env.DSH_AUTOSCALE_MAX_WORKERS, 5, 1, 16)))
+  const sandboxMinSlots = Math.floor(finiteNum(env.DSH_AUTOSCALE_SBX_MIN_SLOTS, 3, 1, 16))
+  const sandboxBaseSlots = Math.max(
+    sandboxMinSlots,
+    Math.floor(finiteNum(env.DSH_AUTOSCALE_SBX_BASE_SLOTS, 6, 1, 24)),
+  )
+  const sandboxMaxSlots = Math.max(
+    sandboxBaseSlots,
+    Math.floor(finiteNum(env.DSH_AUTOSCALE_SBX_MAX_SLOTS, 12, 1, 32)),
+  )
+  const sandboxPerUserMin = Math.floor(finiteNum(env.DSH_AUTOSCALE_SBX_PER_USER_MIN, 2, 1, 16))
+  const sandboxPerUserMax = Math.max(
+    sandboxPerUserMin,
+    Math.floor(finiteNum(env.DSH_AUTOSCALE_SBX_PER_USER_MAX, 4, 1, 32)),
+  )
+  return {
+    enabled: env.DSH_AUTOSCALE_ENABLED !== 'false',
+    tickIntervalMs: Math.floor(finiteNum(env.DSH_AUTOSCALE_TICK_MS, 5_000, 2_000, 60_000)),
+    minWorkers,
+    maxWorkers,
+    sandboxMinSlots,
+    sandboxBaseSlots,
+    sandboxMaxSlots,
+    sandboxPerUserMin,
+    sandboxPerUserMax,
+    workerScaleUpElP99Ms: finiteNum(env.DSH_AUTOSCALE_WORKER_EL_P99_MS, 80, 20),
+    workerScaleUpAgentsPerWorker: finiteNum(env.DSH_AUTOSCALE_WORKER_AGENTS_PER_NODE, 10, 1),
+    workerScaleUpUsersPerWorker: finiteNum(env.DSH_AUTOSCALE_WORKER_USERS_PER_NODE, 8, 1),
+    workerScaleUpConsecutiveTicks: Math.floor(finiteNum(env.DSH_AUTOSCALE_UP_TICKS, 3, 1)),
+    workerScaleDownConsecutiveTicks: Math.floor(finiteNum(env.DSH_AUTOSCALE_DOWN_TICKS, 24, 2)),
+    workerScaleUpCooldownMs: Math.floor(finiteNum(env.DSH_AUTOSCALE_UP_COOLDOWN_MS, 45_000, 5_000)),
+    workerScaleDownCooldownMs: Math.floor(finiteNum(env.DSH_AUTOSCALE_DOWN_COOLDOWN_MS, 120_000, 10_000)),
+    hostContentionCpuPct: finiteNum(env.DSH_AUTOSCALE_CONTENTION_CPU_PCT, 82, 50, 99),
+    hostContentionMemPct: finiteNum(env.DSH_AUTOSCALE_CONTENTION_MEM_PCT, 80, 50, 99),
+  }
+}
+
+export const DEFAULT_AUTOSCALE_CONFIG: AutoscalerConfig = readDefaultAutoscaleConfig()
 
 export interface PolicyState {
   highWorkerTicks: number
@@ -114,7 +143,7 @@ function readSandboxLimitGlobal(n: LiveNodeHeartbeat, fallback: number): number 
       : typeof meta?.maxConcurrentGlobal === 'number'
         ? meta.maxConcurrentGlobal
         : fallback
-  return v >= 1 ? Math.floor(v) : fallback
+  return Number.isFinite(v) && v >= 1 ? Math.floor(v) : fallback
 }
 
 function readSandboxWaitP95(n: LiveNodeHeartbeat): number {
@@ -123,17 +152,18 @@ function readSandboxWaitP95(n: LiveNodeHeartbeat): number {
 }
 
 /**
- * Pure deterministic bidirectional resource coordination policy (INV-3, INV-4, INV-7 single source of truth).
+ * Pure deterministic bidirectional resource coordination policy (INV-1, INV-3, INV-4, INV-7 single source of truth).
  *
  * Governs all 4 operating regimes:
  *   1. `contention`       — Host CPU >= 82% or RAM >= 80%: clamp Sandbox -> min slots & bootLimit -> 1 first;
- *                           strictly obeys INV-3 (never scales Workers when Worker EL p99 is calm!).
+ *                           strictly obeys INV-3 (never scales Workers when Worker EL p99 is calm!) and
+ *                           emits `null` once all nodes are already clamped to avoid 5s audit storms.
  *   2. `worker_pressure`  — Workers saturated (high EL p99 / high agents / high users): reclaim Sandbox -> base,
  *                           scale Worker UP after sustained ticks + cooldown, and trigger INV-1 soft_rebalance_idle.
- *   3. `sandbox_pressure` — Workers calm while Sandboxes queued/busy: step Sandbox slots UP toward max (INV-4)
+ *   3. `sandbox_pressure` — Workers calm while Sandboxes actively running/queued: step Sandbox slots UP toward max (INV-4)
  *                           without falsely scaling Workers (INV-3).
- *   4. `balanced`         — Restore normal bootLimit, gently drift idle Sandboxes back to base, and scale down
- *                           excess autoscaled Workers (ONLY `dsh.autoscaled=true`, never base HA nodes!) after calm window.
+ *   4. `balanced`         — Restore normal bootLimit, converge all idle Sandboxes (min & max) back to base, and scale down
+ *                           excess idle (`activeAgents === 0`) autoscaled Workers (`dsh.autoscaled=true` only!).
  */
 export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
   const { now, config, nodes } = input
@@ -142,19 +172,21 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
   const workers = nodes.filter((n) => n.nodeRole === 'worker' && n.status === 'online' && n.tier === 'shared')
   const sandboxes = nodes.filter((n) => n.nodeRole === 'sandbox' && n.status === 'online')
   const autoscaledSet = new Set(input.autoscaledWorkerIds)
+  // Count both online workers AND recently spawned autoscaled containers not yet heartbeating toward maxWorkers
+  const effectiveWorkerCount = new Set([...workers.map((w) => w.nodeId), ...input.autoscaledWorkerIds]).size
 
-  const hostCpuPct = nodes.length > 0 ? Math.max(...nodes.map((n) => Number(n.cpuPct) || 0)) : 0
-  const hostMemPct = nodes.length > 0 ? Math.max(...nodes.map((n) => Number(n.memPct) || 0)) : 0
-  const hostCores = nodes.length > 0 ? Math.max(...nodes.map((n) => Number(n.cpuCores) || 2)) : 4
+  const hostCpuPct = nodes.length > 0 ? Math.max(...nodes.map((n) => finiteNum(n.cpuPct, 0))) : 0
+  const hostMemPct = nodes.length > 0 ? Math.max(...nodes.map((n) => finiteNum(n.memPct, 0))) : 0
+  const hostCores = nodes.length > 0 ? Math.max(...nodes.map((n) => finiteNum(n.cpuCores, 2, 1))) : 4
 
-  const maxWorkerElP99Ms = workers.length > 0 ? Math.max(...workers.map((w) => Number(w.eventLoopP99Ms) || 0)) : 0
-  const totalAgents = workers.reduce((s, w) => s + (Number(w.activeAgents) || 0), 0)
-  const totalUsers = workers.reduce((s, w) => s + (Number(w.activeUsers) || 0), 0)
+  const maxWorkerElP99Ms = workers.length > 0 ? Math.max(...workers.map((w) => finiteNum(w.eventLoopP99Ms, 0))) : 0
+  const totalAgents = workers.reduce((s, w) => s + finiteNum(w.activeAgents, 0, 0), 0)
+  const totalUsers = workers.reduce((s, w) => s + finiteNum(w.activeUsers, 0, 0), 0)
   const avgAgentsPerWorker = workers.length > 0 ? Math.round((totalAgents / workers.length) * 100) / 100 : 0
   const avgUsersPerWorker = workers.length > 0 ? Math.round((totalUsers / workers.length) * 100) / 100 : 0
 
-  const totalSandboxRunning = sandboxes.reduce((s, sb) => s + (Number(sb.activeSandboxes) || 0), 0)
-  const totalSandboxQueued = sandboxes.reduce((s, sb) => s + (Number(sb.sandboxQueued) || 0), 0)
+  const totalSandboxRunning = sandboxes.reduce((s, sb) => s + finiteNum(sb.activeSandboxes, 0, 0), 0)
+  const totalSandboxQueued = sandboxes.reduce((s, sb) => s + finiteNum(sb.sandboxQueued, 0, 0), 0)
   const sbxLimits = sandboxes.map((sb) => readSandboxLimitGlobal(sb, config.sandboxBaseSlots))
   const currentSandboxMaxGlobal = sbxLimits.length > 0 ? Math.max(...sbxLimits) : config.sandboxBaseSlots
   const currentSandboxMinGlobal = sbxLimits.length > 0 ? Math.min(...sbxLimits) : config.sandboxBaseSlots
@@ -163,7 +195,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
       ? Math.max(
           ...sandboxes.map((sb) => {
             const cap = readSandboxLimitGlobal(sb, config.sandboxBaseSlots)
-            return cap > 0 ? (Number(sb.activeSandboxes) || 0) / cap : 0
+            return cap > 0 ? finiteNum(sb.activeSandboxes, 0, 0) / cap : 0
           }),
         )
       : 0
@@ -194,11 +226,24 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     maxWorkerElP99Ms < Math.max(40, Math.floor(config.workerScaleUpElP99Ms * 0.5)) &&
     avgAgentsPerWorker < Math.max(4, config.workerScaleUpAgentsPerWorker * 0.6)
 
+  // Gate historical queueWaitP95Ms on active/queued work so an idle cluster never deadlocks in sandbox_pressure (P1-1)
   const sandboxNeedsMoreSlots =
     sandboxes.length > 0 &&
-    (totalSandboxQueued > 0 || maxSandboxUtil >= 0.7 || maxSandboxQueueWaitP95Ms >= 500)
+    (totalSandboxQueued > 0 ||
+      maxSandboxUtil >= 0.7 ||
+      ((totalSandboxRunning > 0 || totalSandboxQueued > 0) && maxSandboxQueueWaitP95Ms >= 500))
 
   const defaultBootLimit = Math.max(2, Math.min(4, Math.floor(hostCores / 2)))
+
+  const sandboxNeedsGlobalTarget = (target: number): boolean =>
+    sandboxes.length > 0 && sbxLimits.some((lim) => lim !== target)
+
+  const workerNeedsBootTarget = (target: number): boolean =>
+    workers.length > 0 &&
+    workers.some((w) => {
+      const b = (w.metadata as { maxConcurrentBoots?: unknown } | undefined)?.maxConcurrentBoots
+      return typeof b !== 'number' || b !== target
+    })
 
   // Pick busiest worker for gentle idle rebalance if scaling up
   const pickRebalanceSource = (): { id: string; maxUsers: number } | undefined => {
@@ -219,12 +264,14 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     // INV-3 HARD GUARD: High host CPU caused by Sandbox while Worker EL p99 is calm -> NEVER scale Workers!
     if (!workerGenuinelyBusy) {
       nextState.highWorkerTicks = 0
+      const emitSbx = sandboxNeedsGlobalTarget(nextSbxSlots)
+      const emitBoot = workerNeedsBootTarget(1)
       return {
         regime: 'contention',
         scaleWorker: 'none',
-        sandboxTargetGlobal: sandboxes.length > 0 ? nextSbxSlots : null,
-        sandboxTargetPerUser: sandboxes.length > 0 ? config.sandboxPerUserMin : null,
-        workerBootLimit: 1,
+        sandboxTargetGlobal: emitSbx ? nextSbxSlots : null,
+        sandboxTargetPerUser: emitSbx ? config.sandboxPerUserMin : null,
+        workerBootLimit: emitBoot ? 1 : null,
         reason: `Host contention (CPU=${hostCpuPct}% RAM=${hostMemPct}%) with calm Workers (elP99=${maxWorkerElP99Ms}ms): clamped Sandbox->${nextSbxSlots} & bootLimit=1 (INV-3 suppressed Worker scale-up)`,
         metrics,
         nextState,
@@ -235,9 +282,12 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     nextState.highWorkerTicks += 1
     const canScaleUp =
       hostMemPct < 75 &&
-      workers.length < config.maxWorkers &&
+      effectiveWorkerCount < config.maxWorkers &&
       nextState.highWorkerTicks >= config.workerScaleUpConsecutiveTicks &&
       now - nextState.lastWorkerScaleUpAt >= config.workerScaleUpCooldownMs
+
+    const emitMinSbx = sandboxNeedsGlobalTarget(config.sandboxMinSlots)
+    const emitBoot = workerNeedsBootTarget(1)
 
     if (canScaleUp) {
       nextState.highWorkerTicks = 0
@@ -246,9 +296,9 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
       return {
         regime: 'contention',
         scaleWorker: 'up',
-        sandboxTargetGlobal: sandboxes.length > 0 ? config.sandboxMinSlots : null,
-        sandboxTargetPerUser: sandboxes.length > 0 ? config.sandboxPerUserMin : null,
-        workerBootLimit: 1,
+        sandboxTargetGlobal: emitMinSbx ? config.sandboxMinSlots : null,
+        sandboxTargetPerUser: emitMinSbx ? config.sandboxPerUserMin : null,
+        workerBootLimit: emitBoot ? 1 : null,
         rebalanceSourceNodeId: rebal?.id,
         rebalanceMaxUsers: rebal?.maxUsers,
         reason: `Contention with genuine Worker saturation (elP99=${maxWorkerElP99Ms}ms, RAM=${hostMemPct}%<75%): clamped Sandbox->${config.sandboxMinSlots}, scaling Worker UP`,
@@ -260,9 +310,9 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     return {
       regime: 'contention',
       scaleWorker: 'none',
-      sandboxTargetGlobal: sandboxes.length > 0 ? config.sandboxMinSlots : null,
-      sandboxTargetPerUser: sandboxes.length > 0 ? config.sandboxPerUserMin : null,
-      workerBootLimit: 1,
+      sandboxTargetGlobal: emitMinSbx ? config.sandboxMinSlots : null,
+      sandboxTargetPerUser: emitMinSbx ? config.sandboxPerUserMin : null,
+      workerBootLimit: emitBoot ? 1 : null,
       reason: `Host contention (CPU=${hostCpuPct}% RAM=${hostMemPct}%): clamped Sandbox->${config.sandboxMinSlots} & bootLimit=1 to protect live sessions`,
       metrics,
       nextState,
@@ -282,7 +332,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
 
     const canScaleUp =
       hostMemPct < 78 &&
-      workers.length < config.maxWorkers &&
+      effectiveWorkerCount < config.maxWorkers &&
       nextState.highWorkerTicks >= config.workerScaleUpConsecutiveTicks &&
       now - nextState.lastWorkerScaleUpAt >= config.workerScaleUpCooldownMs
 
@@ -298,7 +348,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
         workerBootLimit: null,
         rebalanceSourceNodeId: rebal?.id,
         rebalanceMaxUsers: rebal?.maxUsers,
-        reason: `Sustained Worker pressure (elP99=${maxWorkerElP99Ms}ms, avgAgents=${avgAgentsPerWorker}, avgUsers=${avgUsersPerWorker}): scaling Worker UP (${workers.length}->${workers.length + 1})`,
+        reason: `Sustained Worker pressure (elP99=${maxWorkerElP99Ms}ms, avgAgents=${avgAgentsPerWorker}, avgUsers=${avgUsersPerWorker}): scaling Worker UP (${effectiveWorkerCount}->${effectiveWorkerCount + 1})`,
         metrics,
         nextState,
       }
@@ -345,15 +395,15 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     sandboxes.length > 0 &&
     totalSandboxRunning === 0 &&
     totalSandboxQueued === 0 &&
-    currentSandboxMaxGlobal !== config.sandboxBaseSlots
+    (currentSandboxMaxGlobal !== config.sandboxBaseSlots ||
+      currentSandboxMinGlobal !== config.sandboxBaseSlots)
   ) {
-    const step = currentSandboxMaxGlobal > config.sandboxBaseSlots ? -2 : 2
-    const drifted =
-      step < 0
-        ? Math.max(config.sandboxBaseSlots, currentSandboxMaxGlobal + step)
-        : Math.min(config.sandboxBaseSlots, currentSandboxMaxGlobal + step)
-    if (drifted !== currentSandboxMaxGlobal) {
-      sandboxTargetGlobal = drifted
+    if (currentSandboxMaxGlobal > config.sandboxBaseSlots) {
+      sandboxTargetGlobal = Math.max(config.sandboxBaseSlots, currentSandboxMaxGlobal - 2)
+    } else if (currentSandboxMinGlobal < config.sandboxBaseSlots) {
+      sandboxTargetGlobal = Math.min(config.sandboxBaseSlots, currentSandboxMinGlobal + 2)
+    }
+    if (sandboxTargetGlobal !== null) {
       sandboxTargetPerUser = Math.min(config.sandboxPerUserMax, 3)
     }
   }
@@ -363,11 +413,13 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     return typeof b === 'number' && b < defaultBootLimit
   })
 
-  // Scale-down check: ONLY autoscaled Workers (`dsh.autoscaled=true`), NEVER base HA nodes!
-  const autoscaledOnline = workers.filter((w) => autoscaledSet.has(w.nodeId))
+  // INV-1 + INV-2 Scale-down check: ONLY autoscaled Workers (`dsh.autoscaled=true`) with ZERO active agents!
+  const idleAutoscaledOnline = workers.filter(
+    (w) => autoscaledSet.has(w.nodeId) && finiteNum(w.activeAgents, 0, 0) === 0,
+  )
   const clusterCalmForScaleDown =
     workers.length > config.minWorkers &&
-    autoscaledOnline.length > 0 &&
+    idleAutoscaledOnline.length > 0 &&
     maxWorkerElP99Ms < 25 &&
     totalAgents <= config.minWorkers * 2 &&
     totalUsers <= config.minWorkers * 3
@@ -380,9 +432,9 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
       now - nextState.lastWorkerScaleUpAt >= config.workerScaleDownCooldownMs
 
     if (canScaleDown) {
-      // Pick least-loaded autoscaled Worker (prefer 0 active agents & lowest users)
-      const victim = [...autoscaledOnline].sort(
-        (a, b) => a.activeAgents - b.activeAgents || a.activeUsers - b.activeUsers || b.nodeId.localeCompare(a.nodeId),
+      // Pick idle autoscaled Worker with lowest loaded users (strictly activeAgents === 0)
+      const victim = [...idleAutoscaledOnline].sort(
+        (a, b) => a.activeUsers - b.activeUsers || b.nodeId.localeCompare(a.nodeId),
       )[0]
       if (victim) {
         nextState.lowWorkerTicks = 0
@@ -394,7 +446,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
           sandboxTargetGlobal,
           sandboxTargetPerUser,
           workerBootLimit: anyBootThrottled ? defaultBootLimit : null,
-          reason: `Sustained low load (${workers.length} workers, totalAgents=${totalAgents}): draining & scaling down autoscaled ${victim.nodeId}`,
+          reason: `Sustained low load (${workers.length} workers, totalAgents=${totalAgents}): draining & scaling down idle autoscaled ${victim.nodeId}`,
           metrics,
           nextState,
         }
@@ -430,6 +482,7 @@ export interface CoordinatorStatusSnapshot {
   regime: ResourceRegime
   dockerScaler: ScalerAvailability
   autoscaledWorkers: AutoscaledContainerInfo[]
+  driftedAutoscaledWorkers?: string[]
   lastTickAt: string | null
   lastDecision: PolicyDecision | null
   inFlightScaleOp: string | null
@@ -440,13 +493,22 @@ export class ClusterResourceCoordinator {
   private config: AutoscalerConfig
   private policyState: PolicyState = createInitialPolicyState()
   private timer: NodeJS.Timeout | null = null
-  private ticking = false
+  private inFlightTick: Promise<PolicyDecision> | null = null
   private inFlightScaleOp: string | null = null
   private lastTickAt: string | null = null
   private lastDecision: PolicyDecision | null = null
-  private lastAvailability: ScalerAvailability = { available: false, socketPath: '/var/run/docker.sock', reason: 'not probed yet' }
+  private lastAvailability: ScalerAvailability = {
+    available: false,
+    socketPath: '/var/run/docker.sock',
+    reason: 'not probed yet',
+  }
   private cachedAutoscaled: AutoscaledContainerInfo[] = []
+  private cachedDriftedWorkers: string[] = []
+  private lastScalerProbeAt = 0
   private readonly recentActions: CoordinatorAuditEntry[] = []
+  private stopCtrl = new AbortController()
+  private readonly scaleDownDrainTimeoutMs: number
+  private readonly drainPollIntervalMs: number
 
   constructor(
     private readonly deps: {
@@ -455,9 +517,19 @@ export class ClusterResourceCoordinator {
       scaler: ElasticNodeScaler
       controlPlaneNodeId: string
       initialConfig?: Partial<AutoscalerConfig>
+      scaleDownDrainTimeoutMs?: number
+      drainPollIntervalMs?: number
     },
   ) {
-    this.config = { ...DEFAULT_AUTOSCALE_CONFIG, ...(deps.initialConfig ?? {}) }
+    this.config = readDefaultAutoscaleConfig()
+    if (deps.initialConfig) {
+      this.updateConfig(deps.initialConfig)
+    }
+    this.scaleDownDrainTimeoutMs = Math.max(
+      100,
+      deps.scaleDownDrainTimeoutMs ?? Number(process.env.DSH_AUTOSCALE_DRAIN_TIMEOUT_MS ?? 60_000),
+    )
+    this.drainPollIntervalMs = Math.max(25, deps.drainPollIntervalMs ?? 1_000)
   }
 
   private recordAction(entry: Omit<CoordinatorAuditEntry, 'ts'>): void {
@@ -476,12 +548,32 @@ export class ClusterResourceCoordinator {
       .catch((err) => logWarn('resource-coordinator', 'recordAudit failed', err))
   }
 
-  async start(): Promise<void> {
+  private async refreshScalerSnapshot(force = false): Promise<void> {
+    const now = Date.now()
+    if (!force && now - this.lastScalerProbeAt < 5_000) return
     this.lastAvailability = await this.deps.scaler.isAvailable()
     if (this.lastAvailability.available) {
-      this.cachedAutoscaled = await this.deps.scaler.listAutoscaledWorkers().catch(() => [])
-    } else {
+      this.cachedAutoscaled = await this.deps.scaler.listAutoscaledWorkers().catch(() => this.cachedAutoscaled)
+      if (this.deps.scaler.listEnvDriftedWorkers) {
+        this.cachedDriftedWorkers = await this.deps.scaler.listEnvDriftedWorkers().catch(() => [])
+      }
+    }
+    this.lastScalerProbeAt = now
+  }
+
+  async start(): Promise<void> {
+    this.stopCtrl = new AbortController()
+    await this.refreshScalerSnapshot(true)
+    if (!this.lastAvailability.available) {
       console.log(`[resource-coordinator] Docker scaler degraded: ${this.lastAvailability.reason}`)
+    } else if (this.cachedDriftedWorkers.length > 0) {
+      this.recordAction({
+        regime: 'balanced',
+        action: 'env_drift_detected',
+        target: this.cachedDriftedWorkers.join(','),
+        ok: false,
+        detail: `Autoscaled workers drifted from worker-1 template security/bench env: ${this.cachedDriftedWorkers.join(', ')}`,
+      })
     }
     this.scheduleLoop()
   }
@@ -497,6 +589,7 @@ export class ClusterResourceCoordinator {
   }
 
   stop(): void {
+    this.stopCtrl.abort()
     if (this.timer) {
       clearInterval(this.timer)
       this.timer = null
@@ -514,16 +607,22 @@ export class ClusterResourceCoordinator {
       this.config.minWorkers = Math.max(1, Math.min(8, Math.floor(patch.minWorkers)))
     }
     if (typeof patch.maxWorkers === 'number' && Number.isFinite(patch.maxWorkers)) {
-      this.config.maxWorkers = Math.max(this.config.minWorkers, Math.min(16, Math.floor(patch.maxWorkers)))
+      this.config.maxWorkers = Math.max(1, Math.min(16, Math.floor(patch.maxWorkers)))
     }
     if (typeof patch.sandboxMinSlots === 'number' && Number.isFinite(patch.sandboxMinSlots)) {
       this.config.sandboxMinSlots = Math.max(1, Math.min(16, Math.floor(patch.sandboxMinSlots)))
     }
     if (typeof patch.sandboxBaseSlots === 'number' && Number.isFinite(patch.sandboxBaseSlots)) {
-      this.config.sandboxBaseSlots = Math.max(this.config.sandboxMinSlots, Math.min(24, Math.floor(patch.sandboxBaseSlots)))
+      this.config.sandboxBaseSlots = Math.max(1, Math.min(24, Math.floor(patch.sandboxBaseSlots)))
     }
     if (typeof patch.sandboxMaxSlots === 'number' && Number.isFinite(patch.sandboxMaxSlots)) {
-      this.config.sandboxMaxSlots = Math.max(this.config.sandboxBaseSlots, Math.min(32, Math.floor(patch.sandboxMaxSlots)))
+      this.config.sandboxMaxSlots = Math.max(1, Math.min(32, Math.floor(patch.sandboxMaxSlots)))
+    }
+    if (typeof patch.sandboxPerUserMin === 'number' && Number.isFinite(patch.sandboxPerUserMin)) {
+      this.config.sandboxPerUserMin = Math.max(1, Math.min(16, Math.floor(patch.sandboxPerUserMin)))
+    }
+    if (typeof patch.sandboxPerUserMax === 'number' && Number.isFinite(patch.sandboxPerUserMax)) {
+      this.config.sandboxPerUserMax = Math.max(1, Math.min(32, Math.floor(patch.sandboxPerUserMax)))
     }
     if (typeof patch.workerScaleUpElP99Ms === 'number' && Number.isFinite(patch.workerScaleUpElP99Ms)) {
       this.config.workerScaleUpElP99Ms = Math.max(20, patch.workerScaleUpElP99Ms)
@@ -538,27 +637,52 @@ export class ClusterResourceCoordinator {
       this.config.workerScaleUpConsecutiveTicks = Math.max(1, Math.floor(patch.workerScaleUpConsecutiveTicks))
     }
     if (typeof patch.workerScaleDownConsecutiveTicks === 'number' && Number.isFinite(patch.workerScaleDownConsecutiveTicks)) {
-      this.config.workerScaleDownConsecutiveTicks = Math.max(1, Math.floor(patch.workerScaleDownConsecutiveTicks))
+      this.config.workerScaleDownConsecutiveTicks = Math.max(2, Math.floor(patch.workerScaleDownConsecutiveTicks))
+    }
+    if (typeof patch.workerScaleUpCooldownMs === 'number' && Number.isFinite(patch.workerScaleUpCooldownMs)) {
+      this.config.workerScaleUpCooldownMs = Math.max(5_000, Math.floor(patch.workerScaleUpCooldownMs))
+    }
+    if (typeof patch.workerScaleDownCooldownMs === 'number' && Number.isFinite(patch.workerScaleDownCooldownMs)) {
+      this.config.workerScaleDownCooldownMs = Math.max(10_000, Math.floor(patch.workerScaleDownCooldownMs))
+    }
+    if (typeof patch.hostContentionCpuPct === 'number' && Number.isFinite(patch.hostContentionCpuPct)) {
+      this.config.hostContentionCpuPct = Math.max(50, Math.min(99, patch.hostContentionCpuPct))
+    }
+    if (typeof patch.hostContentionMemPct === 'number' && Number.isFinite(patch.hostContentionMemPct)) {
+      this.config.hostContentionMemPct = Math.max(50, Math.min(99, patch.hostContentionMemPct))
     }
     if (typeof patch.tickIntervalMs === 'number' && Number.isFinite(patch.tickIntervalMs)) {
       this.config.tickIntervalMs = Math.max(2_000, Math.min(60_000, Math.floor(patch.tickIntervalMs)))
     }
+
+    // Enforce cross-field ordering invariants unconditionally (fixes P1-2 Probe 4E)
+    if (this.config.maxWorkers < this.config.minWorkers) {
+      this.config.maxWorkers = this.config.minWorkers
+    }
+    if (this.config.sandboxBaseSlots < this.config.sandboxMinSlots) {
+      this.config.sandboxBaseSlots = this.config.sandboxMinSlots
+    }
+    if (this.config.sandboxMaxSlots < this.config.sandboxBaseSlots) {
+      this.config.sandboxMaxSlots = this.config.sandboxBaseSlots
+    }
+    if (this.config.sandboxPerUserMax < this.config.sandboxPerUserMin) {
+      this.config.sandboxPerUserMax = this.config.sandboxPerUserMin
+    }
+
     if (this.config.tickIntervalMs !== prevTick && this.timer) {
       this.scheduleLoop()
     }
     return this.getConfig()
   }
 
-  async getStatus(): Promise<CoordinatorStatusSnapshot> {
-    this.lastAvailability = await this.deps.scaler.isAvailable()
-    if (this.lastAvailability.available) {
-      this.cachedAutoscaled = await this.deps.scaler.listAutoscaledWorkers().catch(() => this.cachedAutoscaled)
-    }
+  async getStatus(forceRefresh = true): Promise<CoordinatorStatusSnapshot> {
+    await this.refreshScalerSnapshot(forceRefresh)
     return {
       config: this.getConfig(),
       regime: this.lastDecision?.regime ?? 'balanced',
       dockerScaler: this.lastAvailability,
       autoscaledWorkers: this.cachedAutoscaled,
+      driftedAutoscaledWorkers: this.cachedDriftedWorkers,
       lastTickAt: this.lastTickAt,
       lastDecision: this.lastDecision,
       inFlightScaleOp: this.inFlightScaleOp,
@@ -589,7 +713,11 @@ export class ClusterResourceCoordinator {
     })
   }
 
-  async manualScaleWorker(action: 'up' | 'down', nodeId?: string, reason = 'admin_manual'): Promise<{ ok: boolean; nodeId?: string; error?: string }> {
+  async manualScaleWorker(
+    action: 'up' | 'down',
+    nodeId?: string,
+    reason = 'admin_manual',
+  ): Promise<{ ok: boolean; nodeId?: string; error?: string }> {
     if (this.inFlightScaleOp) {
       return { ok: false, error: `Another scale operation is already in flight: ${this.inFlightScaleOp}` }
     }
@@ -598,12 +726,15 @@ export class ClusterResourceCoordinator {
     }
     const target = nodeId ?? this.cachedAutoscaled[this.cachedAutoscaled.length - 1]?.nodeId
     if (!target) {
-      return { ok: false, error: 'No autoscaled worker node available to scale down (base worker-1/worker-2 are protected)' }
+      return {
+        ok: false,
+        error: 'No autoscaled worker node available to scale down (base worker-1/worker-2 are protected)',
+      }
     }
     return this.executeWorkerScaleDown(target, reason)
   }
 
-  private async pickNextWorkerIndex(nodes: readonly LiveNodeHeartbeat[]): Promise<number> {
+  private pickNextWorkerIndex(nodes: readonly LiveNodeHeartbeat[]): number {
     const used = new Set<number>([1, 2])
     const addNum = (id: string) => {
       const m = /^worker-(\d+)$/.exec(id)
@@ -621,28 +752,38 @@ export class ClusterResourceCoordinator {
     rebalanceSourceNodeId?: string,
     rebalanceMaxUsers?: number,
   ): Promise<{ ok: boolean; nodeId?: string; error?: string }> {
-    const nodes = await this.deps.bus.listLiveNodes('worker')
-    const onlineWorkers = nodes.filter((n) => n.status === 'online' && n.tier === 'shared')
-    if (onlineWorkers.length >= this.config.maxWorkers) {
-      return { ok: false, error: `Already at maxWorkers (${onlineWorkers.length}/${this.config.maxWorkers})` }
+    // Acquire scale lock SYNCHRONOUSLY before any await so concurrent scale-up callers cannot race (fixes P1-2 Probe 6A)
+    if (this.inFlightScaleOp) {
+      return { ok: false, error: `Another scale operation is already in flight: ${this.inFlightScaleOp}` }
     }
-
-    this.lastAvailability = await this.deps.scaler.isAvailable()
-    if (!this.lastAvailability.available) {
-      this.recordAction({
-        regime: this.lastDecision?.regime ?? 'worker_pressure',
-        action: 'worker_scale_up',
-        ok: false,
-        detail: `Docker scaler unavailable: ${this.lastAvailability.reason}`,
-      })
-      return { ok: false, error: this.lastAvailability.reason }
-    }
-
-    this.cachedAutoscaled = await this.deps.scaler.listAutoscaledWorkers().catch(() => [])
-    const nextIdx = await this.pickNextWorkerIndex(nodes)
-    const targetId = `worker-${nextIdx}`
-    this.inFlightScaleOp = `scale_up:${targetId}`
+    this.inFlightScaleOp = 'scale_up:pending'
     try {
+      const nodes = await this.deps.bus.listLiveNodes('worker')
+      const onlineWorkers = nodes.filter((n) => n.status === 'online' && n.tier === 'shared')
+      this.lastAvailability = await this.deps.scaler.isAvailable()
+      if (!this.lastAvailability.available) {
+        this.recordAction({
+          regime: this.lastDecision?.regime ?? 'worker_pressure',
+          action: 'worker_scale_up',
+          ok: false,
+          detail: `Docker scaler unavailable: ${this.lastAvailability.reason}`,
+        })
+        return { ok: false, error: this.lastAvailability.reason }
+      }
+
+      this.cachedAutoscaled = await this.deps.scaler.listAutoscaledWorkers().catch(() => [])
+      const effectiveCount = new Set([
+        ...onlineWorkers.map((n) => n.nodeId),
+        ...this.cachedAutoscaled.filter((c) => c.state === 'running').map((c) => c.nodeId),
+      ]).size
+      if (effectiveCount >= this.config.maxWorkers) {
+        return { ok: false, error: `Already at maxWorkers (${effectiveCount}/${this.config.maxWorkers})` }
+      }
+
+      const nextIdx = this.pickNextWorkerIndex(nodes)
+      const targetId = `worker-${nextIdx}`
+      this.inFlightScaleOp = `scale_up:${targetId}`
+
       const res = await this.deps.scaler.scaleUpWorker(nextIdx)
       if (!res.ok) {
         this.recordAction({
@@ -655,6 +796,7 @@ export class ClusterResourceCoordinator {
         return { ok: false, nodeId: targetId, error: res.error }
       }
 
+      this.policyState.lastWorkerScaleUpAt = Date.now()
       this.recordAction({
         regime: this.lastDecision?.regime ?? 'worker_pressure',
         action: 'worker_scale_up',
@@ -665,10 +807,12 @@ export class ClusterResourceCoordinator {
 
       // Wait briefly in background for new Worker heartbeat, then trigger INV-1 soft_rebalance_idle on busiest Worker
       if (rebalanceSourceNodeId && (rebalanceMaxUsers ?? 0) > 0) {
+        const stopSignal = this.stopCtrl.signal
         void (async () => {
           const deadline = Date.now() + 25_000
-          while (Date.now() < deadline) {
+          while (!stopSignal.aborted && Date.now() < deadline) {
             const hb = await this.deps.bus.getNode(res.nodeId).catch(() => null)
+            if (stopSignal.aborted) return
             if (hb && hb.status === 'online') {
               await this.deps.bus.publishControl({
                 type: 'soft_rebalance_idle',
@@ -694,6 +838,43 @@ export class ClusterResourceCoordinator {
     } finally {
       this.inFlightScaleOp = null
       this.cachedAutoscaled = await this.deps.scaler.listAutoscaledWorkers().catch(() => this.cachedAutoscaled)
+      this.lastScalerProbeAt = Date.now()
+    }
+  }
+
+  private async queryLiveWorkerCounts(
+    targetNodeId: string,
+    endpointUrl?: string,
+  ): Promise<{ activeAgents: number; activeUsers: number } | null> {
+    if (endpointUrl) {
+      try {
+        const ctrl = new AbortController()
+        const timer = setTimeout(() => ctrl.abort(), 3_000)
+        try {
+          const res = await fetch(`${endpointUrl}/internal/status`, {
+            method: 'GET',
+            headers: buildServiceAuthHeaders(),
+            signal: ctrl.signal,
+          })
+          if (res.ok) {
+            const j = (await res.json()) as { activeAgents?: unknown; activeUsers?: unknown }
+            return {
+              activeAgents: finiteNum(j.activeAgents, 0, 0),
+              activeUsers: finiteNum(j.activeUsers, 0, 0),
+            }
+          }
+        } finally {
+          clearTimeout(timer)
+        }
+      } catch {
+        // Fallback to Redis heartbeat below
+      }
+    }
+    const hb = await this.deps.bus.getNode(targetNodeId).catch(() => null)
+    if (!hb) return null
+    return {
+      activeAgents: finiteNum(hb.activeAgents, 0, 0),
+      activeUsers: finiteNum(hb.activeUsers, 0, 0),
     }
   }
 
@@ -701,28 +882,67 @@ export class ClusterResourceCoordinator {
     targetNodeId: string,
     reason: string,
   ): Promise<{ ok: boolean; nodeId?: string; error?: string }> {
+    if (this.inFlightScaleOp) {
+      return { ok: false, nodeId: targetNodeId, error: `Another scale operation is already in flight: ${this.inFlightScaleOp}` }
+    }
     this.inFlightScaleOp = `scale_down:${targetNodeId}`
     try {
-      // 1. Drain target Worker gracefully first (INV-1: wait for activeTurns to reach 0)
-      await this.deps.bus.publishControl({ type: 'drain_node', nodeId: targetNodeId })
+      // 1. Drain target Worker ONCE (prefer direct HTTP; fallback to Redis Pub/Sub so drainAll is never doubled)
       const hb = await this.deps.bus.getNode(targetNodeId).catch(() => null)
-      if (hb) {
-        await fetch(`${hb.endpointUrl}/internal/drain`, {
-          method: 'POST',
-          headers: buildServiceAuthHeaders(),
-        }).catch((err) => logWarn('resource-coordinator', `Direct /internal/drain on ${targetNodeId} failed`, err))
+      let drainedViaHttp = false
+      if (hb?.endpointUrl) {
+        try {
+          const drainRes = await fetch(`${hb.endpointUrl}/internal/drain`, {
+            method: 'POST',
+            headers: buildServiceAuthHeaders(),
+          })
+          drainedViaHttp = drainRes.ok
+        } catch (err) {
+          logWarn('resource-coordinator', `Direct /internal/drain on ${targetNodeId} failed; falling back to Redis`, err)
+        }
+      }
+      if (!drainedViaHttp) {
+        await this.deps.bus.publishControl({ type: 'drain_node', nodeId: targetNodeId })
       }
 
-      // Wait up to 30s for activeAgents & activeUsers to reach 0
-      const drainDeadline = Date.now() + 30_000
-      while (Date.now() < drainDeadline) {
-        const cur = await this.deps.bus.getNode(targetNodeId).catch(() => null)
-        if (!cur || (cur.activeAgents === 0 && cur.activeUsers === 0)) break
-        await new Promise((r) => setTimeout(r, 1_000))
+      // 2. Poll live Worker status up to scaleDownDrainTimeoutMs (default 60s) waiting for activeAgents === 0
+      const drainDeadline = Date.now() + this.scaleDownDrainTimeoutMs
+      let latestCounts = await this.queryLiveWorkerCounts(targetNodeId, hb?.endpointUrl)
+      while (
+        !this.stopCtrl.signal.aborted &&
+        latestCounts &&
+        (latestCounts.activeAgents > 0 || latestCounts.activeUsers > 0) &&
+        Date.now() < drainDeadline
+      ) {
+        await new Promise((r) => setTimeout(r, this.drainPollIntervalMs))
+        latestCounts = await this.queryLiveWorkerCounts(targetNodeId, hb?.endpointUrl)
+      }
+
+      // 3. INV-1 HARD GATE: NEVER destroy a container that still has active streaming turns after drain timeout!
+      if (latestCounts && latestCounts.activeAgents > 0) {
+        if (hb?.endpointUrl) {
+          await fetch(`${hb.endpointUrl}/internal/resume`, {
+            method: 'POST',
+            headers: buildServiceAuthHeaders(),
+          }).catch((err) => logWarn('resource-coordinator', `Direct /internal/resume on ${targetNodeId} failed`, err))
+        }
+        await this.deps.bus
+          .publishControl({ type: 'resume_node', nodeId: targetNodeId })
+          .catch((err) => logWarn('resource-coordinator', `resume_node publish failed for ${targetNodeId}`, err))
+        const errMsg = `DRAIN_TIMEOUT_ACTIVE_TURNS: aborted scale-down of ${targetNodeId}; ${latestCounts.activeAgents} active turn(s) still running after ${this.scaleDownDrainTimeoutMs}ms (INV-1)`
+        this.recordAction({
+          regime: this.lastDecision?.regime ?? 'balanced',
+          action: 'worker_scale_down',
+          target: targetNodeId,
+          ok: false,
+          detail: errMsg,
+        })
+        return { ok: false, nodeId: targetNodeId, error: errMsg }
       }
 
       const res = await this.deps.scaler.scaleDownWorker(targetNodeId)
       if (res.ok) {
+        this.policyState.lastWorkerScaleDownAt = Date.now()
         await this.deps.bus.removeNode(targetNodeId).catch(() => {})
       }
       this.recordAction({
@@ -730,80 +950,104 @@ export class ClusterResourceCoordinator {
         action: 'worker_scale_down',
         target: targetNodeId,
         ok: res.ok,
-        detail: res.ok ? `Drained & removed autoscaled ${targetNodeId} (${reason})` : (res.error ?? 'scaleDownWorker failed'),
+        detail: res.ok
+          ? `Drained & removed autoscaled ${targetNodeId} (${reason})`
+          : (res.error ?? 'scaleDownWorker failed'),
       })
       return { ok: res.ok, nodeId: targetNodeId, error: res.error }
     } finally {
       this.inFlightScaleOp = null
       this.cachedAutoscaled = await this.deps.scaler.listAutoscaledWorkers().catch(() => this.cachedAutoscaled)
+      this.lastScalerProbeAt = Date.now()
     }
   }
 
   async tickOnce(): Promise<PolicyDecision> {
-    if (this.ticking && this.lastDecision) return this.lastDecision
-    this.ticking = true
-    try {
-      const nodes = await this.deps.bus.listLiveNodes()
-      this.lastAvailability = await this.deps.scaler.isAvailable()
-      if (this.lastAvailability.available) {
-        this.cachedAutoscaled = await this.deps.scaler.listAutoscaledWorkers().catch(() => this.cachedAutoscaled)
-      }
+    if (this.inFlightTick) return this.inFlightTick
+    this.inFlightTick = this.tickOnceInner().finally(() => {
+      this.inFlightTick = null
+    })
+    return this.inFlightTick
+  }
 
-      const decision = evaluateResourcePolicy({
-        now: Date.now(),
-        config: this.config,
-        state: this.policyState,
-        nodes,
-        autoscaledWorkerIds: this.cachedAutoscaled.map((c) => c.nodeId),
+  private async tickOnceInner(): Promise<PolicyDecision> {
+    const nodes = await this.deps.bus.listLiveNodes()
+    await this.refreshScalerSnapshot(true)
+
+    const prevLastUp = this.policyState.lastWorkerScaleUpAt
+    const prevLastDown = this.policyState.lastWorkerScaleDownAt
+
+    const decision = evaluateResourcePolicy({
+      now: Date.now(),
+      config: this.config,
+      state: this.policyState,
+      nodes,
+      autoscaledWorkerIds: this.cachedAutoscaled.filter((c) => c.state === 'running').map((c) => c.nodeId),
+    })
+    this.policyState = decision.nextState
+    this.lastDecision = decision
+    this.lastTickAt = new Date().toISOString()
+
+    // Execute dynamic knobs (Sandbox slots + Worker boot limit)
+    if (decision.sandboxTargetGlobal !== null) {
+      await this.applySandboxLimits({
+        maxConcurrentGlobal: decision.sandboxTargetGlobal,
+        maxConcurrentPerUser: decision.sandboxTargetPerUser ?? undefined,
+        reason: decision.reason,
+        regime: decision.regime,
       })
-      this.policyState = decision.nextState
-      this.lastDecision = decision
-      this.lastTickAt = new Date().toISOString()
-
-      // Execute dynamic knobs (Sandbox slots + Worker boot limit)
-      if (decision.sandboxTargetGlobal !== null) {
-        await this.applySandboxLimits({
-          maxConcurrentGlobal: decision.sandboxTargetGlobal,
-          maxConcurrentPerUser: decision.sandboxTargetPerUser ?? undefined,
-          reason: decision.reason,
-          regime: decision.regime,
-        })
-      }
-
-      if (decision.workerBootLimit !== null) {
-        await this.deps.bus.publishControl({
-          type: 'set_worker_boot_limit',
-          maxConcurrentBoots: decision.workerBootLimit,
-          reason: decision.reason,
-        })
-        this.recordAction({
-          regime: decision.regime,
-          action: 'set_worker_boot_limit',
-          target: 'all-workers',
-          ok: true,
-          detail: `maxConcurrentBoots=${decision.workerBootLimit} (${decision.reason})`,
-        })
-      }
-
-      // Execute elastic Worker scale-up / scale-down if not already running a scale operation
-      if (!this.inFlightScaleOp) {
-        if (decision.scaleWorker === 'up') {
-          void this.executeWorkerScaleUp(
-            decision.reason,
-            decision.rebalanceSourceNodeId,
-            decision.rebalanceMaxUsers,
-          ).catch((err) => logWarn('resource-coordinator', 'executeWorkerScaleUp failed', err))
-        } else if (decision.scaleWorker === 'down' && decision.drainTargetNodeId) {
-          void this.executeWorkerScaleDown(decision.drainTargetNodeId, decision.reason).catch((err) =>
-            logWarn('resource-coordinator', 'executeWorkerScaleDown failed', err),
-          )
-        }
-      }
-
-      return decision
-    } finally {
-      this.ticking = false
     }
+
+    if (decision.workerBootLimit !== null) {
+      await this.deps.bus.publishControl({
+        type: 'set_worker_boot_limit',
+        maxConcurrentBoots: decision.workerBootLimit,
+        reason: decision.reason,
+      })
+      this.recordAction({
+        regime: decision.regime,
+        action: 'set_worker_boot_limit',
+        target: 'all-workers',
+        ok: true,
+        detail: `maxConcurrentBoots=${decision.workerBootLimit} (${decision.reason})`,
+      })
+    }
+
+    // Execute elastic Worker scale-up / scale-down if not already running a scale operation.
+    // Roll back speculative cooldown timestamps if skipped or if execution fails (P1-2).
+    if (decision.scaleWorker === 'up') {
+      if (this.inFlightScaleOp) {
+        this.policyState.lastWorkerScaleUpAt = prevLastUp
+      } else {
+        void this.executeWorkerScaleUp(
+          decision.reason,
+          decision.rebalanceSourceNodeId,
+          decision.rebalanceMaxUsers,
+        )
+          .then((res) => {
+            if (!res.ok) this.policyState.lastWorkerScaleUpAt = prevLastUp
+          })
+          .catch((err) => {
+            this.policyState.lastWorkerScaleUpAt = prevLastUp
+            logWarn('resource-coordinator', 'executeWorkerScaleUp failed', err)
+          })
+      }
+    } else if (decision.scaleWorker === 'down' && decision.drainTargetNodeId) {
+      if (this.inFlightScaleOp) {
+        this.policyState.lastWorkerScaleDownAt = prevLastDown
+      } else {
+        void this.executeWorkerScaleDown(decision.drainTargetNodeId, decision.reason)
+          .then((res) => {
+            if (!res.ok) this.policyState.lastWorkerScaleDownAt = prevLastDown
+          })
+          .catch((err) => {
+            this.policyState.lastWorkerScaleDownAt = prevLastDown
+            logWarn('resource-coordinator', 'executeWorkerScaleDown failed', err)
+          })
+      }
+    }
+
+    return decision
   }
 }
 
@@ -811,14 +1055,26 @@ function promLabel(v: string): string {
   return v.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n')
 }
 
+function promNum(v: unknown): number {
+  const n = typeof v === 'number' ? v : Number(v)
+  return Number.isFinite(n) ? n : 0
+}
+
 /**
  * Standard Prometheus text exposition format (`text/plain; version=0.0.4`) for K8s HPA / GCP MIG / Grafana integration.
+ * Emits every metric family as a single contiguous `# HELP` / `# TYPE` / samples block (fixes P1-3).
  */
 export function renderPrometheusMetrics(
   nodes: readonly LiveNodeHeartbeat[],
   status: CoordinatorStatusSnapshot,
 ): string {
   const lines: string[] = []
+  const emitFamily = (name: string, type: 'gauge' | 'counter', help: string, samples: string[]) => {
+    lines.push(`# HELP ${name} ${help}`)
+    lines.push(`# TYPE ${name} ${type}`)
+    for (const s of samples) lines.push(s)
+  }
+
   const byRole = new Map<string, number>()
   for (const n of nodes) {
     if (n.status === 'online') {
@@ -826,72 +1082,80 @@ export function renderPrometheusMetrics(
     }
   }
 
-  lines.push('# HELP dsh_cluster_online_nodes Online cluster nodes grouped by role')
-  lines.push('# TYPE dsh_cluster_online_nodes gauge')
-  for (const role of ['gateway', 'worker', 'sandbox', 'control-plane']) {
-    lines.push(`dsh_cluster_online_nodes{role="${role}"} ${byRole.get(role) ?? 0}`)
-  }
+  emitFamily(
+    'dsh_cluster_online_nodes',
+    'gauge',
+    'Online cluster nodes grouped by role',
+    (['gateway', 'worker', 'sandbox', 'control-plane'] as const).map(
+      (role) => `dsh_cluster_online_nodes{role="${role}"} ${byRole.get(role) ?? 0}`,
+    ),
+  )
 
-  lines.push('# HELP dsh_node_cpu_percent Reported host/container CPU usage percentage')
-  lines.push('# TYPE dsh_node_cpu_percent gauge')
-  lines.push('# HELP dsh_node_memory_percent Reported host/container memory usage percentage')
-  lines.push('# TYPE dsh_node_memory_percent gauge')
-  lines.push('# HELP dsh_node_rss_megabytes Node.js process RSS in MB')
-  lines.push('# TYPE dsh_node_rss_megabytes gauge')
-  lines.push('# HELP dsh_worker_event_loop_p99_ms Worker Node.js event loop p99 delay in ms')
-  lines.push('# TYPE dsh_worker_event_loop_p99_ms gauge')
-  lines.push('# HELP dsh_worker_active_users Active loaded UserHost count per Worker')
-  lines.push('# TYPE dsh_worker_active_users gauge')
-  lines.push('# HELP dsh_worker_active_agents Active in-flight Agent turns per Worker')
-  lines.push('# TYPE dsh_worker_active_agents gauge')
-  lines.push('# HELP dsh_sandbox_running Currently executing bwrap sandboxes per Sandbox Runner')
-  lines.push('# TYPE dsh_sandbox_running gauge')
-  lines.push('# HELP dsh_sandbox_queued Queued sandbox commands waiting for execution slots')
-  lines.push('# TYPE dsh_sandbox_queued gauge')
-  lines.push('# HELP dsh_sandbox_limit_global Dynamic maxConcurrentGlobal slot ceiling per Sandbox Runner')
-  lines.push('# TYPE dsh_sandbox_limit_global gauge')
-  lines.push('# HELP dsh_sandbox_queue_wait_p95_ms Sandbox execution queue wait p95 latency in ms')
-  lines.push('# TYPE dsh_sandbox_queue_wait_p95_ms gauge')
-  lines.push('# HELP dsh_gateway_load_shed_total Total non-admin requests shed with 503 under worker overload')
-  lines.push('# TYPE dsh_gateway_load_shed_total counter')
-  lines.push('# HELP dsh_gateway_login_rate_limited_total Total login burst requests rejected with 429')
-  lines.push('# TYPE dsh_gateway_login_rate_limited_total counter')
+  const nodeCpu: string[] = []
+  const nodeMem: string[] = []
+  const nodeRss: string[] = []
+  const workerElP99: string[] = []
+  const workerUsers: string[] = []
+  const workerAgents: string[] = []
+  const sbxRunning: string[] = []
+  const sbxQueued: string[] = []
+  const sbxLimitGlobal: string[] = []
+  const sbxQueueWaitP95: string[] = []
+  const gwLoadShed: string[] = []
+  const gwLoginLimited: string[] = []
 
   for (const n of nodes) {
     const id = promLabel(n.nodeId)
     const role = promLabel(n.nodeRole)
-    lines.push(`dsh_node_cpu_percent{node="${id}",role="${role}"} ${Number(n.cpuPct) || 0}`)
-    lines.push(`dsh_node_memory_percent{node="${id}",role="${role}"} ${Number(n.memPct) || 0}`)
-    lines.push(`dsh_node_rss_megabytes{node="${id}",role="${role}"} ${Number(n.nodeRssMb) || 0}`)
+    nodeCpu.push(`dsh_node_cpu_percent{node="${id}",role="${role}"} ${promNum(n.cpuPct)}`)
+    nodeMem.push(`dsh_node_memory_percent{node="${id}",role="${role}"} ${promNum(n.memPct)}`)
+    nodeRss.push(`dsh_node_rss_megabytes{node="${id}",role="${role}"} ${promNum(n.nodeRssMb)}`)
 
     if (n.nodeRole === 'worker') {
-      lines.push(`dsh_worker_event_loop_p99_ms{node="${id}"} ${Number(n.eventLoopP99Ms) || 0}`)
-      lines.push(`dsh_worker_active_users{node="${id}"} ${Number(n.activeUsers) || 0}`)
-      lines.push(`dsh_worker_active_agents{node="${id}"} ${Number(n.activeAgents) || 0}`)
+      workerElP99.push(`dsh_worker_event_loop_p99_ms{node="${id}"} ${promNum(n.eventLoopP99Ms)}`)
+      workerUsers.push(`dsh_worker_active_users{node="${id}"} ${promNum(n.activeUsers)}`)
+      workerAgents.push(`dsh_worker_active_agents{node="${id}"} ${promNum(n.activeAgents)}`)
     } else if (n.nodeRole === 'sandbox') {
       const lim = readSandboxLimitGlobal(n, status.config.sandboxBaseSlots)
       const waitP95 = readSandboxWaitP95(n)
-      lines.push(`dsh_sandbox_running{node="${id}"} ${Number(n.activeSandboxes) || 0}`)
-      lines.push(`dsh_sandbox_queued{node="${id}"} ${Number(n.sandboxQueued) || 0}`)
-      lines.push(`dsh_sandbox_limit_global{node="${id}"} ${lim}`)
-      lines.push(`dsh_sandbox_queue_wait_p95_ms{node="${id}"} ${waitP95}`)
+      sbxRunning.push(`dsh_sandbox_running{node="${id}"} ${promNum(n.activeSandboxes)}`)
+      sbxQueued.push(`dsh_sandbox_queued{node="${id}"} ${promNum(n.sandboxQueued)}`)
+      sbxLimitGlobal.push(`dsh_sandbox_limit_global{node="${id}"} ${promNum(lim)}`)
+      sbxQueueWaitP95.push(`dsh_sandbox_queue_wait_p95_ms{node="${id}"} ${promNum(waitP95)}`)
     } else if (n.nodeRole === 'gateway') {
       const meta = (n.metadata ?? {}) as { totalLoadShed?: unknown; totalLoginRateLimited?: unknown }
-      lines.push(`dsh_gateway_load_shed_total{node="${id}"} ${Number(meta.totalLoadShed) || 0}`)
-      lines.push(`dsh_gateway_login_rate_limited_total{node="${id}"} ${Number(meta.totalLoginRateLimited) || 0}`)
+      gwLoadShed.push(`dsh_gateway_load_shed_total{node="${id}"} ${promNum(meta.totalLoadShed)}`)
+      gwLoginLimited.push(`dsh_gateway_login_rate_limited_total{node="${id}"} ${promNum(meta.totalLoginRateLimited)}`)
     }
   }
 
-  lines.push('# HELP dsh_autoscaler_regime_info Active bidirectional resource coordination regime (1 = active)')
-  lines.push('# TYPE dsh_autoscaler_regime_info gauge')
-  for (const r of ['balanced', 'sandbox_pressure', 'worker_pressure', 'contention'] as const) {
-    lines.push(`dsh_autoscaler_regime_info{regime="${r}"} ${status.regime === r ? 1 : 0}`)
-  }
-  lines.push('# HELP dsh_autoscaler_workers_bounds Configured min/max elastic Worker bounds')
-  lines.push('# TYPE dsh_autoscaler_workers_bounds gauge')
-  lines.push(`dsh_autoscaler_workers_bounds{bound="min"} ${status.config.minWorkers}`)
-  lines.push(`dsh_autoscaler_workers_bounds{bound="max"} ${status.config.maxWorkers}`)
-  lines.push(`dsh_autoscaler_workers_bounds{bound="autoscaled_live"} ${status.autoscaledWorkers.length}`)
+  emitFamily('dsh_node_cpu_percent', 'gauge', 'Reported host/container CPU usage percentage', nodeCpu)
+  emitFamily('dsh_node_memory_percent', 'gauge', 'Reported host/container memory usage percentage', nodeMem)
+  emitFamily('dsh_node_rss_megabytes', 'gauge', 'Node.js process RSS in MB', nodeRss)
+  emitFamily('dsh_worker_event_loop_p99_ms', 'gauge', 'Worker Node.js event loop p99 delay in ms', workerElP99)
+  emitFamily('dsh_worker_active_users', 'gauge', 'Active loaded UserHost count per Worker', workerUsers)
+  emitFamily('dsh_worker_active_agents', 'gauge', 'Active in-flight Agent turns per Worker', workerAgents)
+  emitFamily('dsh_sandbox_running', 'gauge', 'Currently executing bwrap sandboxes per Sandbox Runner', sbxRunning)
+  emitFamily('dsh_sandbox_queued', 'gauge', 'Queued sandbox commands waiting for execution slots', sbxQueued)
+  emitFamily('dsh_sandbox_limit_global', 'gauge', 'Dynamic maxConcurrentGlobal slot ceiling per Sandbox Runner', sbxLimitGlobal)
+  emitFamily('dsh_sandbox_queue_wait_p95_ms', 'gauge', 'Sandbox execution queue wait p95 latency in ms', sbxQueueWaitP95)
+  emitFamily('dsh_gateway_load_shed_total', 'counter', 'Total non-admin requests shed with 503 under worker overload', gwLoadShed)
+  emitFamily('dsh_gateway_login_rate_limited_total', 'counter', 'Total login burst requests rejected with 429', gwLoginLimited)
+
+  emitFamily(
+    'dsh_autoscaler_regime_info',
+    'gauge',
+    'Active bidirectional resource coordination regime (1 = active)',
+    (['balanced', 'sandbox_pressure', 'worker_pressure', 'contention'] as const).map(
+      (r) => `dsh_autoscaler_regime_info{regime="${r}"} ${status.regime === r ? 1 : 0}`,
+    ),
+  )
+
+  emitFamily('dsh_autoscaler_workers_bounds', 'gauge', 'Configured min/max elastic Worker bounds', [
+    `dsh_autoscaler_workers_bounds{bound="min"} ${promNum(status.config.minWorkers)}`,
+    `dsh_autoscaler_workers_bounds{bound="max"} ${promNum(status.config.maxWorkers)}`,
+    `dsh_autoscaler_workers_bounds{bound="autoscaled_live"} ${promNum(status.autoscaledWorkers.length)}`,
+  ])
 
   return lines.join('\n') + '\n'
 }

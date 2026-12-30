@@ -261,14 +261,23 @@ export class RedisClusterBus {
     const now = Date.now()
     const scoreOf = (n: LiveNodeHeartbeat): number => {
       if (n.nodeRole === 'sandbox') {
-        const metaLimits = (n.metadata as { limits?: { maxConcurrentGlobal?: unknown } } | undefined)?.limits
-        const rawCap = typeof metaLimits?.maxConcurrentGlobal === 'number' ? metaLimits.maxConcurrentGlobal : 0
+        const meta = n.metadata as
+          | { limits?: { maxConcurrentGlobal?: unknown }; maxConcurrentGlobal?: unknown }
+          | undefined
+        const rawCap =
+          typeof meta?.limits?.maxConcurrentGlobal === 'number'
+            ? meta.limits.maxConcurrentGlobal
+            : typeof meta?.maxConcurrentGlobal === 'number'
+              ? meta.maxConcurrentGlobal
+              : 0
         const maxSlots = rawCap >= 1 ? rawCap : Math.max(1, n.activeSandboxes + 4)
-        const utilPct = Math.round((n.activeSandboxes / maxSlots) * 100)
+        const recent = this.countRecentAssignments(n.nodeId, now)
+        const effectiveRunning = n.activeSandboxes + recent
+        const utilPct = Math.round((effectiveRunning / maxSlots) * 100)
         return (
           n.sandboxQueued * 60 +
           utilPct +
-          n.activeSandboxes * 6 +
+          effectiveRunning * 6 +
           Math.floor(n.cpuPct / 15) * 5
         )
       }
@@ -429,7 +438,9 @@ export class RedisClusterBus {
 
   async pickSandboxNode(excludeNodeId?: string): Promise<LiveNodeHeartbeat | null> {
     const sandboxes = await this.listLiveNodes('sandbox')
-    return this.pickLeastLoadedNode(sandboxes, excludeNodeId)
+    const chosen = this.pickLeastLoadedNode(sandboxes, excludeNodeId)
+    if (chosen) this.recordAssignment(chosen.nodeId)
+    return chosen
   }
 
   async upsertSandboxExec(rec: LiveSandboxExecRecord, ttlSec = 180): Promise<void> {

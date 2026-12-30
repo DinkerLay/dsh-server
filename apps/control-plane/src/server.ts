@@ -189,6 +189,52 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
   })
 
   const nodeStatus: ClusterNodeStatus = 'online'
+  const opsLoginBuckets = new Map<string, number[]>()
+  let opsLoginChecks = 0
+
+  const admitOpsLoginBurst = (clientIp: string): boolean => {
+    const now = Date.now()
+    const cutoff = now - 5_000
+    let bucket = opsLoginBuckets.get(clientIp)
+    if (bucket) {
+      while (bucket.length > 0 && bucket[0]! < cutoff) bucket.shift()
+      if (bucket.length === 0) {
+        opsLoginBuckets.delete(clientIp)
+        bucket = undefined
+      }
+    }
+    if (++opsLoginChecks % 100 === 0 || opsLoginBuckets.size > 512) {
+      for (const [ip, arr] of opsLoginBuckets.entries()) {
+        while (arr.length > 0 && arr[0]! < cutoff) arr.shift()
+        if (arr.length === 0) opsLoginBuckets.delete(ip)
+      }
+    }
+    if ((bucket?.length ?? 0) >= 10) return false
+    if (!bucket) {
+      bucket = []
+      opsLoginBuckets.set(clientIp, bucket)
+    }
+    bucket.push(now)
+    return true
+  }
+
+  const isSameOriginMutation = (req: IncomingMessage): boolean => {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : ''
+    const referer = typeof req.headers.referer === 'string' ? req.headers.referer.trim() : ''
+    const source = origin || referer
+    if (!source) return true // Non-browser CLI/API requests have no Origin/Referer
+    const expectedHost = String(req.headers['x-forwarded-host'] ?? req.headers.host ?? '')
+      .split(',')[0]
+      ?.trim()
+      .toLowerCase()
+    if (!expectedHost) return true
+    try {
+      const parsed = new URL(source)
+      return parsed.host.toLowerCase() === expectedHost
+    } catch {
+      return false
+    }
+  }
 
   const verifyAdmin = async (req: IncomingMessage): Promise<{ user: UserRecord; token: string } | null> => {
     const token = parseCookies(req.headers.cookie)[COOKIE_NAME]
@@ -292,7 +338,7 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
 
         // Standard Prometheus exposition endpoint for K8s HPA / GCP MIG / Grafana scrapers
         if (pathname === '/metrics' && method === 'GET') {
-          const [liveNodes, autoStatus] = await Promise.all([bus.listLiveNodes(), coordinator.getStatus()])
+          const [liveNodes, autoStatus] = await Promise.all([bus.listLiveNodes(), coordinator.getStatus(false)])
           const body = renderPrometheusMetrics(liveNodes, autoStatus)
           res.writeHead(200, {
             'content-type': 'text/plain; version=0.0.4; charset=utf-8',
@@ -313,6 +359,20 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
           return
         }
         if (pathname === '/api/ops/auth/login' && method === 'POST') {
+          const clientIp =
+            (typeof req.headers['x-real-ip'] === 'string' && req.headers['x-real-ip'].trim()) ||
+            (typeof req.headers['x-forwarded-for'] === 'string' && req.headers['x-forwarded-for'].split(',')[0]?.trim()) ||
+            req.socket.remoteAddress ||
+            'unknown'
+          if (!admitOpsLoginBurst(clientIp)) {
+            sendJson(
+              res,
+              429,
+              { error: 'Too many login attempts, please retry shortly', code: 'OPS_LOGIN_RATE_LIMITED' },
+              { 'retry-after': '2' },
+            )
+            return
+          }
           const body = await readJsonBody<{ username?: string; password?: string }>(req)
           const authed = await store.authenticate(String(body.username ?? ''), String(body.password ?? ''))
           if (!authed || authed.role !== 'admin') {
@@ -361,8 +421,12 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
           return
         }
 
-        // All `/api/ops/*` endpoints strictly require Admin
+        // All `/api/ops/*` endpoints strictly require Admin (+ same-origin CSRF check on mutating browser requests)
         if (pathname.startsWith('/api/ops/')) {
+          if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS' && !isSameOriginMutation(req)) {
+            sendJson(res, 403, { error: 'Cross-origin Control Plane mutation rejected (CSRF protection)' })
+            return
+          }
           const admin = await verifyAdmin(req)
           if (!admin) {
             sendJson(res, 403, { error: 'Admin authorization required for Control Plane API' })

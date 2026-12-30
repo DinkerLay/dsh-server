@@ -34,6 +34,7 @@ export interface ScaleDownWorkerResult {
 export interface ElasticNodeScaler {
   isAvailable(): Promise<ScalerAvailability>
   listAutoscaledWorkers(): Promise<AutoscaledContainerInfo[]>
+  listEnvDriftedWorkers?(): Promise<string[]>
   scaleUpWorker(nextIndex: number): Promise<ScaleUpWorkerResult>
   scaleDownWorker(nodeId: string): Promise<ScaleDownWorkerResult>
 }
@@ -223,7 +224,14 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
   }
 
   async scaleUpWorker(nextIndex: number): Promise<ScaleUpWorkerResult> {
-    const idx = Math.max(3, Math.floor(nextIndex))
+    if (!Number.isInteger(nextIndex) || nextIndex < 3 || nextIndex > 50) {
+      return {
+        ok: false,
+        nodeId: `worker-${String(nextIndex)}`,
+        error: `INVALID_WORKER_INDEX: nextIndex must be an integer between 3 and 50 (received ${String(nextIndex)})`,
+      }
+    }
+    const idx = nextIndex
     const nodeId = `worker-${idx}`
     const port = 3080 + idx
 
@@ -275,9 +283,10 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
         await this.requestJson('DELETE', `/containers/${encodeURIComponent(existing.Id)}?force=1`)
       }
 
-      const hostBinds = template.HostConfig?.Binds ?? []
+      // Preserve BOTH Binds and Mounts independently (templates may declare named volumes in Mounts alongside Binds).
+      const hostBinds = Array.isArray(template.HostConfig?.Binds) ? [...template.HostConfig.Binds] : []
       const hostMounts =
-        hostBinds.length === 0 && template.HostConfig?.Mounts
+        Array.isArray(template.HostConfig?.Mounts) && template.HostConfig.Mounts.length > 0
           ? template.HostConfig.Mounts.map((m) => ({
               Type: m.Type ?? 'volume',
               Source: m.Source,
@@ -292,6 +301,12 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
         WorkingDir: workDir,
         Hostname: nodeId,
         Env: envList,
+        Healthcheck: {
+          Test: ['CMD-SHELL', `curl -fsS http://127.0.0.1:${port}/health >/dev/null`],
+          Interval: 10_000_000_000,
+          Timeout: 5_000_000_000,
+          Retries: 10,
+        },
         Labels: {
           'dsh.autoscaled': 'true',
           'dsh.node_id': nodeId,
@@ -307,15 +322,16 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
           CpuShares: this.workerCpuShares,
           RestartPolicy: { Name: 'unless-stopped' },
         },
-        NetworkingConfig: primaryNet !== 'bridge'
-          ? {
-              EndpointsConfig: {
-                [primaryNet]: {
-                  Aliases: [nodeId],
+        NetworkingConfig:
+          primaryNet !== 'bridge'
+            ? {
+                EndpointsConfig: {
+                  [primaryNet]: {
+                    Aliases: [nodeId],
+                  },
                 },
-              },
-            }
-          : undefined,
+              }
+            : undefined,
       }
 
       const created = await this.requestJson<{ Id?: string; message?: string }>(
@@ -355,6 +371,49 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
     }
   }
 
+  /**
+   * Detect autoscaled workers whose critical security/bench env (`DSH_MOCK_LLM_URL` or
+   * `DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS`) drifted from the current template worker (e.g.
+   * bench overlay torn down without removing bench-era autoscaled containers).
+   */
+  async listEnvDriftedWorkers(): Promise<string[]> {
+    const avail = await this.isAvailable()
+    if (!avail.available) return []
+    try {
+      const template = await this.findTemplateWorker()
+      const parseEnv = (list?: string[]): Map<string, string> => {
+        const m = new Map<string, string>()
+        for (const e of list ?? []) {
+          const eq = e.indexOf('=')
+          if (eq > 0) m.set(e.slice(0, eq), e.slice(eq + 1))
+        }
+        return m
+      }
+      const tplEnv = parseEnv(template.Config?.Env)
+      const tplMock = (tplEnv.get('DSH_MOCK_LLM_URL') ?? '').trim()
+      const tplPrivate = tplEnv.get('DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS') ?? ''
+
+      const autoscaled = await this.listAutoscaledWorkers()
+      const drifted: string[] = []
+      for (const w of autoscaled) {
+        const insp = await this.requestJson<DockerContainerInspect>(
+          'GET',
+          `/containers/${encodeURIComponent(w.containerId)}/json`,
+        )
+        if (insp.status < 200 || insp.status >= 300) continue
+        const wEnv = parseEnv(insp.data.Config?.Env)
+        const wMock = (wEnv.get('DSH_MOCK_LLM_URL') ?? '').trim()
+        const wPrivate = wEnv.get('DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS') ?? ''
+        if (wMock !== tplMock || wPrivate !== tplPrivate) {
+          drifted.push(w.nodeId)
+        }
+      }
+      return drifted
+    } catch {
+      return []
+    }
+  }
+
   async scaleDownWorker(nodeId: string): Promise<ScaleDownWorkerResult> {
     // INV-2 HARD GUARD #1: Never touch protected static HA base nodes!
     if (PROTECTED_BASE_NODES.has(nodeId) || !/^worker-\d+$/.test(nodeId)) {
@@ -372,11 +431,14 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
 
     try {
       const all = await this.listAllContainers()
-      const target = all.find(
-        (c) =>
-          c.Labels?.['dsh.node_id'] === nodeId ||
-          (c.Names ?? []).some((n) => n.includes(`-${nodeId}-`) || n === `/${nodeId}`),
-      )
+      // Match explicitly autoscaled container FIRST so an unlabeled colliding name never shadows it.
+      const target =
+        all.find((c) => c.Labels?.['dsh.autoscaled'] === 'true' && c.Labels?.['dsh.node_id'] === nodeId) ??
+        all.find(
+          (c) =>
+            c.Labels?.['dsh.node_id'] === nodeId ||
+            (c.Names ?? []).some((n) => n.includes(`-${nodeId}-`) || n === `/${nodeId}`),
+        )
       if (!target) {
         return { ok: false, nodeId, error: `Autoscaled container for ${nodeId} not found` }
       }

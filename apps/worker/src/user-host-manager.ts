@@ -360,6 +360,22 @@ function buildUserHostPatches(opts: {
               },
             },
           }),
+          patchPluginConfig(
+            'auxiliary-model',
+            {
+              model: {
+                provider: 'openai-compatible',
+                model: process.env.DSH_MOCK_LLM_MODEL?.trim() || 'tbench-replay-v1',
+              },
+              candidates: [
+                {
+                  provider: 'openai-compatible',
+                  model: process.env.DSH_MOCK_LLM_MODEL?.trim() || 'tbench-replay-v1',
+                },
+              ],
+            },
+            '@deepseek-ai/dsh-auxiliary-model',
+          ),
         ]
       : []),
     insertPlugin('dsh-server-feature-openui', OPENUI_FEATURE_ENTRY),
@@ -465,6 +481,7 @@ export interface UserHostManagerOptions {
   quotaManager: QuotaConcurrencyManager
   bus?: RedisClusterBus | null
   idleTtlMs?: number
+  createUserHostImpl?: (user: UserRecord, quota: UserQuota) => Promise<UserHostInstance>
 }
 
 /**
@@ -485,11 +502,13 @@ export class UserHostManager {
   private readonly bootWaiters: Array<() => void> = []
   private reaperTimer: NodeJS.Timeout | null = null
   private draining = false
+  private drainInFlight: Promise<void> | null = null
 
   constructor(private readonly opts: UserHostManagerOptions) {
     this.idleTtlMs = opts.idleTtlMs ?? Number(process.env.DSH_USER_HOST_IDLE_MS ?? 10 * 60_000)
     const autoBoots = Math.max(1, Math.min(4, Math.floor(os.cpus().length / 2)))
-    this.maxConcurrentBoots = Math.max(1, Number(process.env.DSH_MAX_CONCURRENT_BOOTS ?? autoBoots))
+    const rawBoots = Number(process.env.DSH_MAX_CONCURRENT_BOOTS ?? autoBoots)
+    this.maxConcurrentBoots = Number.isFinite(rawBoots) && rawBoots >= 1 ? Math.min(8, Math.floor(rawBoots)) : autoBoots
     this.reaperTimer = setInterval(() => {
       void this.reapIdleHosts().catch((err) => logWarn('user-host-manager', 'reapIdleHosts failed', err))
     }, 60_000)
@@ -500,34 +519,39 @@ export class UserHostManager {
     return this.maxConcurrentBoots
   }
 
+  private drainBootWaiters(): void {
+    while (this.activeBoots < this.maxConcurrentBoots && this.bootWaiters.length > 0) {
+      const wake = this.bootWaiters.shift()
+      if (wake) {
+        // Transfer slot ownership synchronously BEFORE scheduling the waiter microtask
+        // so concurrent callers can never exceed `maxConcurrentBoots` (fixes P0-2).
+        this.activeBoots++
+        wake()
+      }
+    }
+  }
+
   setMaxConcurrentBoots(next: number): number {
     if (Number.isFinite(next) && next >= 1) {
       this.maxConcurrentBoots = Math.max(1, Math.min(8, Math.floor(next)))
-      while (this.activeBoots < this.maxConcurrentBoots && this.bootWaiters.length > 0) {
-        const wake = this.bootWaiters.shift()
-        if (wake) wake()
-      }
+      this.drainBootWaiters()
     }
     return this.maxConcurrentBoots
   }
 
   private async acquireBootSlot(): Promise<void> {
-    if (this.activeBoots < this.maxConcurrentBoots) {
+    if (this.activeBoots < this.maxConcurrentBoots && this.bootWaiters.length === 0) {
       this.activeBoots++
       return
     }
     await new Promise<void>((resolve) => {
       this.bootWaiters.push(resolve)
     })
-    this.activeBoots++
   }
 
   private releaseBootSlot(): void {
     this.activeBoots = Math.max(0, this.activeBoots - 1)
-    while (this.activeBoots < this.maxConcurrentBoots && this.bootWaiters.length > 0) {
-      const next = this.bootWaiters.shift()
-      if (next) next()
-    }
+    this.drainBootWaiters()
   }
 
   get isDraining(): boolean {
@@ -596,7 +620,11 @@ export class UserHostManager {
     // Yield once so pending heartbeats, health probes, and PG TCP handshakes are never starved during cold-boot bursts.
     await new Promise<void>((r) => setImmediate(r))
     try {
-      return await this.createUserHostInner(user, quota)
+      const inst = this.opts.createUserHostImpl
+        ? await this.opts.createUserHostImpl(user, quota)
+        : await this.createUserHostInner(user, quota)
+      this.hosts.set(user.id, inst)
+      return inst
     } finally {
       this.releaseBootSlot()
     }
@@ -801,16 +829,23 @@ export class UserHostManager {
     return inst
   }
 
-  async evict(userId: string, clearRedisRoute = true): Promise<boolean> {
+  async evict(userId: string, clearRedisRoute = true, onlyIfIdle = false): Promise<boolean> {
     const inst = this.hosts.get(userId)
+    if (onlyIfIdle) {
+      if (!inst || inst.activeTurns > 0) return false
+    }
+    // Synchronously detach from live map BEFORE any await so no concurrent turn can attach
+    // and so `inst.dispose()` flushes/releases PG owner_fence BEFORE deleting the Redis route (fixes P0-4 TOCTOU).
+    if (inst) {
+      this.hosts.delete(userId)
+      await inst.dispose()
+    }
     if (clearRedisRoute && this.opts.bus) {
       await this.opts.bus
         .deleteUserRoute(userId)
         .catch((err) => logWarn('user-host-manager', `deleteUserRoute failed during evict user=${userId}`, err))
     }
-    if (!inst) return false
-    await inst.dispose()
-    return true
+    return Boolean(inst)
   }
 
   async reapIdleHosts(): Promise<number> {
@@ -818,8 +853,8 @@ export class UserHostManager {
     let evicted = 0
     for (const [uid, inst] of [...this.hosts.entries()]) {
       if (inst.getWsCount() === 0 && inst.activeTurns === 0 && now - inst.lastActivityAt >= this.idleTtlMs) {
-        await this.evict(uid, true)
-        evicted++
+        const ok = await this.evict(uid, true, true)
+        if (ok) evicted++
       }
     }
     return evicted
@@ -829,12 +864,14 @@ export class UserHostManager {
    * Soft Rebalance Idle Users (INV-1):
    * Evicts up to `maxUsers` loaded UserHosts that currently have `activeTurns === 0`,
    * preferring truly idle (`wsCount === 0`) and oldest-activity users first so active
-   * streaming turns are NEVER interrupted. Clears their Redis sticky routes so subsequent
-   * requests land cleanly on newly scaled / least-loaded Workers.
+   * streaming turns are NEVER interrupted. Disposes & releases PG fences BEFORE clearing
+   * Redis sticky routes so subsequent requests land cleanly on newly scaled / least-loaded Workers.
    */
   async softRebalanceIdle(maxUsers: number, reason = 'soft_rebalance_idle'): Promise<string[]> {
-    const cap = Math.max(0, Math.floor(maxUsers))
-    if (cap === 0) return []
+    if (!Number.isFinite(maxUsers) || maxUsers <= 0) return []
+    const cap = Math.min(50, Math.floor(maxUsers))
+    if (cap <= 0) return []
+
     const candidates = [...this.hosts.values()]
       .filter((h) => h.activeTurns === 0)
       .sort((a, b) => {
@@ -846,9 +883,7 @@ export class UserHostManager {
     const evicted: string[] = []
     for (const host of candidates) {
       if (evicted.length >= cap) break
-      // Re-check INV-1 immediately before eviction in case a new turn just started
-      if (host.activeTurns > 0) continue
-      const ok = await this.evict(host.userId, true)
+      const ok = await this.evict(host.userId, true, true)
       if (ok) evicted.push(host.userId)
     }
     if (evicted.length > 0) {
@@ -861,38 +896,50 @@ export class UserHostManager {
 
   /**
    * Two-Phase Graceful Drain (rolling deploy / autoscaler scale-in):
-   * Phase 1: Immediately evict truly idle UserHosts (`activeTurns === 0 && wsCount === 0`).
-   * Phase 2: Grant idle-with-WS tabs (`activeTurns === 0 && wsCount > 0`) a short grace window
-   *          before evicting while waiting up to `timeoutMs` for `activeTurns > 0` to finish and flush to PG.
-   * Phase 3: Flush & dispose any remaining hosts after deadline.
+   * - Single-flight: concurrent drain calls share the active drain promise.
+   * - Phase 1: Immediately evict truly idle UserHosts (`activeTurns === 0 && wsCount === 0`).
+   * - Phase 2: Grant idle-with-WS tabs (`activeTurns === 0 && wsCount > 0`) a short grace window
+   *            before evicting while waiting up to `timeoutMs` for `activeTurns > 0` to finish and flush to PG.
+   * - Phase 3: Only force-evict active hosts after deadline if `forceAfterTimeout === true` (process SIGTERM);
+   *            autoscaler scale-down passes `forceAfterTimeout = false` so active turns are NEVER killed (INV-1).
    */
-  async drainAll(timeoutMs = 60_000): Promise<void> {
+  async drainAll(timeoutMs = 60_000, forceAfterTimeout = false): Promise<void> {
     this.draining = true
-    const startedAt = Date.now()
-    const deadline = startedAt + timeoutMs
-    const wsGraceMs = Math.min(5_000, Math.max(400, Math.floor(timeoutMs / 4)))
-    const wsGraceDeadline = startedAt + wsGraceMs
+    if (this.drainInFlight) return this.drainInFlight
 
-    while (this.hosts.size > 0) {
-      const now = Date.now()
-      let anyPending = false
-      for (const [uid, inst] of [...this.hosts.entries()]) {
-        if (inst.activeTurns === 0 && inst.getWsCount() === 0) {
-          await this.evict(uid, true)
-        } else if (inst.activeTurns === 0 && now >= wsGraceDeadline) {
-          await this.evict(uid, true)
-        } else {
-          anyPending = true
+    this.drainInFlight = (async () => {
+      const startedAt = Date.now()
+      const deadline = startedAt + timeoutMs
+      const wsGraceMs = Math.min(5_000, Math.max(400, Math.floor(timeoutMs / 4)))
+      const wsGraceDeadline = startedAt + wsGraceMs
+
+      while (this.draining && this.hosts.size > 0) {
+        const now = Date.now()
+        let anyPending = false
+        for (const [uid, inst] of [...this.hosts.entries()]) {
+          if (!this.draining) break
+          if (inst.activeTurns === 0 && inst.getWsCount() === 0) {
+            await this.evict(uid, true, true)
+          } else if (inst.activeTurns === 0 && now >= wsGraceDeadline) {
+            await this.evict(uid, true, true)
+          } else {
+            anyPending = true
+          }
+        }
+        if (!this.draining || !anyPending || Date.now() >= deadline) break
+        await new Promise((r) => setTimeout(r, 150))
+      }
+
+      if (this.draining && forceAfterTimeout) {
+        for (const uid of [...this.hosts.keys()]) {
+          await this.evict(uid, true, false)
         }
       }
-      if (!anyPending || Date.now() >= deadline) break
-      await new Promise((r) => setTimeout(r, 150))
-    }
+    })().finally(() => {
+      this.drainInFlight = null
+    })
 
-    // Flush & dispose any remaining hosts after deadline
-    for (const uid of [...this.hosts.keys()]) {
-      await this.evict(uid, true)
-    }
+    return this.drainInFlight
   }
 
   resume(): void {
@@ -904,6 +951,6 @@ export class UserHostManager {
       clearInterval(this.reaperTimer)
       this.reaperTimer = null
     }
-    await this.drainAll(15_000)
+    await this.drainAll(15_000, true)
   }
 }

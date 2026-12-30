@@ -26,9 +26,9 @@
 
 ## 3. 进行中
 
-- **当前状态**：Block 0（`Contract-Change:`）、Block 1（数据面动态响应）、Block 2（控制面双向资源协调器 + Docker Socket 弹性扩缩容 + Prometheus `/metrics` + 9 容器双活 HA 编排）均已完成改前必败/改后全绿双跑（5 个测试文件 39/39 全过）并独立提交；正在进入 **Block 3 中场检查点：独立强模型盲审 Review Subagent（D7 / E2）**。
-- **负责会话**：主会话 + 独立 Review Subagent（干净上下文、同级强模型、只读盲审）
-- **阻塞依赖**：待独立 Review 结论落盘至 `history/findings/review-round-1.md` 并清空全部 P0/P1 后再推送部署 LA 8C16G 实机压测
+- **当前状态**：Round 1 独立盲审（`history/findings/review-round-1.md`）检出的 **4 项 P0 + 6 项 P1 + 5 项 P2** 已全部修复，并将全部反例探针（Probe 1~9B）沉淀为 C5 回归用例；新增 `tsconfig.test.json` 将全部 5 个测试文件纳入 `pnpm run typecheck`，实跑 `pnpm run build && pnpm run typecheck && pnpm test` 零报错 **40/40 全绿**（日志已归档 `history/log/review-r1-fixes.log`）。正在续聊同一独立 Review Subagent 执行 **Round 2 复查（D7 / E3 / E4）**。
+- **负责会话**：主会话 + 独立 Review Subagent（同一会话续聊复查，纯只读验证）
+- **阻塞依赖**：待 Round 2 复查出具通过判定（`history/findings/review-round-2.md`）后再推送 GitHub 并部署 LA 8C16G 实机压测
 
 ---
 
@@ -36,8 +36,8 @@
 
 | 编号 | 问题描述 | 当前状态 | 去向 |
 | :--- | :--- | :--- | :--- |
-| L-1 | Bench 模式下后台起标题 `auxiliaryAutomatic` 会落到生产 `deepseek-official/deepseek-flash` | **已在 Block 1 修复并回归测试通过** | 待 Block 3 实机压测再核查 `usage_logs` 为 0 |
-| L-2 | `deploy/docker-compose.yml` 当前只有单 Sandbox（`sandbox-1`），重启或更新会短暂中断工具调用 | **已在 Block 2 升级为 `sandbox-1` + `sandbox-2` 双活 HA + `mem_limit: 6g` + 底座 `cpu_shares: 2048`** | 待 Block 3 LA 8C16G 部署实机验证 9 容器健康 |
+| L-1 | Bench 模式下后台起标题 `auxiliaryAutomatic` 会落到生产 `deepseek-official/deepseek-flash` | **已在 Round 1 整改中三层收口**：`user-host-manager` 补丁 `auxiliary-model` + `llm-byok-bridge` 接管真实 `AuxiliaryModel.select()`/`previewAutomatic` + `llm/stream` Bench 硬熔断，并经真实 Cordis + `AuxiliaryModel` 回归验证 | 待 Round 2 复查 & Block 3 实机压测核查 `usage_logs` 为 0 |
+| L-2 | `deploy/docker-compose.yml` 当前只有单 Sandbox（`sandbox-1`），重启或更新会短暂中断工具调用 | **已在 Block 2 升级为 `sandbox-1` + `sandbox-2` 双活 HA + `mem_limit: 6g` + 底座 `cpu_shares: 2048`**（Round 1 整改中解除 Worker 冷启动对 `sandbox-2` 的强依赖） | 待 Block 3 LA 8C16G 部署实机验证 9 容器健康 |
 | L-3 | 1,819 道依赖重型 Python 科学计算库（pandas/scipy/torch）、C++/Go/Java/Rust 编译或 SWE-bench 独立容器的官方题无法在当前轻沙箱原生通过 | 已完整归类索引至 `heavy-sandbox-index.json.gz`（含具体依赖原因） | 后续上线重型沙箱池后直接启用 |
 | L-4 | LA 8C16G 上 `ee31cbd` 的 PG `session_events` 实时落盘尚未在真实多用户压测下核验行数 | 待实机验证 | Block 3 实机压测验收必查项 |
 

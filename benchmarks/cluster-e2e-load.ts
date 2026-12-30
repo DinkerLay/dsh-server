@@ -855,13 +855,21 @@ async function main() {
         )
         await sleep(userDelay)
 
-        // Single realistic login per user (reused across all K concurrent sessions)
+        // Single realistic login per user (reused across all K concurrent sessions),
+        // honoring Gateway 429/503 Retry-After backoff when many virtual users arrive from one bench IP.
         const tLogin = performance.now()
-        const loginRes = await fetch(`${args.url}/api/dsh-server/auth/login`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ username: plan.user.username, password: plan.user.password }),
-        })
+        let loginRes!: Response
+        for (let attempt = 0; attempt < 5; attempt++) {
+          loginRes = await fetch(`${args.url}/api/dsh-server/auth/login`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ username: plan.user.username, password: plan.user.password }),
+          })
+          if (loginRes.status !== 429 && loginRes.status !== 503) break
+          const retryAfterSec = Number(loginRes.headers.get('retry-after') ?? 2)
+          const waitMs = (Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec * 1000 : 2000) + Math.round(rng() * 500)
+          await sleep(waitMs)
+        }
         loginLatencies.push(performance.now() - tLogin)
         if (!loginRes.ok) {
           for (let s = 0; s < plan.sessions.length; s++) {

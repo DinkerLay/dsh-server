@@ -639,28 +639,28 @@ export class SandboxExecutionQueue {
       Number.isFinite(patch.maxConcurrentGlobal) &&
       patch.maxConcurrentGlobal >= 1
     ) {
-      this.limits.maxConcurrentGlobal = Math.floor(patch.maxConcurrentGlobal)
+      this.limits.maxConcurrentGlobal = Math.min(64, Math.floor(patch.maxConcurrentGlobal))
     }
     if (
       patch.maxConcurrentPerUser !== undefined &&
       Number.isFinite(patch.maxConcurrentPerUser) &&
       patch.maxConcurrentPerUser >= 1
     ) {
-      this.limits.maxConcurrentPerUser = Math.floor(patch.maxConcurrentPerUser)
+      this.limits.maxConcurrentPerUser = Math.min(32, Math.floor(patch.maxConcurrentPerUser))
     }
     if (
       patch.maxQueuedGlobal !== undefined &&
       Number.isFinite(patch.maxQueuedGlobal) &&
       patch.maxQueuedGlobal >= 1
     ) {
-      this.limits.maxQueuedGlobal = Math.floor(patch.maxQueuedGlobal)
+      this.limits.maxQueuedGlobal = Math.min(1024, Math.floor(patch.maxQueuedGlobal))
     }
     if (
       patch.queueTimeoutMs !== undefined &&
       Number.isFinite(patch.queueTimeoutMs) &&
       patch.queueTimeoutMs >= 1_000
     ) {
-      this.limits.queueTimeoutMs = Math.floor(patch.queueTimeoutMs)
+      this.limits.queueTimeoutMs = Math.min(300_000, Math.floor(patch.queueTimeoutMs))
     }
     this.drain()
     return { ...this.limits }

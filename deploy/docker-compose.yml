@@ -177,8 +177,6 @@ services:
         condition: service_healthy
       sandbox-1:
         condition: service_healthy
-      sandbox-2:
-        condition: service_healthy
     environment:
       <<: *dsh-common-env
       DSH_NODE_ID: worker-1
@@ -213,8 +211,6 @@ services:
       redis:
         condition: service_healthy
       sandbox-1:
-        condition: service_healthy
-      sandbox-2:
         condition: service_healthy
       worker-1:
         condition: service_healthy

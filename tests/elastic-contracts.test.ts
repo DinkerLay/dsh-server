@@ -13,7 +13,7 @@ function makeNode(overrides: Partial<LiveNodeHeartbeat>): LiveNodeHeartbeat {
   return {
     nodeId: 'node-1',
     nodeRole: 'worker',
-    tenancyMode: 'shared-pool',
+    tenancyMode: 'multi',
     tier: 'shared',
     endpointUrl: 'http://127.0.0.1:3101',
     hostname: 'test-host',
@@ -39,7 +39,7 @@ function makeNode(overrides: Partial<LiveNodeHeartbeat>): LiveNodeHeartbeat {
 }
 
 describe('Block 0 Contract-Change: SandboxExecutionQueue.updateLimits & ClusterControlEvent / pickLeastLoadedNode', () => {
-  it('immediately drains queued global and per-user waiters when SandboxExecutionQueue.updateLimits raises limits, and safely throttles new admits when lowered', async () => {
+  it('immediately drains queued global and per-user waiters when SandboxExecutionQueue.updateLimits raises limits, clamps upper ceilings, and safely throttles new admits when lowered', async () => {
     const queue = new SandboxExecutionQueue({
       maxConcurrentGlobal: 1,
       maxConcurrentPerUser: 1,
@@ -47,8 +47,7 @@ describe('Block 0 Contract-Change: SandboxExecutionQueue.updateLimits & ClusterC
       queueTimeoutMs: 5_000,
     })
 
-    // Verify public updateLimits contract exists
-    expect(typeof (queue as unknown as { updateLimits?: unknown }).updateLimits).toBe('function')
+    expect(typeof queue.updateLimits).toBe('function')
 
     const rel1 = await queue.acquire('user-a')
     expect(queue.getSnapshot().running).toBe(1)
@@ -108,6 +107,16 @@ describe('Block 0 Contract-Change: SandboxExecutionQueue.updateLimits & ClusterC
     expect(afterInvalid.maxConcurrentPerUser).toBe(2)
     expect(afterInvalid.maxQueuedGlobal).toBe(10)
 
+    // Upper-bound ceilings prevent runaway configuration (P2-1)
+    const afterHuge = queue.updateLimits({
+      maxConcurrentGlobal: 999999,
+      maxConcurrentPerUser: 999999,
+      maxQueuedGlobal: 999999,
+    })
+    expect(afterHuge.maxConcurrentGlobal).toBeLessThanOrEqual(64)
+    expect(afterHuge.maxConcurrentPerUser).toBeLessThanOrEqual(32)
+    expect(afterHuge.maxQueuedGlobal).toBeLessThanOrEqual(1024)
+
     // Lowering limit below active running (3 -> 1) must not crash running slots, but block new admissions until drained
     queue.updateLimits({ maxConcurrentGlobal: 1 })
     let u3Granted = false
@@ -135,7 +144,7 @@ describe('Block 0 Contract-Change: SandboxExecutionQueue.updateLimits & ClusterC
     expect(queue.getSnapshot().running).toBe(0)
   })
 
-  it('pickLeastLoadedNode avoids high eventLoopP99Ms Workers and avoids queued/high-utilization Sandboxes', async () => {
+  it('pickLeastLoadedNode avoids high eventLoopP99Ms Workers and avoids queued/high-utilization Sandboxes (including flat metadata fallback)', async () => {
     const bus = new RedisClusterBus(REDIS_URL)
     try {
       // 1. Workers with identical user/agent/cpu counts, but worker-1 has eventLoopP99Ms=180ms vs worker-2=8ms
@@ -157,7 +166,6 @@ describe('Block 0 Contract-Change: SandboxExecutionQueue.updateLimits & ClusterC
           eventLoopP99Ms: 8,
         }),
       ]
-      // Must deterministically pick worker-2 across many tieBreakKeys (not hash-tied with congested worker-1)
       for (let i = 0; i < 20; i++) {
         const picked = bus.pickLeastLoadedNode(workers, undefined, `user-${i}`)
         expect(picked?.nodeId).toBe('worker-2')
@@ -187,15 +195,15 @@ describe('Block 0 Contract-Change: SandboxExecutionQueue.updateLimits & ClusterC
         expect(picked?.nodeId).toBe('sandbox-2')
       }
 
-      // 3. Even with sandboxQueued=0 on both, a 100%-utilized sandbox (3/3) must lose to a 25%-utilized sandbox (3/12)
-      const sandboxesNoQueue: LiveNodeHeartbeat[] = [
+      // 3. Even with flat metadata.maxConcurrentGlobal (P2-3) and sandboxQueued=0, 100%-utilized loses to 25%-utilized
+      const sandboxesFlatMeta: LiveNodeHeartbeat[] = [
         makeNode({
           nodeId: 'sandbox-1',
           nodeRole: 'sandbox',
           activeSandboxes: 3,
           sandboxQueued: 0,
           cpuPct: 25,
-          metadata: { limits: { maxConcurrentGlobal: 3 } },
+          metadata: { maxConcurrentGlobal: 3 },
         }),
         makeNode({
           nodeId: 'sandbox-2',
@@ -203,11 +211,11 @@ describe('Block 0 Contract-Change: SandboxExecutionQueue.updateLimits & ClusterC
           activeSandboxes: 3,
           sandboxQueued: 0,
           cpuPct: 25,
-          metadata: { limits: { maxConcurrentGlobal: 12 } },
+          metadata: { maxConcurrentGlobal: 12 },
         }),
       ]
       for (let i = 0; i < 20; i++) {
-        const picked = bus.pickLeastLoadedNode(sandboxesNoQueue, undefined, `sbx-nq-${i}`)
+        const picked = bus.pickLeastLoadedNode(sandboxesFlatMeta, undefined, `sbx-nq-${i}`)
         expect(picked?.nodeId).toBe('sandbox-2')
       }
     } finally {

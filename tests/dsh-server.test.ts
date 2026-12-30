@@ -481,10 +481,10 @@ describe('P0-1: Runtime BYOK LLM Injection, Real Token Accounting & Daily Token 
       async describe() {
         return { configured: false, writable: false }
       },
-      async readRecord() {
+      async readRecord(_key: string): Promise<{ kind?: string; key?: string } | undefined> {
         return undefined
       },
-      async describeRecord() {
+      async describeRecord(_key: string) {
         return { configured: false, writable: false }
       },
     }
@@ -667,7 +667,7 @@ describe('P1-5, P1-6, P1-7: Strict FS Disk Quota & ALS Binding, Sandbox Queue & 
         strictFs.writeBytes(
           hugeTarget,
           bigBuf,
-          { mode: 'overwrite' },
+          undefined,
           undefined,
           { mode: 'workspace-write', workspaceRoot: bob.sandboxRoot } as any,
         ),
@@ -680,7 +680,7 @@ describe('P1-5, P1-6, P1-7: Strict FS Disk Quota & ALS Binding, Sandbox Queue & 
       strictFs.writeText(
         smallTarget,
         'hello quota world',
-        { mode: 'overwrite' },
+        undefined,
         undefined,
         { mode: 'workspace-write', workspaceRoot: bob.sandboxRoot } as any,
       ),
@@ -797,6 +797,8 @@ describe('Phases 1-4: Plugin Compiler, Per-User Frontend Profiles/Plugins, Boot 
       theme: {
         accentColor: '#ec4899',
         backgroundImage: 'javascript:alert(1)',
+        backgroundOpacity: 0.2,
+        blurPx: 0,
         brandName: 'Bob Studio',
         customCssVars: {
           '--ok-var': '12px',
@@ -1043,6 +1045,7 @@ describe('Unified Multi-Tenant Isolation (Models/BYOK, UI Strip, Quota Recovery 
     const bob = (await store.findUserByUsername('bob'))!
     const qm = new QuotaConcurrencyManager(store)
     const fakeQuota = {
+      userId: bob.id,
       maxActiveSessions: 2,
       maxSubagentsPerTree: 2,
       maxTotalActiveAgents: 4,
@@ -1053,6 +1056,7 @@ describe('Unified Multi-Tenant Isolation (Models/BYOK, UI Strip, Quota Recovery 
       allowSandboxNetwork: false,
       allowByok: true,
       allowPlatformKeys: true,
+      updatedAt: new Date().toISOString(),
     }
     expect((await qm.admitRootSession(bob, fakeQuota, 'sess_1')).allowed).toBe(true)
     expect((await qm.admitRootSession(bob, fakeQuota, 'sess_2')).allowed).toBe(true)

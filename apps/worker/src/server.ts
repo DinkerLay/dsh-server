@@ -305,6 +305,15 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
         }
 
         // Branch 3: Dynamic User Traffic (`/api/*` DSH RPCs, workspace files, plugin routes) -> Per-User Cordis UserHost!
+        if (nodeStatus === 'draining' && !userHostManager.getIfLoaded(auth.user.id)) {
+          sendJson(
+            res,
+            503,
+            { error: 'Worker node is draining; retry to failover to an online worker', code: 'WORKER_DRAINING' },
+            { 'retry-after': '2' },
+          )
+          return
+        }
         const userHost = await userHostManager.acquire(auth.user, auth.quota)
         res.setHeader('x-dsh-worker-node', opts.nodeId)
         await userHost.webServer.dispatchHttp(req, res, userHost.getUserPeer() ?? undefined)
@@ -324,6 +333,10 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
         const auth = await resolveAuth(req)
         if (!auth) {
           socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\nunauthorized')
+          return
+        }
+        if (nodeStatus === 'draining' && !userHostManager.getIfLoaded(auth.user.id)) {
+          socket.end('HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nConnection: close\r\n\r\nworker draining')
           return
         }
         const userHost = await userHostManager.acquire(auth.user, auth.quota)
@@ -368,7 +381,7 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
       if (ev.type === 'drain_node' && ev.nodeId === opts.nodeId) {
         nodeStatus = 'draining'
         void reporter?.pushHeartbeat().catch((err) => logWarn('worker', 'drain pushHeartbeat failed', err))
-        void userHostManager.drainAll(60_000).catch((err) => logWarn('worker', 'drainAll failed', err))
+        void userHostManager.drainAll(60_000, false).catch((err) => logWarn('worker', 'drainAll failed', err))
       } else if (ev.type === 'resume_node' && ev.nodeId === opts.nodeId) {
         nodeStatus = 'online'
         userHostManager.resume()
@@ -427,6 +440,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean)
+  const parsedPoolMax = Number(process.env.PG_POOL_MAX ?? 20)
+  const poolMax = Number.isFinite(parsedPoolMax) && parsedPoolMax >= 2 ? Math.floor(parsedPoolMax) : 20
 
   const inst = await startWorkerServer({
     nodeId,
@@ -439,6 +454,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     dshHome,
     usersRoot,
     trustedHosts,
+    poolMax,
     tenancyMode: process.env.TENANCY_MODE === 'single' ? 'single' : 'multi',
     tier: process.env.DSH_NODE_TIER === 'vip' ? 'vip' : 'shared',
   })

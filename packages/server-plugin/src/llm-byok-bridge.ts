@@ -48,7 +48,7 @@ interface CatalogGroupLike {
 
 interface ModelCatalogLike {
   auxiliarySlots?: unknown[]
-  auxiliaryAutomatic?: { provider: string; model: string }
+  auxiliaryAutomatic?: { provider: string; model: string } | 'primary'
   default?: { provider: string; model: string; reasoningEffort?: string }
   routableProviders: string[]
   groups: CatalogGroupLike[]
@@ -662,14 +662,14 @@ export function installLlmByokBridge(
           nextAux = { provider: oaiGroup.id, model: matchedMock }
         }
       }
-      if (
-        nextAux &&
-        !nextGroups.some((g) => g.id === nextAux!.provider && g.models.some((m) => m.id === nextAux!.model))
-      ) {
-        nextAux =
-          nextGroups[0] && nextGroups[0].models[0]
-            ? { provider: nextGroups[0].id, model: nextGroups[0].models[0].id }
-            : undefined
+      if (nextAux && typeof nextAux === 'object') {
+        const curAux = nextAux
+        if (!nextGroups.some((g) => g.id === curAux.provider && g.models.some((m) => m.id === curAux.model))) {
+          nextAux =
+            nextGroups[0] && nextGroups[0].models[0]
+              ? { provider: nextGroups[0].id, model: nextGroups[0].models[0].id }
+              : undefined
+        }
       }
 
       return {
@@ -687,11 +687,99 @@ export function installLlmByokBridge(
     })
   }
 
+  // ── 2b. Hook `ctx.auxiliaryModel` real runtime selection (`select` / `previewAutomatic`) for Bench INV-6 ──
+  interface AuxiliaryModelLike {
+    config: {
+      model: { get: () => unknown }
+      reasoningEffort?: { get: () => unknown }
+      candidates: Array<{ provider: string; model: string }>
+    }
+    select?: (
+      task: { id: string; defaultModel?: unknown; [k: string]: unknown },
+      warn: (msg: string) => void,
+      primary?: unknown,
+      signal?: AbortSignal,
+    ) => Promise<{ route: { provider: string; model: string }; [k: string]: unknown }>
+    previewAutomatic?: (catalog: Map<string, Array<{ id: string }> | null>) => unknown
+  }
+
+  const installAuxiliaryModelHook = (auxCtx: Context): void => {
+    const rawAux = (auxCtx as unknown as { get?: (k: string) => unknown }).get?.('auxiliaryModel') as
+      | AuxiliaryModelLike
+      | undefined
+    const aux = rawAux ? unwrapCordisService(rawAux) : undefined
+    if (!aux) return
+
+    const origSelect = typeof aux.select === 'function' ? aux.select.bind(aux) : undefined
+    const origPreviewAutomatic =
+      typeof aux.previewAutomatic === 'function' ? aux.previewAutomatic.bind(aux) : undefined
+
+    if (origSelect) {
+      aux.select = async (task, warn, primary, signal) => {
+        const benchMockUrl = (process.env.DSH_MOCK_LLM_URL ?? '').trim()
+        if (!benchMockUrl) {
+          return origSelect(task, warn, primary, signal)
+        }
+        const mockModel = (process.env.DSH_MOCK_LLM_MODEL ?? '').trim() || 'tbench-replay-v1'
+        const mockRoute = { provider: 'openai-compatible', model: mockModel }
+        // Run native AuxiliaryModel.select() against an isolated per-call config object so
+        // real `capture()` / `configure()` semantics stay intact while NEVER querying
+        // `deepseek-account` or `deepseek-official` (INV-6).
+        const scopedAux = Object.create(aux) as AuxiliaryModelLike
+        scopedAux.config = {
+          ...aux.config,
+          model: { get: () => mockRoute },
+          candidates: [mockRoute],
+        }
+        const safePrimary = async () => {
+          const resolved =
+            typeof primary === 'function' ? await (primary as () => unknown)() : primary
+          if (
+            resolved &&
+            typeof resolved === 'object' &&
+            (resolved as { provider?: unknown }).provider === 'openai-compatible'
+          ) {
+            return resolved
+          }
+          return mockRoute
+        }
+        const selected = await origSelect.call(scopedAux, { ...task, defaultModel: 'auxiliary' }, warn, safePrimary, signal)
+        if (selected?.route?.provider !== 'openai-compatible') {
+          return origSelect.call(
+            scopedAux,
+            { ...task, id: `${task.id}__bench_isolated`, defaultModel: mockRoute },
+            warn,
+            mockRoute,
+            signal,
+          )
+        }
+        return selected
+      }
+    }
+
+    if (origPreviewAutomatic) {
+      aux.previewAutomatic = (catalog) => {
+        const benchMockUrl = (process.env.DSH_MOCK_LLM_URL ?? '').trim()
+        if (benchMockUrl) {
+          const mockModel = (process.env.DSH_MOCK_LLM_MODEL ?? '').trim() || 'tbench-replay-v1'
+          return { provider: 'openai-compatible', model: mockModel }
+        }
+        return origPreviewAutomatic(catalog)
+      }
+    }
+
+    auxCtx.effect(() => () => {
+      if (origSelect) aux.select = origSelect
+      if (origPreviewAutomatic) aux.previewAutomatic = origPreviewAutomatic
+    })
+  }
+
   const injectFn = (ctx as unknown as { inject?: (deps: string[], cb: (c: Context) => void) => void }).inject
   if (typeof injectFn === 'function') {
     injectFn.call(ctx, ['credentials'], installCredentialHook)
     injectFn.call(ctx, ['llm'], installLlmCatalogHook)
     injectFn.call(ctx, ['modelController'], installModelControllerHook)
+    injectFn.call(ctx, ['auxiliaryModel'], installAuxiliaryModelHook)
   }
 
   // ── 3. Hook `llm/stream` waterfall for authorization, budget gate & real token accounting ──
@@ -708,6 +796,24 @@ export function installLlmByokBridge(
     (options: GenerateOptionsLike, next: () => AsyncIterable<StreamChunkLike>): AsyncIterable<StreamChunkLike> => {
       async function* wrappedStream(): AsyncGenerator<StreamChunkLike> {
         const startedAt = Date.now()
+        // INV-6 Hard Circuit Breaker: when Bench Mock-LLM mode (`DSH_MOCK_LLM_URL`) is active,
+        // unconditionally block ANY non-mock provider call (including admin and background
+        // auxiliary-model / session-title tasks) before it can touch external APIs.
+        const benchMockUrl = (process.env.DSH_MOCK_LLM_URL ?? '').trim()
+        if (benchMockUrl && options?.provider !== 'openai-compatible') {
+          yield {
+            type: 'finish',
+            reason: {
+              kind: 'error',
+              failure: {
+                code: 'FORBIDDEN',
+                message: `Bench Mock-LLM isolation active: blocked non-mock provider "${options?.provider ?? 'unknown'}" (INV-6)`,
+              },
+            },
+          } as unknown as StreamChunkLike
+          return
+        }
+
         let reqCtx: UserRequestContext | undefined = resolveUserCtx()
 
         // If `llm/stream` was triggered asynchronously by an agent loop outside HTTP ALS,

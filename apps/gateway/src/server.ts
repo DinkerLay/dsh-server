@@ -93,6 +93,7 @@ export interface GatewayServerOptions {
   maxWsPerUser?: number
   maxBodyBytes?: number
   loginBurstLimit?: number
+  loginGlobalBurstLimit?: number
   loginBurstWindowMs?: number
   overloadElP99Ms?: number
   overloadMemPct?: number
@@ -102,7 +103,33 @@ export interface GatewayServerOptions {
 const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 const SMALL_FAILOVER_BUFFER_BYTES = 1024 * 1024 // 1 MiB max buffer for pre-connect failover; larger bodies stream directly
 const PRE_CONNECT_ERROR_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH'])
-const LOAD_SHED_MUTATING_PATHS = new Set(['/api/session/create', '/api/session/prompt', '/api/session/sendMessage'])
+const LOAD_SHED_MUTATING_PATHS = new Set([
+  '/api/session/create',
+  '/api/session/prompt',
+  '/api/session/sendMessage',
+  '/api/subagents/prompt',
+])
+const LOGIN_RATE_LIMITED_PATHS = new Set(['/api/dsh-server/auth/login', '/api/dsh-server/auth/register'])
+
+function parseFiniteBound(raw: unknown, fallback: number, min = 1): number {
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= min ? n : fallback
+}
+
+function normalizePathname(pathname: string): string {
+  return pathname.length > 1 ? pathname.replace(/\/+$/, '') || '/' : pathname
+}
+
+function extractClientIp(req: IncomingMessage): string {
+  const realIp = req.headers['x-real-ip']
+  if (typeof realIp === 'string' && realIp.trim()) return realIp.trim()
+  const xff = req.headers['x-forwarded-for']
+  if (typeof xff === 'string' && xff.trim()) {
+    const first = xff.split(',')[0]?.trim()
+    if (first) return first
+  }
+  return req.socket.remoteAddress ?? 'unknown'
+}
 
 class PayloadTooLargeError extends Error {
   readonly code = 'PAYLOAD_TOO_LARGE'
@@ -118,7 +145,7 @@ class PayloadTooLargeError extends Error {
  * 1. Unified Cookie/Bearer authentication against PostgreSQL + HMAC internal trust headers
  * 2. Redis dynamic sticky routing (`userId -> Worker Node`) with atomic CAS failover
  * 3. Bounded body limits (`413`), O(1)-RAM request streaming, and strictly safe retry policy
- * 4. Login burst protection (`429 Retry-After: 2`) and global Worker overload load shedding (`503 Retry-After: 5`)
+ * 4. Per-IP + global login/register burst protection (`429 Retry-After: 2`) and global Worker overload load shedding (`503 Retry-After: 5`)
  * 5. Zero-overhead raw TCP Upgrade tunneling for `/api/remote.mux` WebSockets
  * 6. Global WS connection governance & instant cross-node kick/reroute/revoke via Redis Pub/Sub
  */
@@ -130,17 +157,29 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
   const store = new DshServerStore(pool, process.env.DSH_USERS_ROOT ?? '/var/lib/dsh-server/users')
   const bus = new RedisClusterBus(opts.redisUrl)
 
-  const maxWsConnections = opts.maxWsConnections ?? Number(process.env.DSH_GLOBAL_MAX_WS_CONNECTIONS ?? 300)
-  const maxWsPerUser = opts.maxWsPerUser ?? Number(process.env.DSH_MAX_WS_PER_USER ?? 10)
-  const maxBodyBytes = opts.maxBodyBytes ?? Number(process.env.DSH_GATEWAY_MAX_BODY_BYTES ?? 32 * 1024 * 1024)
-  const loginBurstLimit = Math.max(
-    1,
-    opts.loginBurstLimit ?? Number(process.env.DSH_GATEWAY_LOGIN_BURST_PER_5S ?? 25),
+  const maxWsConnections = Math.floor(
+    parseFiniteBound(opts.maxWsConnections ?? process.env.DSH_GLOBAL_MAX_WS_CONNECTIONS, 300, 1),
   )
-  const loginBurstWindowMs = Math.max(1_000, opts.loginBurstWindowMs ?? 5_000)
-  const overloadElP99Ms = opts.overloadElP99Ms ?? Number(process.env.DSH_GATEWAY_OVERLOAD_EL_P99_MS ?? 250)
-  const overloadMemPct = opts.overloadMemPct ?? Number(process.env.DSH_GATEWAY_OVERLOAD_MEM_PCT ?? 92)
-  const overloadCpuPct = opts.overloadCpuPct ?? Number(process.env.DSH_GATEWAY_OVERLOAD_CPU_PCT ?? 95)
+  const maxWsPerUser = Math.floor(
+    parseFiniteBound(opts.maxWsPerUser ?? process.env.DSH_MAX_WS_PER_USER, 10, 1),
+  )
+  const maxBodyBytes = Math.floor(
+    parseFiniteBound(opts.maxBodyBytes ?? process.env.DSH_GATEWAY_MAX_BODY_BYTES, 32 * 1024 * 1024, 1024),
+  )
+  const loginBurstLimit = Math.floor(
+    parseFiniteBound(opts.loginBurstLimit ?? process.env.DSH_GATEWAY_LOGIN_BURST_PER_5S, 10, 1),
+  )
+  const loginGlobalBurstLimit = Math.floor(
+    parseFiniteBound(
+      opts.loginGlobalBurstLimit ?? process.env.DSH_GATEWAY_LOGIN_GLOBAL_BURST_PER_5S,
+      Math.max(loginBurstLimit * 4, 60),
+      loginBurstLimit,
+    ),
+  )
+  const loginBurstWindowMs = Math.floor(parseFiniteBound(opts.loginBurstWindowMs, 5_000, 1_000))
+  const overloadElP99Ms = parseFiniteBound(opts.overloadElP99Ms ?? process.env.DSH_GATEWAY_OVERLOAD_EL_P99_MS, 250, 1)
+  const overloadMemPct = parseFiniteBound(opts.overloadMemPct ?? process.env.DSH_GATEWAY_OVERLOAD_MEM_PCT, 92, 1)
+  const overloadCpuPct = parseFiniteBound(opts.overloadCpuPct ?? process.env.DSH_GATEWAY_OVERLOAD_CPU_PCT, 95, 1)
 
   let nodeStatus: ClusterNodeStatus = 'online'
   let totalRequests = 0
@@ -148,18 +187,41 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
   let totalLoadShed = 0
   let totalLoginRateLimited = 0
   const recentLoginTimestamps: number[] = []
+  const loginTimestampsByIp = new Map<string, number[]>()
+  let loginCheckCount = 0
   let cachedWorkerOverload: { checkedAt: number; overloaded: boolean } = { checkedAt: 0, overloaded: false }
 
-  const admitLoginBurst = (): boolean => {
+  const admitLoginBurst = (clientIp: string): boolean => {
     const now = Date.now()
     const cutoff = now - loginBurstWindowMs
     while (recentLoginTimestamps.length > 0 && recentLoginTimestamps[0]! < cutoff) {
       recentLoginTimestamps.shift()
     }
-    if (recentLoginTimestamps.length >= loginBurstLimit) {
+    let ipBucket = loginTimestampsByIp.get(clientIp)
+    if (ipBucket) {
+      while (ipBucket.length > 0 && ipBucket[0]! < cutoff) {
+        ipBucket.shift()
+      }
+      if (ipBucket.length === 0) {
+        loginTimestampsByIp.delete(clientIp)
+        ipBucket = undefined
+      }
+    }
+    if (++loginCheckCount % 100 === 0 || loginTimestampsByIp.size > 1024) {
+      for (const [ip, arr] of loginTimestampsByIp.entries()) {
+        while (arr.length > 0 && arr[0]! < cutoff) arr.shift()
+        if (arr.length === 0) loginTimestampsByIp.delete(ip)
+      }
+    }
+    if ((ipBucket?.length ?? 0) >= loginBurstLimit || recentLoginTimestamps.length >= loginGlobalBurstLimit) {
       totalLoginRateLimited++
       return false
     }
+    if (!ipBucket) {
+      ipBucket = []
+      loginTimestampsByIp.set(clientIp, ipBucket)
+    }
+    ipBucket.push(now)
     recentLoginTimestamps.push(now)
     return true
   }
@@ -581,9 +643,10 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
           return
         }
 
-        // Protect CPU-heavy scrypt login storms at Gateway edge (`429 Retry-After: 2`)
-        if (method === 'POST' && pathname === '/api/dsh-server/auth/login') {
-          if (!admitLoginBurst()) {
+        // Protect CPU-heavy scrypt login/register storms at Gateway edge (`429 Retry-After: 2`, per-IP + global cap)
+        const normalizedPath = normalizePathname(pathname)
+        if (method === 'POST' && LOGIN_RATE_LIMITED_PATHS.has(normalizedPath)) {
+          if (!admitLoginBurst(extractClientIp(req))) {
             sendJson(
               res,
               429,
@@ -613,7 +676,7 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
 
         // Global overload load shedding (INV-5): ONLY shed non-admin session mutations when ALL
         // online shared Workers are saturated; NEVER block /health, /ops, /logout, or admins!
-        if (method === 'POST' && LOAD_SHED_MUTATING_PATHS.has(pathname) && user && user.role !== 'admin') {
+        if (method === 'POST' && LOAD_SHED_MUTATING_PATHS.has(normalizedPath) && user && user.role !== 'admin') {
           if (await isClusterOverloaded()) {
             totalLoadShed++
             sendJson(
@@ -642,7 +705,15 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
         const bodyBuf = await prepareRequestBody(req, isIdempotent)
         let target = await resolveWorkerForRequest(user)
         if (!target) {
-          sendJson(res, 503, { error: '当前没有可用的 Worker 节点，请在 /ops 控制面板检查集群状态' })
+          sendJson(
+            res,
+            503,
+            {
+              error: '当前没有可用的 Worker 节点，请在 /ops 控制面板检查集群状态',
+              code: 'NO_AVAILABLE_WORKER',
+            },
+            { 'retry-after': '5' },
+          )
           return
         }
 

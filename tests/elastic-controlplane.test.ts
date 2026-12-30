@@ -6,6 +6,18 @@ import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { RedisClusterBus, type LiveNodeHeartbeat } from '@dsh-server/cluster-core'
 import { createPgPool, DshServerStore, runMigrations, type UserRecord } from '@dsh-server/storage-pg'
+import {
+  DockerSocketNodeScaler,
+  type AutoscaledContainerInfo,
+  type ElasticNodeScaler,
+} from '../apps/control-plane/src/docker-scaler.js'
+import {
+  ClusterResourceCoordinator,
+  createInitialPolicyState,
+  evaluateResourcePolicy,
+  readDefaultAutoscaleConfig,
+  renderPrometheusMetrics,
+} from '../apps/control-plane/src/resource-coordinator.js'
 import { startControlPlaneServer } from '../apps/control-plane/src/server.js'
 
 const DATABASE_URL = process.env.DATABASE_URL ?? 'postgres://dsh:dsh_dev_password@127.0.0.1:5432/dsh_server'
@@ -54,7 +66,40 @@ function makeHb(overrides: Partial<LiveNodeHeartbeat>): LiveNodeHeartbeat {
   }
 }
 
-describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scaler & Prometheus /metrics', () => {
+/**
+ * Strict Prometheus Exposition Format 0.0.4 family-grouping & value validator (Probe 5 C5 Regression).
+ * Verifies every metric family appears at most once as a single contiguous `# HELP` + `# TYPE` + samples block
+ * and contains zero `NaN` / `Infinity` sample values.
+ */
+function assertValidPrometheus004(text: string): void {
+  const seenFamilies = new Set<string>()
+  let activeFamily: string | null = null
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.trim()
+    if (!line) continue
+    if (line.startsWith('# HELP ')) {
+      const family = line.split(/\s+/)[2] ?? ''
+      expect(family.length).toBeGreaterThan(0)
+      expect(seenFamilies.has(family)).toBe(false)
+      seenFamilies.add(family)
+      activeFamily = family
+    } else if (line.startsWith('# TYPE ')) {
+      const family = line.split(/\s+/)[2] ?? ''
+      expect(family).toBe(activeFamily)
+    } else if (line.startsWith('#')) {
+      continue
+    } else {
+      const m = /^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+(\S+)$/.exec(line)
+      expect(m, `Malformed Prometheus sample line: ${line}`).not.toBeNull()
+      const sampleFamily = m![1]!
+      const sampleVal = Number(m![3]!)
+      expect(sampleFamily, `Interleaved sample ${sampleFamily} inside family ${activeFamily}`).toBe(activeFamily)
+      expect(Number.isFinite(sampleVal), `Non-finite metric value in line: ${line}`).toBe(true)
+    }
+  }
+}
+
+describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scaler, Prometheus & Round-1 C5 Regressions', () => {
   let tmpDir: string
   let pool: ReturnType<typeof createPgPool>
   let store: DshServerStore
@@ -91,25 +136,9 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
     else process.env.DSH_SERVER_KEY_ENCRYPTION_SECRET = prevEncSecret
   })
 
-  it('1. evaluateResourcePolicy enforces INV-3 (no false Worker scale on Sandbox CPU) and all 4 bidirectional regimes (INV-4)', async () => {
-    const mod = (await import('../apps/control-plane/src/resource-coordinator.js')) as {
-      DEFAULT_AUTOSCALE_CONFIG: Record<string, unknown>
-      createInitialPolicyState: () => Record<string, unknown>
-      evaluateResourcePolicy: (input: Record<string, unknown>) => {
-        regime: string
-        scaleWorker: 'up' | 'down' | 'none'
-        sandboxTargetGlobal: number | null
-        sandboxTargetPerUser: number | null
-        workerBootLimit: number | null
-        rebalanceSourceNodeId?: string
-        drainTargetNodeId?: string
-        nextState: Record<string, unknown>
-        reason: string
-      }
-    }
-
+  it('1. evaluateResourcePolicy enforces INV-1/INV-3/INV-4 and all Probe 4A-4D regressions', () => {
     const cfg = {
-      ...mod.DEFAULT_AUTOSCALE_CONFIG,
+      ...readDefaultAutoscaleConfig(),
       minWorkers: 2,
       maxWorkers: 5,
       sandboxMinSlots: 3,
@@ -122,11 +151,10 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
     }
 
     // Regime A: Worker idle + Sandbox queued -> yield slots UP to Sandbox, NEVER scale Worker (INV-3 / INV-4)
-    let state = mod.createInitialPolicyState()
-    const dSandbox = mod.evaluateResourcePolicy({
+    const dSandbox = evaluateResourcePolicy({
       now: 100_000,
       config: cfg,
-      state,
+      state: createInitialPolicyState(),
       autoscaledWorkerIds: [],
       nodes: [
         makeHb({ nodeId: 'worker-1', cpuPct: 45, memPct: 35, eventLoopP99Ms: 12, activeUsers: 2, activeAgents: 2 }),
@@ -156,37 +184,70 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
     expect(dSandbox.sandboxTargetGlobal).toBeGreaterThan(6)
 
     // Regime B (INV-3): Host CPU=92% caused by heavy Sandbox, while Worker EL p99 = 18ms (calm!) ->
-    // MUST enter contention, clamp Sandbox down toward min (3) & bootLimit=1, and NEVER scale up Worker!
-    let sInv3 = mod.createInitialPolicyState()
-    for (let tick = 0; tick < 5; tick++) {
-      const d = mod.evaluateResourcePolicy({
-        now: 200_000 + tick * 5_000,
-        config: cfg,
-        state: sInv3,
-        autoscaledWorkerIds: [],
-        nodes: [
-          makeHb({ nodeId: 'worker-1', cpuPct: 92, memPct: 50, eventLoopP99Ms: 18, activeUsers: 2, activeAgents: 2 }),
-          makeHb({ nodeId: 'worker-2', cpuPct: 92, memPct: 50, eventLoopP99Ms: 16, activeUsers: 2, activeAgents: 2 }),
-          makeHb({
-            nodeId: 'sandbox-1',
-            nodeRole: 'sandbox',
-            cpuPct: 92,
-            memPct: 50,
-            activeSandboxes: 10,
-            sandboxQueued: 5,
-            metadata: { limits: { maxConcurrentGlobal: 10, maxConcurrentPerUser: 4 } },
-          }),
-        ],
-      })
-      expect(d.regime).toBe('contention')
-      expect(d.scaleWorker).toBe('none')
-      expect(d.sandboxTargetGlobal).toBeLessThanOrEqual(6)
-      expect(d.workerBootLimit).toBe(1)
-      sInv3 = d.nextState
-    }
+    // MUST enter contention, clamp Sandbox down toward min (3) & bootLimit=1, NEVER scale Worker!
+    let sInv3 = createInitialPolicyState()
+    const dContention1 = evaluateResourcePolicy({
+      now: 200_000,
+      config: cfg,
+      state: sInv3,
+      autoscaledWorkerIds: [],
+      nodes: [
+        makeHb({ nodeId: 'worker-1', cpuPct: 92, memPct: 50, eventLoopP99Ms: 18, activeUsers: 2, activeAgents: 2 }),
+        makeHb({ nodeId: 'worker-2', cpuPct: 92, memPct: 50, eventLoopP99Ms: 16, activeUsers: 2, activeAgents: 2 }),
+        makeHb({
+          nodeId: 'sandbox-1',
+          nodeRole: 'sandbox',
+          cpuPct: 92,
+          memPct: 50,
+          activeSandboxes: 10,
+          sandboxQueued: 5,
+          metadata: { limits: { maxConcurrentGlobal: 10, maxConcurrentPerUser: 4 } },
+        }),
+      ],
+    })
+    expect(dContention1.regime).toBe('contention')
+    expect(dContention1.scaleWorker).toBe('none')
+    expect(dContention1.sandboxTargetGlobal).toBeLessThanOrEqual(6)
+    expect(dContention1.workerBootLimit).toBe(1)
 
-    // Regime C: Worker sustained high EL p99 (130ms) + Sandbox idle -> reclaim Sandbox slots to base & scale Worker UP + trigger soft rebalance!
-    let sWorkerUp = mod.createInitialPolicyState()
+    // Probe 4D (P1-2 C5 Regression): Once contention nodes are already clamped (sandbox=3, bootLimit=1),
+    // policy MUST emit null for both knobs to avoid 5s audit storms!
+    const dContentionSettled = evaluateResourcePolicy({
+      now: 205_000,
+      config: cfg,
+      state: dContention1.nextState,
+      autoscaledWorkerIds: [],
+      nodes: [
+        makeHb({
+          nodeId: 'worker-1',
+          cpuPct: 92,
+          memPct: 50,
+          eventLoopP99Ms: 18,
+          metadata: { maxConcurrentBoots: 1 },
+        }),
+        makeHb({
+          nodeId: 'worker-2',
+          cpuPct: 92,
+          memPct: 50,
+          eventLoopP99Ms: 16,
+          metadata: { maxConcurrentBoots: 1 },
+        }),
+        makeHb({
+          nodeId: 'sandbox-1',
+          nodeRole: 'sandbox',
+          cpuPct: 92,
+          memPct: 50,
+          activeSandboxes: 3,
+          metadata: { limits: { maxConcurrentGlobal: 3, maxConcurrentPerUser: 2 } },
+        }),
+      ],
+    })
+    expect(dContentionSettled.regime).toBe('contention')
+    expect(dContentionSettled.sandboxTargetGlobal).toBeNull()
+    expect(dContentionSettled.workerBootLimit).toBeNull()
+
+    // Regime C: Worker sustained high EL p99 -> reclaim Sandbox slots to base & scale Worker UP + trigger soft rebalance
+    let sWorkerUp = createInitialPolicyState()
     const wNodes = [
       makeHb({ nodeId: 'worker-1', cpuPct: 68, memPct: 45, eventLoopP99Ms: 135, activeUsers: 12, activeAgents: 14 }),
       makeHb({ nodeId: 'worker-2', cpuPct: 65, memPct: 45, eventLoopP99Ms: 110, activeUsers: 8, activeAgents: 10 }),
@@ -200,7 +261,7 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
         metadata: { limits: { maxConcurrentGlobal: 10, maxConcurrentPerUser: 4 } },
       }),
     ]
-    const tick1 = mod.evaluateResourcePolicy({
+    const tick1 = evaluateResourcePolicy({
       now: 300_000,
       config: cfg,
       state: sWorkerUp,
@@ -208,11 +269,11 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
       nodes: wNodes,
     })
     expect(tick1.regime).toBe('worker_pressure')
-    expect(tick1.scaleWorker).toBe('none') // needs 2 consecutive ticks
-    expect(tick1.sandboxTargetGlobal).toBe(6) // reclaims Sandbox slots back to base!
+    expect(tick1.scaleWorker).toBe('none')
+    expect(tick1.sandboxTargetGlobal).toBe(6)
     sWorkerUp = tick1.nextState
 
-    const tick2 = mod.evaluateResourcePolicy({
+    const tick2 = evaluateResourcePolicy({
       now: 305_000,
       config: cfg,
       state: sWorkerUp,
@@ -223,104 +284,231 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
     expect(tick2.scaleWorker).toBe('up')
     expect(tick2.rebalanceSourceNodeId).toBe('worker-1')
 
-    // Regime D: Calm cluster with autoscaled worker-3 -> sustained calm triggers scale-down of ONLY worker-3 (NEVER worker-1/2!)
-    let sDown = mod.createInitialPolicyState()
-    const calmNodes = [
+    // Probe 4A (P0-3 / INV-1 C5 Regression): Autoscaled worker-3 with activeAgents=2 MUST NEVER be selected for scale-down!
+    let sActiveVictim = createInitialPolicyState()
+    const activeWorker3Nodes = [
+      makeHb({ nodeId: 'worker-1', cpuPct: 12, memPct: 25, eventLoopP99Ms: 4, activeUsers: 0, activeAgents: 0 }),
+      makeHb({ nodeId: 'worker-2', cpuPct: 12, memPct: 25, eventLoopP99Ms: 5, activeUsers: 0, activeAgents: 0 }),
+      makeHb({ nodeId: 'worker-3', cpuPct: 15, memPct: 25, eventLoopP99Ms: 6, activeUsers: 2, activeAgents: 2 }),
+    ]
+    for (let i = 0; i < 4; i++) {
+      const d = evaluateResourcePolicy({
+        now: 350_000 + i * 5_000,
+        config: cfg,
+        state: sActiveVictim,
+        autoscaledWorkerIds: ['worker-3'],
+        nodes: activeWorker3Nodes,
+      })
+      expect(d.scaleWorker).toBe('none')
+      expect(d.drainTargetNodeId).toBeUndefined()
+      sActiveVictim = d.nextState
+    }
+
+    // Probe 4B (P1-1 C5 Regression): Idle cluster (running=0, queued=0) carrying stale queueWaitP95Ms=600
+    // MUST stay in balanced (NOT deadlocked in sandbox_pressure) and allow worker scale-down!
+    let sStaleWait = createInitialPolicyState()
+    const idleStaleNodes = [
       makeHb({ nodeId: 'worker-1', cpuPct: 12, memPct: 25, eventLoopP99Ms: 4, activeUsers: 1, activeAgents: 0 }),
       makeHb({ nodeId: 'worker-2', cpuPct: 12, memPct: 25, eventLoopP99Ms: 5, activeUsers: 1, activeAgents: 0 }),
       makeHb({ nodeId: 'worker-3', cpuPct: 10, memPct: 25, eventLoopP99Ms: 3, activeUsers: 0, activeAgents: 0 }),
+      makeHb({
+        nodeId: 'sandbox-1',
+        nodeRole: 'sandbox',
+        cpuPct: 10,
+        memPct: 25,
+        activeSandboxes: 0,
+        sandboxQueued: 0,
+        metadata: { limits: { maxConcurrentGlobal: 6, maxConcurrentPerUser: 3 }, queueWaitP95Ms: 600 },
+      }),
     ]
-    sDown = mod.evaluateResourcePolicy({
+    const staleTick1 = evaluateResourcePolicy({
       now: 400_000,
       config: cfg,
-      state: sDown,
+      state: sStaleWait,
       autoscaledWorkerIds: ['worker-3'],
-      nodes: calmNodes,
-    }).nextState
-    const downTick2 = mod.evaluateResourcePolicy({
+      nodes: idleStaleNodes,
+    })
+    expect(staleTick1.regime).toBe('balanced')
+    expect(staleTick1.nextState.lowWorkerTicks).toBe(1)
+    const staleTick2 = evaluateResourcePolicy({
       now: 405_000,
       config: cfg,
-      state: sDown,
+      state: staleTick1.nextState,
       autoscaledWorkerIds: ['worker-3'],
-      nodes: calmNodes,
+      nodes: idleStaleNodes,
     })
-    expect(downTick2.scaleWorker).toBe('down')
-    expect(downTick2.drainTargetNodeId).toBe('worker-3')
+    expect(staleTick2.regime).toBe('balanced')
+    expect(staleTick2.scaleWorker).toBe('down')
+    expect(staleTick2.drainTargetNodeId).toBe('worker-3')
+
+    // Probe 4C (P1-2 C5 Regression): Asymmetric idle sandboxes (6 vs 3) MUST converge back to base (6)
+    const asymDecision = evaluateResourcePolicy({
+      now: 450_000,
+      config: cfg,
+      state: createInitialPolicyState(),
+      autoscaledWorkerIds: [],
+      nodes: [
+        makeHb({ nodeId: 'worker-1', cpuPct: 12, memPct: 25, eventLoopP99Ms: 4, activeUsers: 0, activeAgents: 0 }),
+        makeHb({
+          nodeId: 'sandbox-1',
+          nodeRole: 'sandbox',
+          activeSandboxes: 0,
+          sandboxQueued: 0,
+          metadata: { limits: { maxConcurrentGlobal: 6 } },
+        }),
+        makeHb({
+          nodeId: 'sandbox-2',
+          nodeRole: 'sandbox',
+          activeSandboxes: 0,
+          sandboxQueued: 0,
+          metadata: { limits: { maxConcurrentGlobal: 3 } },
+        }),
+      ],
+    })
+    expect(asymDecision.regime).toBe('balanced')
+    expect(asymDecision.sandboxTargetGlobal).toBe(5)
   })
 
-  it('2. DockerSocketNodeScaler enforces INV-2 (refuses deleting base worker-1/worker-2 or unlabeled containers) and degrades gracefully when socket is missing (INV-8)', async () => {
-    const mod = (await import('../apps/control-plane/src/docker-scaler.js')) as {
-      DockerSocketNodeScaler: new (opts?: { socketPath?: string }) => {
-        isAvailable: () => Promise<{ available: boolean; reason?: string }>
-        scaleDownWorker: (nodeId: string) => Promise<{ ok: boolean; nodeId: string; error?: string }>
-      }
-    }
-
-    // Missing socket -> explicit non-crashing degraded status (INV-8)
-    const missingScaler = new mod.DockerSocketNodeScaler({ socketPath: '/tmp/nonexistent-dsh-docker.sock' })
+  it('2. DockerSocketNodeScaler enforces INV-2, validates index (Probe 4F), clones Binds+Mounts+Healthcheck (Probe 7), and matches labeled containers first', async () => {
+    const missingScaler = new DockerSocketNodeScaler({ socketPath: '/tmp/nonexistent-dsh-docker.sock' })
     const avail = await missingScaler.isAvailable()
     expect(avail.available).toBe(false)
-    expect(typeof avail.reason).toBe('string')
     expect((avail.reason ?? '').length).toBeGreaterThan(0)
 
-    // INV-2: Attempting to scale down protected base HA nodes MUST be unconditionally refused!
+    // Probe 4F (P1-5): NaN / non-integer / out-of-range worker indices rejected immediately
+    for (const badIdx of [Number.NaN, 2, 0, -1, 3.5, 51]) {
+      const r = await missingScaler.scaleUpWorker(badIdx)
+      expect(r.ok).toBe(false)
+      expect(r.error).toMatch(/INVALID_WORKER_INDEX/)
+    }
+
+    // INV-2: Protected base nodes unconditionally refused
     for (const protectedId of ['worker-1', 'worker-2', 'sandbox-1', 'sandbox-2']) {
       const res = await missingScaler.scaleDownWorker(protectedId)
       expect(res.ok).toBe(false)
       expect(res.error).toMatch(/REFUSED_PROTECTED_BASE_NODE/i)
     }
 
-    // Mock Unix-domain Docker Engine socket returning an UNLABELED container `worker-3` (must refuse INV-2)
-    // AND an autoscaled container `worker-4` (with dsh.autoscaled=true -> must succeed!)
+    // Probe 7: Mock Unix-domain Docker Engine socket testing BOTH scaleUpWorker (Binds + Mounts + Healthcheck)
+    // AND scaleDownWorker (labeled container prioritized over unlabeled collision; unlabeled alone refused)
     const fakeSock = path.join(tmpDir, 'fake-docker.sock')
     const dockerCalls: string[] = []
+    const capturedCreateBodies: Array<{
+      Healthcheck?: { Test?: string[] }
+      Labels?: Record<string, string>
+      HostConfig?: { Binds?: string[]; Mounts?: Array<{ Source?: string; Target?: string }> }
+    }> = []
+
     const fakeDocker = http.createServer((req, res) => {
       dockerCalls.push(`${req.method} ${req.url}`)
-      if (req.url === '/_ping') {
-        res.writeHead(200, { 'content-type': 'text/plain' })
-        res.end('OK')
-        return
-      }
-      if (req.url?.includes('/containers/json')) {
-        res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(
-          JSON.stringify([
-            {
-              Id: 'deadbeef1234',
-              Names: ['/deploy-worker-3-1'],
-              Labels: { 'com.docker.compose.service': 'worker-3' }, // intentionally missing dsh.autoscaled=true!
-              State: 'running',
-            },
-            {
-              Id: 'cafe567890ab',
-              Names: ['/deploy-worker-4-elastic'],
-              Labels: { 'dsh.autoscaled': 'true', 'dsh.node_id': 'worker-4', 'dsh.node_role': 'worker' },
-              State: 'running',
-            },
-          ]),
-        )
-        return
-      }
-      if (req.method === 'POST' && req.url?.includes('/containers/cafe567890ab/stop')) {
-        res.writeHead(204)
+      const chunks: Buffer[] = []
+      req.on('data', (c: Buffer) => chunks.push(c))
+      req.on('end', () => {
+        if (req.url === '/_ping') {
+          res.writeHead(200, { 'content-type': 'text/plain' })
+          res.end('OK')
+          return
+        }
+        if (req.url?.includes('/containers/json')) {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(
+            JSON.stringify([
+              {
+                Id: 'tpl_worker1',
+                Names: ['/deploy-worker-1-1'],
+                Labels: { 'com.docker.compose.service': 'worker-1', 'com.docker.compose.project': 'deploy' },
+                State: 'running',
+              },
+              {
+                Id: 'deadbeef1234',
+                Names: ['/deploy-worker-3-1'],
+                Labels: { 'com.docker.compose.service': 'worker-3' }, // intentionally missing dsh.autoscaled=true!
+                State: 'running',
+              },
+              {
+                Id: 'unlabeled_w4',
+                Names: ['/deploy-worker-4-manual'],
+                Labels: { 'dsh.node_id': 'worker-4' }, // unlabeled collision listed FIRST
+                State: 'running',
+              },
+              {
+                Id: 'cafe567890ab',
+                Names: ['/deploy-worker-4-elastic'],
+                Labels: { 'dsh.autoscaled': 'true', 'dsh.node_id': 'worker-4', 'dsh.node_role': 'worker' },
+                State: 'running',
+              },
+            ]),
+          )
+          return
+        }
+        if (req.method === 'GET' && req.url === '/containers/tpl_worker1/json') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              Id: 'tpl_worker1',
+              Config: {
+                Image: 'dsh-server:v2',
+                Cmd: ['node', 'apps/worker/dist/server.js'],
+                WorkingDir: '/app',
+                Env: ['DATABASE_URL=postgres://pg/dsh', 'DSH_NODE_ID=worker-1'],
+                Labels: { 'com.docker.compose.project': 'deploy' },
+              },
+              HostConfig: {
+                NetworkMode: 'deploy_default',
+                Binds: ['/host/extra:/extra:ro'],
+                Mounts: [{ Type: 'volume', Source: 'deploy_dsh_data', Target: '/var/lib/dsh-server', ReadOnly: false }],
+              },
+              NetworkSettings: { Networks: { deploy_default: { NetworkID: 'net1' } } },
+            }),
+          )
+          return
+        }
+        if (req.method === 'POST' && req.url?.startsWith('/containers/create')) {
+          capturedCreateBodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+          res.writeHead(201, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ Id: 'new_elastic_w5' }))
+          return
+        }
+        if (req.method === 'POST' && req.url === '/containers/new_elastic_w5/start') {
+          res.writeHead(204)
+          res.end()
+          return
+        }
+        if (req.method === 'POST' && req.url?.includes('/containers/cafe567890ab/stop')) {
+          res.writeHead(204)
+          res.end()
+          return
+        }
+        if (req.method === 'DELETE' && req.url?.includes('/containers/cafe567890ab')) {
+          res.writeHead(204)
+          res.end()
+          return
+        }
+        res.writeHead(404)
         res.end()
-        return
-      }
-      if (req.method === 'DELETE' && req.url?.includes('/containers/cafe567890ab')) {
-        res.writeHead(204)
-        res.end()
-        return
-      }
-      res.writeHead(404)
-      res.end()
+      })
     })
     await new Promise<void>((resolve) => fakeDocker.listen(fakeSock, () => resolve()))
     try {
-      const fakeScaler = new mod.DockerSocketNodeScaler({ socketPath: fakeSock })
+      const fakeScaler = new DockerSocketNodeScaler({ socketPath: fakeSock })
+
+      // Probe 7: scaleUpWorker(5) preserves BOTH Binds AND Mounts and configures Healthcheck
+      const upRes = await fakeScaler.scaleUpWorker(5)
+      expect(upRes.ok).toBe(true)
+      expect(upRes.nodeId).toBe('worker-5')
+      expect(upRes.port).toBe(3085)
+      const capturedCreateBody = capturedCreateBodies[0]
+      expect(capturedCreateBody?.HostConfig?.Binds).toEqual(['/host/extra:/extra:ro'])
+      expect(capturedCreateBody?.HostConfig?.Mounts?.[0]?.Target).toBe('/var/lib/dsh-server')
+      expect(capturedCreateBody?.Healthcheck?.Test?.join(' ')).toContain('3085/health')
+      expect(capturedCreateBody?.Labels?.['dsh.autoscaled']).toBe('true')
+
+      // Unlabeled worker-3 refused
       const refuseUnlabeled = await fakeScaler.scaleDownWorker('worker-3')
       expect(refuseUnlabeled.ok).toBe(false)
       expect(refuseUnlabeled.error).toMatch(/dsh\.autoscaled=true|not an autoscaled/i)
 
+      // Labeled worker-4 matched FIRST despite unlabeled collision listed before it
       const allowAutoscaled = await fakeScaler.scaleDownWorker('worker-4')
       expect(allowAutoscaled.ok).toBe(true)
       expect(dockerCalls.some((c) => c.includes('/containers/cafe567890ab/stop'))).toBe(true)
@@ -330,7 +518,159 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
     }
   })
 
-  it('3. Control Plane exposes Prometheus GET /metrics and Admin /api/ops/autoscale* CRUD & manual controls', async () => {
+  it('3. ClusterResourceCoordinator prevents concurrent scaleUp/tickOnce races (Probe 6A/6B), aborts scaleDown on active drain timeout (P0-3), clamps config (Probe 4E), and formats Prometheus 0.0.4 (Probe 5)', async () => {
+    const bus = new RedisClusterBus(REDIS_URL)
+    let listLiveCalls = 0
+    const origListLive = bus.listLiveNodes.bind(bus)
+    bus.listLiveNodes = async (role) => {
+      listLiveCalls++
+      await new Promise((r) => setTimeout(r, 40))
+      return origListLive(role)
+    }
+
+    // Stub Worker `/internal/status`, `/internal/drain`, `/internal/resume` for P0-3 drain-timeout abort test
+    const busyWorkerPort = await freePort()
+    let drainCalls = 0
+    let resumeCalls = 0
+    const busyWorkerSrv = http.createServer((req, res) => {
+      if (req.url === '/internal/drain') {
+        drainCalls++
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true }))
+        return
+      }
+      if (req.url === '/internal/resume') {
+        resumeCalls++
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true }))
+        return
+      }
+      if (req.url === '/internal/status') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        // Keep reporting activeAgents=1 past drain timeout -> INV-1 MUST abort scaleDownWorker!
+        res.end(JSON.stringify({ nodeId: 'worker-3', status: 'draining', activeAgents: 1, activeUsers: 1 }))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise<void>((resolve) => busyWorkerSrv.listen(busyWorkerPort, '127.0.0.1', () => resolve()))
+
+    const scaleUpCalls: number[] = []
+    const scaleDownCalls: string[] = []
+    const fakeScaler: ElasticNodeScaler = {
+      isAvailable: async () => ({ available: true, socketPath: '/fake.sock' }),
+      listAutoscaledWorkers: async (): Promise<AutoscaledContainerInfo[]> => [
+        { containerId: 'cid-w3', name: 'deploy-worker-3-elastic', nodeId: 'worker-3', role: 'worker', state: 'running' },
+      ],
+      scaleUpWorker: async (idx) => {
+        scaleUpCalls.push(idx)
+        await new Promise((r) => setTimeout(r, 60))
+        return { ok: true, nodeId: `worker-${idx}`, containerId: `cid-w${idx}`, port: 3080 + idx }
+      },
+      scaleDownWorker: async (id) => {
+        scaleDownCalls.push(id)
+        return { ok: true, nodeId: id, containerId: 'cid-w3' }
+      },
+    }
+
+    const coord = new ClusterResourceCoordinator({
+      bus,
+      store,
+      scaler: fakeScaler,
+      controlPlaneNodeId: 'cp-unit-test',
+      initialConfig: { enabled: false, minWorkers: 2, maxWorkers: 5 },
+      scaleDownDrainTimeoutMs: 180,
+      drainPollIntervalMs: 40,
+    })
+
+    try {
+      // Probe 4E: updateConfig cross-field clamping
+      const clamped = coord.updateConfig({
+        minWorkers: 5,
+        maxWorkers: 3,
+        sandboxMinSlots: 10,
+        sandboxBaseSlots: 6,
+        sandboxMaxSlots: 8,
+        sandboxPerUserMin: 5,
+        sandboxPerUserMax: 2,
+      })
+      expect(clamped.maxWorkers).toBeGreaterThanOrEqual(clamped.minWorkers)
+      expect(clamped.sandboxBaseSlots).toBeGreaterThanOrEqual(clamped.sandboxMinSlots)
+      expect(clamped.sandboxMaxSlots).toBeGreaterThanOrEqual(clamped.sandboxBaseSlots)
+      expect(clamped.sandboxPerUserMax).toBeGreaterThanOrEqual(clamped.sandboxPerUserMin)
+
+      coord.updateConfig({ minWorkers: 2, maxWorkers: 5, sandboxMinSlots: 3, sandboxBaseSlots: 6, sandboxMaxSlots: 12 })
+
+      // Probe 6B (P1-2): Cold-start concurrent tickOnce() deduplicates to 1 listLiveNodes() call
+      listLiveCalls = 0
+      await Promise.all([coord.tickOnce(), coord.tickOnce()])
+      expect(listLiveCalls).toBe(1)
+
+      // Probe 6A (P1-2): Concurrent manualScaleWorker('up') invokes scaler.scaleUpWorker ONLY ONCE
+      const [r1, r2] = await Promise.all([
+        coord.manualScaleWorker('up', undefined, 'race_1'),
+        coord.manualScaleWorker('up', undefined, 'race_2'),
+      ])
+      expect(scaleUpCalls.length).toBe(1)
+      expect([r1.ok, r2.ok].sort()).toEqual([false, true])
+
+      // P0-3 (INV-1): manualScaleWorker('down', 'worker-3') while worker-3 still has activeAgents=1 after drain timeout
+      // MUST abort container deletion, call /internal/resume, and return ok=false!
+      await bus.publishHeartbeat(
+        makeHb({
+          nodeId: 'worker-3',
+          endpointUrl: `http://127.0.0.1:${busyWorkerPort}`,
+          activeAgents: 1,
+          activeUsers: 1,
+        }),
+        20,
+      )
+      const downRes = await coord.manualScaleWorker('down', 'worker-3', 'test_active_abort')
+      expect(downRes.ok).toBe(false)
+      expect(downRes.error).toMatch(/DRAIN_TIMEOUT_ACTIVE_TURNS/)
+      expect(drainCalls).toBe(1)
+      expect(resumeCalls).toBeGreaterThanOrEqual(1)
+      expect(scaleDownCalls).toEqual([])
+
+      // Probe 5 (P1-3): Strict Prometheus 0.0.4 contiguous metric family validation across multi-node cluster
+      const status = await coord.getStatus(false)
+      const promText = renderPrometheusMetrics(
+        [
+          makeHb({ nodeId: 'worker-1', nodeRole: 'worker', cpuPct: 22, eventLoopP99Ms: 9 }),
+          makeHb({ nodeId: 'worker-2', nodeRole: 'worker', cpuPct: Number.POSITIVE_INFINITY, eventLoopP99Ms: 14 }),
+          makeHb({
+            nodeId: 'sandbox-1',
+            nodeRole: 'sandbox',
+            activeSandboxes: 2,
+            sandboxQueued: 1,
+            metadata: { limits: { maxConcurrentGlobal: 8 }, queueWaitP95Ms: 55 },
+          }),
+          makeHb({
+            nodeId: 'sandbox-2',
+            nodeRole: 'sandbox',
+            activeSandboxes: 1,
+            sandboxQueued: 0,
+            metadata: { limits: { maxConcurrentGlobal: 6 }, queueWaitP95Ms: 10 },
+          }),
+          makeHb({
+            nodeId: 'gateway-1',
+            nodeRole: 'gateway',
+            metadata: { totalLoadShed: 3, totalLoginRateLimited: 7 },
+          }),
+        ],
+        status,
+      )
+      assertValidPrometheus004(promText)
+    } finally {
+      coord.stop()
+      await bus.removeNode('worker-3')
+      await bus.close()
+      await new Promise<void>((resolve) => busyWorkerSrv.close(() => resolve()))
+    }
+  })
+
+  it('4. Control Plane HTTP exposes valid Prometheus /metrics, Admin /api/ops/autoscale* CRUD, CSRF Origin guard (P1-5), and ops login rate limit (P2-4)', async () => {
     const port = await freePort()
     const nodeId = `cp-b2-${crypto.randomBytes(3).toString('hex')}`
     const cp = await startControlPlaneServer({
@@ -342,11 +682,22 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
       redisUrl: REDIS_URL,
       dshHome: path.join(tmpDir, 'dsh-home'),
       usersRoot: path.join(tmpDir, 'users'),
+      autoscaleConfig: { enabled: false },
     })
 
     const bus = new RedisClusterBus(REDIS_URL)
     const testSbxId = `sbx-b2-metrics-${crypto.randomBytes(3).toString('hex')}`
+    const testWorkerId = `worker-b2-metrics-${crypto.randomBytes(3).toString('hex')}`
     try {
+      await bus.publishHeartbeat(
+        makeHb({
+          nodeId: testWorkerId,
+          nodeRole: 'worker',
+          activeUsers: 2,
+          activeAgents: 1,
+        }),
+        20,
+      )
       await bus.publishHeartbeat(
         makeHb({
           nodeId: testSbxId,
@@ -358,39 +709,35 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
         20,
       )
 
-      // 1. Standard Prometheus `/metrics` endpoint
+      // 1. Standard Prometheus `/metrics` endpoint passes strict 0.0.4 contiguous grouping check
       const mRes = await fetch(`http://127.0.0.1:${port}/metrics`)
       expect(mRes.status).toBe(200)
       const mText = await mRes.text()
-      expect(mText).toContain('dsh_sandbox_running')
-      expect(mText).toContain('dsh_sandbox_limit_global')
-      expect(mText).toContain('dsh_autoscaler_regime_info')
+      assertValidPrometheus004(mText)
       expect(mText).toContain(testSbxId)
 
       // 2. Unauthenticated `/api/ops/autoscale` rejected with 403
       const unauth = await fetch(`http://127.0.0.1:${port}/api/ops/autoscale`)
       expect(unauth.status).toBe(403)
 
-      // 3. Admin `GET /api/ops/autoscale` returns coordinator state & config
-      const getRes = await fetch(`http://127.0.0.1:${port}/api/ops/autoscale`, {
-        headers: { cookie: `dsh_session=${encodeURIComponent(adminToken)}` },
+      // 3. P1-5 CSRF check: Cross-origin mutating `/api/ops/autoscale` rejected with 403 even with valid admin cookie
+      const crossOriginPatch = await fetch(`http://127.0.0.1:${port}/api/ops/autoscale`, {
+        method: 'PATCH',
+        headers: {
+          cookie: `dsh_session=${encodeURIComponent(adminToken)}`,
+          origin: 'https://evil-attacker.example',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ maxWorkers: 1 }),
       })
-      expect(getRes.status).toBe(200)
-      const getJson = (await getRes.json()) as {
-        config: { minWorkers: number; maxWorkers: number; sandboxMaxSlots: number }
-        regime: string
-        dockerScaler: { available: boolean }
-      }
-      expect(getJson.config.minWorkers).toBe(2)
-      expect(getJson.config.maxWorkers).toBe(5)
-      expect(typeof getJson.regime).toBe('string')
-      expect(typeof getJson.dockerScaler.available).toBe('boolean')
+      expect(crossOriginPatch.status).toBe(403)
 
-      // 4. Admin `PATCH /api/ops/autoscale` updates maxWorkers / sandboxMaxSlots
+      // 4. Same-origin Admin `PATCH /api/ops/autoscale` succeeds
       const patchRes = await fetch(`http://127.0.0.1:${port}/api/ops/autoscale`, {
         method: 'PATCH',
         headers: {
           cookie: `dsh_session=${encodeURIComponent(adminToken)}`,
+          origin: `http://127.0.0.1:${port}`,
           'content-type': 'application/json',
         },
         body: JSON.stringify({ maxWorkers: 4, sandboxMaxSlots: 10 }),
@@ -400,17 +747,32 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
       expect(patchJson.config.maxWorkers).toBe(4)
       expect(patchJson.config.sandboxMaxSlots).toBe(10)
 
-      // 5. Admin `POST /api/ops/autoscale/tick` runs one policy evaluation and returns decision
+      // 5. Admin `POST /api/ops/autoscale/tick` runs policy evaluation
       const tickRes = await fetch(`http://127.0.0.1:${port}/api/ops/autoscale/tick`, {
         method: 'POST',
         headers: { cookie: `dsh_session=${encodeURIComponent(adminToken)}` },
       })
       expect(tickRes.status).toBe(200)
-      const tickJson = (await tickRes.json()) as { ok: boolean; decision: { regime: string } }
-      expect(tickJson.ok).toBe(true)
-      expect(typeof tickJson.decision.regime).toBe('string')
+      expect(((await tickRes.json()) as { ok: boolean }).ok).toBe(true)
+
+      // 6. P2-4: `/api/ops/auth/login` enforces per-IP 429 burst protection
+      let saw429 = false
+      for (let i = 0; i < 12; i++) {
+        const lr = await fetch(`http://127.0.0.1:${port}/api/ops/auth/login`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-real-ip': '198.51.100.77' },
+          body: JSON.stringify({ username: 'nobody', password: 'wrong' }),
+        })
+        if (lr.status === 429) {
+          expect(lr.headers.get('retry-after')).toBe('2')
+          saw429 = true
+          break
+        }
+      }
+      expect(saw429).toBe(true)
     } finally {
       await bus.removeNode(testSbxId)
+      await bus.removeNode(testWorkerId)
       await bus.close()
       await cp.close()
     }

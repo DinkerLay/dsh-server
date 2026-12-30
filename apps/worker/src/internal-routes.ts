@@ -82,7 +82,7 @@ export async function handleInternalRoutes(
       ?.pushHeartbeat()
       .catch((err) => logWarn('worker', 'pushHeartbeat failed during /internal/drain', err))
     void deps.userHostManager
-      .drainAll(60_000)
+      .drainAll(60_000, false)
       .catch((err) => logWarn('worker', 'drainAll failed during /internal/drain', err))
     sendJson(res, 200, { ok: true, nodeId: deps.nodeId, status: deps.getNodeStatus() })
     return true
@@ -100,8 +100,20 @@ export async function handleInternalRoutes(
   }
 
   if (pathname === '/internal/boot-limit' && method === 'POST') {
-    const body = await readJsonBody<{ maxConcurrentBoots?: number }>(req)
-    const updated = deps.userHostManager.setMaxConcurrentBoots(Number(body.maxConcurrentBoots ?? 0))
+    const body = await readJsonBody<{ maxConcurrentBoots?: unknown }>(req)
+    const rawLimit = Number(body.maxConcurrentBoots)
+    if (
+      body.maxConcurrentBoots === undefined ||
+      body.maxConcurrentBoots === null ||
+      body.maxConcurrentBoots === '' ||
+      !Number.isInteger(rawLimit) ||
+      rawLimit < 1 ||
+      rawLimit > 8
+    ) {
+      sendJson(res, 400, { error: 'maxConcurrentBoots must be an integer between 1 and 8' })
+      return true
+    }
+    const updated = deps.userHostManager.setMaxConcurrentBoots(rawLimit)
     void deps
       .getReporter()
       ?.pushHeartbeat()
@@ -111,8 +123,19 @@ export async function handleInternalRoutes(
   }
 
   if (pathname === '/internal/rebalance-idle' && method === 'POST') {
-    const body = await readJsonBody<{ maxUsers?: number; reason?: string }>(req)
-    const maxUsers = Math.max(0, Math.min(50, Math.floor(Number(body.maxUsers ?? 2))))
+    const body = await readJsonBody<{ maxUsers?: unknown; reason?: string }>(req)
+    const rawMax = body.maxUsers === undefined ? 2 : Number(body.maxUsers)
+    if (
+      body.maxUsers === null ||
+      body.maxUsers === '' ||
+      !Number.isFinite(rawMax) ||
+      rawMax < 0 ||
+      rawMax > 50
+    ) {
+      sendJson(res, 400, { error: 'maxUsers must be a finite number between 0 and 50' })
+      return true
+    }
+    const maxUsers = Math.floor(rawMax)
     const evictedUserIds = await deps.userHostManager.softRebalanceIdle(maxUsers, body.reason ?? 'internal_http')
     void deps
       .getReporter()

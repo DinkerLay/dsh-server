@@ -8,6 +8,7 @@ export {
   createInitialPolicyState,
   DEFAULT_AUTOSCALE_CONFIG,
   evaluateResourcePolicy,
+  readDefaultAutoscaleConfig,
   renderPrometheusMetrics,
 } from './resource-coordinator.js'
 export type {

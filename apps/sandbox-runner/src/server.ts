@@ -44,6 +44,7 @@ export interface SandboxRunnerServerOptions {
   maxConcurrentGlobal?: number
   maxConcurrentPerUser?: number
   maxQueued?: number
+  queueWaitWindowMs?: number
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -84,6 +85,8 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
   const initialGlobal = opts.maxConcurrentGlobal ?? Number(process.env.DSH_SANDBOX_MAX_CONCURRENT_EXEC ?? 8)
   const initialPerUser = opts.maxConcurrentPerUser ?? Number(process.env.DSH_SANDBOX_MAX_CONCURRENT_PER_USER ?? 4)
   const initialQueued = opts.maxQueued ?? Number(process.env.DSH_SANDBOX_MAX_QUEUED ?? 64)
+  const rawWaitWindow = opts.queueWaitWindowMs ?? Number(process.env.DSH_SANDBOX_QUEUE_WAIT_WINDOW_MS ?? 60_000)
+  const queueWaitWindowMs = Number.isFinite(rawWaitWindow) && rawWaitWindow >= 50 ? rawWaitWindow : 60_000
 
   const pool = opts.databaseUrl ? createPgPool({ connectionString: opts.databaseUrl, max: 6 }) : null
   const bus = opts.redisUrl ? new RedisClusterBus(opts.redisUrl) : null
@@ -91,7 +94,7 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
   let nodeStatus: ClusterNodeStatus = 'online'
   const active = new Map<string, ActiveExecution>()
   const recent: LiveSandboxExecRecord[] = []
-  const queueWaitSamples: number[] = []
+  const queueWaitSamples: Array<{ ts: number; waitMs: number }> = []
   const execQueue = new SandboxExecutionQueue({
     maxConcurrentGlobal: initialGlobal,
     maxConcurrentPerUser: initialPerUser,
@@ -99,14 +102,24 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
     queueTimeoutMs: 30_000,
   })
 
+  const pruneQueueWaitSamples = (now = Date.now()): void => {
+    const cutoff = now - queueWaitWindowMs
+    while (queueWaitSamples.length > 0 && queueWaitSamples[0]!.ts < cutoff) {
+      queueWaitSamples.shift()
+    }
+  }
+
   const recordQueueWait = (waitMs: number): void => {
-    queueWaitSamples.push(Math.max(0, Math.round(waitMs)))
+    const now = Date.now()
+    pruneQueueWaitSamples(now)
+    queueWaitSamples.push({ ts: now, waitMs: Math.max(0, Math.round(waitMs)) })
     if (queueWaitSamples.length > 100) queueWaitSamples.shift()
   }
 
   const getQueueWaitP95Ms = (): number => {
+    pruneQueueWaitSamples()
     if (queueWaitSamples.length === 0) return 0
-    const sorted = [...queueWaitSamples].sort((a, b) => a - b)
+    const sorted = queueWaitSamples.map((s) => s.waitMs).sort((a, b) => a - b)
     const idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))
     return sorted[idx] ?? 0
   }
@@ -229,11 +242,39 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
 
         if (url.pathname === '/internal/limits' && req.method === 'POST') {
           const body = await readJsonBody<{
-            maxConcurrentGlobal?: number
-            maxConcurrentPerUser?: number
+            maxConcurrentGlobal?: unknown
+            maxConcurrentPerUser?: unknown
             reason?: string
           }>(req)
-          const updated = applyDynamicLimits(body)
+          const hasGlobal = body.maxConcurrentGlobal !== undefined
+          const hasPerUser = body.maxConcurrentPerUser !== undefined
+          if (!hasGlobal && !hasPerUser) {
+            sendJson(res, 400, { error: 'At least one of maxConcurrentGlobal or maxConcurrentPerUser is required' })
+            return
+          }
+          let nextGlobal: number | undefined
+          let nextPerUser: number | undefined
+          if (hasGlobal) {
+            const g = Number(body.maxConcurrentGlobal)
+            if (body.maxConcurrentGlobal === null || body.maxConcurrentGlobal === '' || !Number.isInteger(g) || g < 1 || g > 64) {
+              sendJson(res, 400, { error: 'maxConcurrentGlobal must be an integer between 1 and 64' })
+              return
+            }
+            nextGlobal = g
+          }
+          if (hasPerUser) {
+            const p = Number(body.maxConcurrentPerUser)
+            if (body.maxConcurrentPerUser === null || body.maxConcurrentPerUser === '' || !Number.isInteger(p) || p < 1 || p > 32) {
+              sendJson(res, 400, { error: 'maxConcurrentPerUser must be an integer between 1 and 32' })
+              return
+            }
+            nextPerUser = p
+          }
+          const updated = applyDynamicLimits({
+            maxConcurrentGlobal: nextGlobal,
+            maxConcurrentPerUser: nextPerUser,
+            reason: body.reason,
+          })
           sendJson(res, 200, { ok: true, nodeId: opts.nodeId, limits: updated })
           return
         }
