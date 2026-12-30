@@ -1,0 +1,31 @@
+# DSH Server v2 Cluster Edge Proxy (Caddy 2)
+#
+# Routes `/ops`, `/ops/*`, `/api/ops/*`, `/admin`, `/admin/*` DIRECTLY to the
+# DSH-independent `control-plane:3090` container so operators retain full cluster
+# visibility and controls even if Gateway or every Worker node is offline.
+# All user traffic (`/`, `/api/*`, `/api/remote.mux`, `/assets/*`, `/plugins/*`)
+# flows through the stateless sticky-routing `gateway:3080`.
+
+{$DSH_DOMAIN:localhost} {
+	encode zstd gzip
+
+	@ops path /ops /ops/* /api/ops/* /admin /admin/*
+	handle @ops {
+		reverse_proxy control-plane:3090 {
+			header_up Host {host}
+			header_up X-Real-IP {header.CF-Connecting-IP}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	handle {
+		reverse_proxy gateway:3080 {
+			header_up Host {host}
+			header_up X-Real-IP {header.CF-Connecting-IP}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			flush_interval -1
+		}
+	}
+}

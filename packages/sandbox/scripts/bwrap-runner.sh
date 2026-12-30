@@ -1,15 +1,15 @@
 #!/bin/sh
-# Zero-overhead `exec` sandbox runnerCommand for `@deepseek-ai/dsh-sandbox-local`.
+# Hardened ALLOWLIST-ONLY `exec` sandbox runnerCommand for `@deepseek-ai/dsh-sandbox-local`
+# and `apps/sandbox-runner`.
 #
-# Replaces the Node.js wrapper process with `exec bwrap` so 100+ simultaneous
-# persistent per-user sandboxes use ~32 MB total instead of ~1,250 MB of idle
-# Node wrapper processes, while enforcing the exact same multi-tenant isolation:
-#   - Strict per-user workspace containment under $DSH_USERS_ROOT/<userId>/workspace
-#   - Rejects cross-user or host-outside-sandbox binds (fail-closed, exit 126)
-#   - Masks /tmp, $DSH_HOME, and $DSH_USERS_ROOT with empty tmpfs overlays
-#   - Clears all host environment secrets (--clearenv)
-#   - Isolates PID namespace (--unshare-pid) and network (--unshare-net by default)
-#   - Applies kernel prlimit CPU / nproc / fsize caps
+# Security model (default-deny / allowlist rootfs):
+#   - Mounts a blank `--tmpfs /` root filesystem instead of `--ro-bind / /`.
+#   - Explicitly allowlists ONLY read-only OS runtime trees (/usr, /bin, /sbin, /lib, /lib64,
+#     /usr/local, safe /etc TLS/DNS/linker files) plus /dev, /proc, /tmp.
+#   - /app, /root, /home, /etc/shadow, $DSH_HOME, and sibling users NEVER exist in the sandbox.
+#   - Strict per-user workspace containment under $DSH_USERS_ROOT/<userId>/workspace.
+#   - Drops ALL Linux capabilities (--cap-drop ALL), isolates PID & network namespaces,
+#     clears ALL host env secrets (--clearenv), and enforces prlimit CPU/nproc/fsize caps.
 
 set -eu
 
@@ -21,7 +21,6 @@ fi
 USERS_ROOT="$(realpath -m -- "$DSH_USERS_ROOT")"
 DSH_HOME_CANON="$(realpath -m -- "$DSH_HOME")"
 
-# Parse DSH bwrap-compatible invocation: <profile-args...> -- <cmd...>
 MODE="read-only"
 FIRST_BIND=""
 USER_WS=""
@@ -115,73 +114,23 @@ case "$PWD_CANON" in
     ;;
 esac
 
-USER_DIR="$(dirname -- "$USER_WS")"
-SAFE_PATH="/opt/nvm/versions/node/v24.24.0/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+SAFE_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+NVM_NODE_DIR=""
+if [ -d "/opt/nvm/versions/node/v24.24.0" ]; then
+  NVM_NODE_DIR="/opt/nvm/versions/node/v24.24.0"
+  SAFE_PATH="${NVM_NODE_DIR}/bin:${SAFE_PATH}"
+fi
+
 CPU_SEC="${DSH_SANDBOX_MAX_CPU_SEC:-120}"
 MAX_PROCS="${DSH_SANDBOX_MAX_PROCS:-64}"
 MAX_FILE_BYTES="${DSH_SANDBOX_MAX_FILE_BYTES:-268435456}"
 NODE_HEAP_MB="${DSH_SANDBOX_NODE_MAX_OLD_SPACE_MB:-512}"
 
-# Preserve original command argv in "$@" by prepending bwrap args via a clean sub-array pattern:
-# Build prefix args using an auxiliary function so command args stay 100% intact with zero word-splitting.
 run_bwrap() {
   if [ "$MODE" = "workspace-write" ]; then
     WS_BIND_FLAG="--bind"
   else
     WS_BIND_FLAG="--ro-bind"
-  fi
-
-  # Determine mask order (shallowest first; skip redundant nested tmpfs when USERS_ROOT is under DSH_HOME)
-  M1="/tmp"
-  M2=""
-  M3=""
-  M4=""
-  if [ -d "$DSH_HOME_CANON" ] && [ "$DSH_HOME_CANON" != "/tmp" ]; then
-    M2="$DSH_HOME_CANON"
-  fi
-  if [ -d "$USERS_ROOT" ] && [ "$USERS_ROOT" != "/tmp" ] && [ "$USERS_ROOT" != "$DSH_HOME_CANON" ]; then
-    case "$USERS_ROOT" in
-      "$DSH_HOME_CANON"/*)
-        # Already masked by M2 empty tmpfs; no nested tmpfs needed
-        ;;
-      *)
-        M3="$USERS_ROOT"
-        ;;
-    esac
-  fi
-  if [ -n "$M2" ] && [ -n "$M3" ] && [ "${#M3}" -lt "${#M2}" ]; then
-    _tmp="$M2"
-    M2="$M3"
-    M3="$_tmp"
-  fi
-
-  # Mask server application directory (e.g. /app in Docker or DSH_SERVER_APP_DIR) so user sandboxes
-  # cannot inspect server source code, configs, or /app/node_modules — unless DSH_HOME/USERS_ROOT lives inside it.
-  APP_CANDIDATE="${DSH_SERVER_APP_DIR:-}"
-  if [ -z "$APP_CANDIDATE" ] && [ -d "/app" ]; then
-    APP_CANDIDATE="/app"
-  fi
-  if [ -n "$APP_CANDIDATE" ] && [ -d "$APP_CANDIDATE" ]; then
-    APP_CANON="$(realpath -m -- "$APP_CANDIDATE")"
-    case "$APP_CANON" in
-      /|/usr|/usr/*|/bin|/lib|/lib64|/etc|/opt|/tmp|/var)
-        ;;
-      *)
-        case "$USERS_ROOT" in
-          "$APP_CANON"|"$APP_CANON"/*) ;;
-          *)
-            case "$DSH_HOME_CANON" in
-              "$APP_CANON"|"$APP_CANON"/*) ;;
-              *)
-                if [ "$APP_CANON" != "$M2" ] && [ "$APP_CANON" != "$M3" ]; then
-                  M4="$APP_CANON"
-                fi
-                ;;
-            esac
-            ;;
-        esac
-        ;;
-    esac
   fi
 
   # Prepend prlimit if available
@@ -203,30 +152,59 @@ run_bwrap() {
     --setenv NODE_OPTIONS "--max-old-space-size=$NODE_HEAP_MB" \
     -- "$@"
 
-  # Bind ONLY this user's own workspace
+  # Bind ONLY this user's own workspace (bwrap auto-creates empty parent dirs on tmpfs /)
   set -- "$WS_BIND_FLAG" "$USER_WS" "$USER_WS" "$@"
-  set -- --dir "$USER_WS" "$@"
-  if [ "$USER_DIR" != "$USERS_ROOT" ]; then
-    set -- --dir "$USER_DIR" "$@"
-  fi
-  if [ "$USERS_ROOT" != "$DSH_HOME_CANON" ]; then
-    set -- --dir "$USERS_ROOT" "$@"
+
+  # Optional devbox nvm Node runtime (read-only)
+  if [ -n "$NVM_NODE_DIR" ]; then
+    set -- --ro-bind "$NVM_NODE_DIR" "$NVM_NODE_DIR" "$@"
   fi
 
-  # Mask sensitive host directories (deepest prepended first -> shallowest ends up first!)
-  if [ -n "$M4" ]; then set -- --tmpfs "$M4" "$@"; fi
-  if [ -n "$M3" ]; then set -- --tmpfs "$M3" "$@"; fi
-  if [ -n "$M2" ]; then set -- --tmpfs "$M2" "$@"; fi
-  set -- --tmpfs "$M1" "$@"
+  # Minimal safe /etc runtime files ONLY (no /etc/shadow, no host secrets)
+  set -- \
+    --dir /etc \
+    --ro-bind-try /etc/alternatives /etc/alternatives \
+    --ro-bind-try /etc/ssl /etc/ssl \
+    --ro-bind-try /etc/ca-certificates /etc/ca-certificates \
+    --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache \
+    --ro-bind-try /etc/ld.so.conf /etc/ld.so.conf \
+    --ro-bind-try /etc/ld.so.conf.d /etc/ld.so.conf.d \
+    --ro-bind-try /etc/resolv.conf /etc/resolv.conf \
+    --ro-bind-try /etc/hosts /etc/hosts \
+    --ro-bind-try /etc/nsswitch.conf /etc/nsswitch.conf \
+    --ro-bind-try /etc/localtime /etc/localtime \
+    --ro-bind-try /etc/terminfo /etc/terminfo \
+    --ro-bind-try /etc/mime.types /etc/mime.types \
+    --ro-bind-try /etc/protocols /etc/protocols \
+    --ro-bind-try /etc/services /etc/services \
+    "$@"
+
+  # Allowlisted OS binary & library directories (preserve Debian/Ubuntu merged-usr symlinks)
+  for _sysdir in /lib64 /lib /sbin /bin; do
+    if [ -L "$_sysdir" ]; then
+      set -- --symlink "$(readlink "$_sysdir")" "$_sysdir" "$@"
+    elif [ -d "$_sysdir" ]; then
+      set -- --ro-bind "$_sysdir" "$_sysdir" "$@"
+    fi
+  done
+
+  set -- \
+    --ro-bind /usr /usr \
+    --ro-bind-try /usr/local /usr/local \
+    "$@"
 
   # Network isolation unless explicitly enabled
   if [ "${DSH_SANDBOX_ALLOW_NETWORK:-false}" != "true" ]; then
     set -- --unshare-net "$@"
   fi
 
-  # Base namespaces, capability drop & read-only rootfs
+  # Blank allowlist rootfs (`--tmpfs /`), virtual /dev & /proc, isolated PID, drop ALL caps
   set -- \
-    --ro-bind / / \
+    --tmpfs / \
+    --tmpfs /tmp \
+    --tmpfs /run \
+    --dir /var \
+    --tmpfs /var/tmp \
     --dev /dev \
     --unshare-pid \
     --proc /proc \
@@ -236,7 +214,6 @@ run_bwrap() {
     "$@"
 
   # Optional Linux cgroup v2 hard memory & tasks ceiling via systemd-run --user --scope
-  # (caps Python/C++/Rust RSS cleanly; gracefully falls back when user dbus/systemd is absent)
   MAX_MEM_MB="${DSH_SANDBOX_MAX_MEMORY_MB:-1024}"
   if [ "${DSH_SANDBOX_CGROUP_MEMORY:-auto}" != "false" ] && [ -x /usr/bin/systemd-run ] && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
     exec /usr/bin/systemd-run --user --scope --quiet \

@@ -1,7 +1,14 @@
-# `dsh-server`
+# `dsh-server` (v2 Distributed Cluster Architecture)
 
-> 基于 **DeepSeek Harness (`@deepseek-ai/dsh` `0.4.0-rc.2`)** 的企业级多用户 + 管理后台 + 隔离沙箱 Web 服务端。
-> Multi-user & Admin Web Server based on DeepSeek Harness (`0.4.0-rc.2`) with shared Cordis runtime, PostgreSQL 16 persistence, AES-256-GCM BYOK key management, and per-user Linux `bwrap` code sandboxes.
+> 基于 **DeepSeek Harness (`@deepseek-ai/dsh` `0.4.0-rc.2`)** 的面向 C 端可扩展分布式多用户 Web 服务端 + 独立控制平面（Control Plane）。
+> Horizontally scalable multi-user Web Server & standalone Control Plane built on DeepSeek Harness (`0.4.0-rc.2`): Stateless Sticky-Routing Gateway (`apps/gateway`), Shared-Pool Per-User Cordis Workers (`apps/worker` with zero-port `ScopedWebServer`), Independent Allowlist-`bwrap` Sandbox Pool (`apps/sandbox-runner`), DSH-Independent Control Plane (`apps/control-plane`), PostgreSQL 16 (`owner_fence`, `storage-pg`, `attachments-pg`, PG FTS, 7-day multi-node telemetry), and Redis 7.
+
+## v2 分布式集群架构 / Distributed Services (`deploy/docker-compose.cluster.yml`)
+
+- **`apps/gateway`** — 无状态接入与 Redis 动态粘性路由网关（`userId → Worker Node`、原子 CAS 故障自动切机、原始 TCP WebSocket 隧道、跨节点踢人/切机治理）。
+- **`apps/worker`** — 可水平扩展共享池 Worker（`worker-1`, `worker-2`, ...）：进程级共享外壳（1 份静态资源/`dsh-client-modules`/Per-User `BootComposer`）+ 进程内 Per-User Cordis `UserHost` 池（零端口内存 `ScopedWebServer` + 构造期硬绑定 `tenantId` 的 4 大云化 Seam + 闲置回收 + `SIGTERM` 优雅 Drain）；Worker 容器本身零 `bwrap`/`SYS_ADMIN` 特权。
+- **`apps/sandbox-runner`** — 独立沙盒执行节点池（`sandbox-1`, `sandbox-2`, ...）：默认拒绝白名单 `--tmpfs /` `bwrap` 隔离 + 全双工流式代理协议 + Redis 活跃沙盒注册 + 管理员一键 `SIGKILL` 强杀。
+- **`apps/control-plane`** — 完全脱离 DSH 进程的独立集群运维与监控台（`/ops`）：集群节点与 Drain、多节点 7 天时序监控、日库存与数据增长、PG/Redis/节点连通性探针与粘性路由表、沙盒池状态与强杀、用户/配额/平台密钥/审计管理（即使全部 Worker 宕机仍可正常运维告警）。
 
 ## 核心特性 / Highlights
 

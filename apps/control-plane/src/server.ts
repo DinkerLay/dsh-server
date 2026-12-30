@@ -1,0 +1,767 @@
+#!/usr/bin/env node
+import fsp from 'node:fs/promises'
+import http, { type IncomingMessage, type ServerResponse } from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import {
+  buildServiceAuthHeaders,
+  ClusterNodeReporter,
+  RedisClusterBus,
+  type LiveNodeHeartbeat,
+} from '@dsh-server/cluster-core'
+import {
+  createPgPool,
+  DshServerStore,
+  PgAttachmentRepository,
+  PgClusterRepository,
+  runMigrations,
+  SUPPORTED_LLM_PROVIDERS,
+  type ClusterNodeRole,
+  type ClusterNodeStatus,
+  type UserRecord,
+} from '@dsh-server/storage-pg'
+import { renderControlPlaneHtml, renderOpsLoginHtml } from './ui.js'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const REPO_ROOT = path.resolve(__dirname, '../../..')
+const MIGRATIONS_DIR = path.resolve(REPO_ROOT, 'sql/migrations')
+const COOKIE_NAME = 'dsh_session'
+
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders?: Record<string, string | string[]>,
+): void {
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    ...(extraHeaders ?? {}),
+  })
+  res.end(JSON.stringify(body))
+}
+
+function sendHtml(res: ServerResponse, status: number, html: string): void {
+  res.writeHead(status, {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+  })
+  res.end(html)
+}
+
+function parseCookies(header?: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (!header) return out
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=')
+    if (idx <= 0) continue
+    out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim())
+  }
+  return out
+}
+
+function readJsonBody<T>(req: IncomingMessage, maxBytes = 1024 * 1024): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let total = 0
+    req.on('data', (c: Buffer) => {
+      total += c.length
+      if (total > maxBytes) {
+        req.destroy()
+        reject(new Error('Body too large'))
+        return
+      }
+      chunks.push(c)
+    })
+    req.on('end', () => {
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8').trim()
+        resolve((raw ? JSON.parse(raw) : {}) as T)
+      } catch {
+        reject(new Error('Invalid JSON'))
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
+async function computeDirSizeMb(rootDir: string, maxEntries = 30_000): Promise<number> {
+  let bytes = 0
+  let visited = 0
+  const stack: string[] = [rootDir]
+  while (stack.length > 0 && visited < maxEntries) {
+    const cur = stack.pop()!
+    let entries
+    try {
+      entries = await fsp.readdir(cur, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const e of entries) {
+      visited++
+      if (visited > maxEntries) break
+      const full = path.join(cur, e.name)
+      if (e.isSymbolicLink()) continue
+      if (e.isDirectory()) stack.push(full)
+      else if (e.isFile()) {
+        try {
+          const st = await fsp.lstat(full)
+          bytes += st.size
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  return Math.round((bytes / (1024 * 1024)) * 100) / 100
+}
+
+async function probeHttpEndpoint(url: string, timeoutMs = 4000): Promise<{ ok: boolean; status?: number; latencyMs: number; error?: string }> {
+  const started = Date.now()
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs)
+  try {
+    const res = await fetch(url, { method: 'GET', signal: ctrl.signal })
+    return { ok: res.ok, status: res.status, latencyMs: Date.now() - started }
+  } catch (err) {
+    return {
+      ok: false,
+      latencyMs: Date.now() - started,
+      error: err instanceof Error ? err.message : String(err),
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export interface ControlPlaneServerOptions {
+  nodeId: string
+  host: string
+  port: number
+  advertiseUrl: string
+  databaseUrl: string
+  redisUrl: string
+  dshHome: string
+  usersRoot: string
+}
+
+/**
+ * Completely DSH-independent Control Plane Operations & Cluster Monitoring Server.
+ *
+ * Zero `@deepseek-ai/dsh*` or Cordis runtime dependencies — stays 100% online and
+ * accurately reports outages even when ALL Gateway & Worker containers are down.
+ */
+export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
+  const pool = createPgPool({ connectionString: opts.databaseUrl, max: 12 })
+  await runMigrations(pool, MIGRATIONS_DIR)
+
+  const store = new DshServerStore(pool, opts.usersRoot)
+  const clusterRepo = new PgClusterRepository(pool)
+  const attachmentRepo = new PgAttachmentRepository(pool)
+  const bus = new RedisClusterBus(opts.redisUrl)
+
+  const nodeStatus: ClusterNodeStatus = 'online'
+
+  const verifyAdmin = async (req: IncomingMessage): Promise<{ user: UserRecord; token: string } | null> => {
+    const token = parseCookies(req.headers.cookie)[COOKIE_NAME]
+    if (!token) return null
+    const verified = await store.verifyAuthToken(token)
+    if (!verified || verified.user.status !== 'active' || verified.user.role !== 'admin') return null
+    return { user: verified.user, token }
+  }
+
+  const verifyAnyUser = async (req: IncomingMessage): Promise<{ user: UserRecord; token: string } | null> => {
+    const token = parseCookies(req.headers.cookie)[COOKIE_NAME]
+    if (!token) return null
+    const verified = await store.verifyAuthToken(token)
+    if (!verified || verified.user.status !== 'active') return null
+    return { user: verified.user, token }
+  }
+
+  const mergedClusterNodes = async () => {
+    const [dbNodes, liveNodes] = await Promise.all([
+      clusterRepo.listNodes(30_000),
+      bus.listLiveNodes(),
+    ])
+    const liveMap = new Map<string, LiveNodeHeartbeat>(liveNodes.map((n) => [n.nodeId, n]))
+    const seen = new Set<string>()
+    const merged = dbNodes.map((dn) => {
+      seen.add(dn.nodeId)
+      const ln = liveMap.get(dn.nodeId)
+      return {
+        ...dn,
+        status: ln ? ln.status : dn.status,
+        healthy: Boolean(ln && ln.status !== 'offline') || dn.healthy,
+        cpuPct: ln?.cpuPct ?? 0,
+        load1m: ln?.load1m ?? 0,
+        memPct: ln?.memPct ?? 0,
+        memUsedMb: ln?.memUsedMb ?? 0,
+        nodeRssMb: ln?.nodeRssMb ?? 0,
+        eventLoopP99Ms: ln?.eventLoopP99Ms ?? 0,
+        activeUsers: ln?.activeUsers ?? dn.activeUsers,
+        activeWs: ln?.activeWs ?? dn.activeWs,
+        activeAgents: ln?.activeAgents ?? dn.activeAgents,
+        activeSandboxes: ln?.activeSandboxes ?? dn.activeSandboxes,
+        sandboxQueued: ln?.sandboxQueued ?? 0,
+        lastHeartbeat: ln?.updatedAt ?? dn.lastHeartbeat,
+        liveInRedis: Boolean(ln),
+      }
+    })
+    for (const ln of liveNodes) {
+      if (seen.has(ln.nodeId)) continue
+      merged.push({
+        nodeId: ln.nodeId,
+        nodeRole: ln.nodeRole,
+        tenancyMode: ln.tenancyMode,
+        tier: ln.tier,
+        endpointUrl: ln.endpointUrl,
+        hostname: ln.hostname,
+        cpuCores: ln.cpuCores,
+        memTotalMb: ln.memTotalMb,
+        status: ln.status,
+        activeUsers: ln.activeUsers,
+        activeWs: ln.activeWs,
+        activeAgents: ln.activeAgents,
+        activeSandboxes: ln.activeSandboxes,
+        sandboxQueued: ln.sandboxQueued,
+        version: ln.version,
+        metadata: ln.metadata ?? {},
+        lastHeartbeat: ln.updatedAt,
+        createdAt: ln.startedAt,
+        healthy: ln.status !== 'offline',
+        cpuPct: ln.cpuPct,
+        load1m: ln.load1m,
+        memPct: ln.memPct,
+        memUsedMb: ln.memUsedMb,
+        nodeRssMb: ln.nodeRssMb,
+        eventLoopP99Ms: ln.eventLoopP99Ms,
+        liveInRedis: true,
+      })
+    }
+    return merged
+  }
+
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      try {
+        const url = new URL(req.url ?? '/', 'http://localhost')
+        const pathname = url.pathname
+        const method = req.method ?? 'GET'
+
+        // Public health check
+        if (pathname === '/health' && method === 'GET') {
+          const redisProbe = await bus.pingMs()
+          sendJson(res, 200, {
+            ok: true,
+            nodeId: opts.nodeId,
+            nodeRole: 'control-plane',
+            independentOfDsh: true,
+            redis: redisProbe,
+            uptimeSec: Math.round(process.uptime()),
+          })
+          return
+        }
+
+        // Standalone Control Plane Login (works even if ALL Workers & Gateway are offline!)
+        if (pathname === '/ops/login' && method === 'GET') {
+          sendHtml(res, 200, renderOpsLoginHtml())
+          return
+        }
+        if (pathname === '/api/ops/auth/login' && method === 'POST') {
+          const body = await readJsonBody<{ username?: string; password?: string }>(req)
+          const authed = await store.authenticate(String(body.username ?? ''), String(body.password ?? ''))
+          if (!authed || authed.role !== 'admin') {
+            sendJson(res, 401, { error: '需要管理员账号和密码登录控制平面' })
+            return
+          }
+          const ttl = Number(process.env.DSH_SERVER_SESSION_TTL_SEC ?? 604800)
+          const sess = await store.createAuthSession({
+            userId: authed.id,
+            ttlSec: ttl,
+            ip: String(req.headers['x-real-ip'] ?? req.socket.remoteAddress ?? ''),
+            userAgent: String(req.headers['user-agent'] ?? ''),
+          })
+          await store.recordAudit({
+            actorUserId: authed.id,
+            action: 'ops.login',
+            targetType: 'control-plane',
+            targetId: opts.nodeId,
+          })
+          sendJson(
+            res,
+            200,
+            { ok: true, username: authed.username },
+            { 'set-cookie': `${COOKIE_NAME}=${encodeURIComponent(sess.token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${ttl}` },
+          )
+          return
+        }
+
+        // Control Plane UI entry (`/ops` or `/admin`)
+        if ((pathname === '/ops' || pathname === '/ops/' || pathname === '/admin' || pathname === '/admin/') && method === 'GET') {
+          const anyUser = await verifyAnyUser(req)
+          if (!anyUser) {
+            res.writeHead(302, { location: '/ops/login' })
+            res.end()
+            return
+          }
+          if (anyUser.user.role !== 'admin') {
+            sendHtml(
+              res,
+              403,
+              '<!doctype html><meta charset="utf-8"><body style="font-family:system-ui;background:#0b1020;color:#e2e8f0;display:grid;place-items:center;height:100vh"><div><h2>403 Forbidden</h2><p>DSH Control Plane 仅限集群管理员访问。</p><a href="/" style="color:#60a5fa">返回工作台</a></div></body>',
+            )
+            return
+          }
+          sendHtml(res, 200, renderControlPlaneHtml(anyUser.user))
+          return
+        }
+
+        // All `/api/ops/*` endpoints strictly require Admin
+        if (pathname.startsWith('/api/ops/')) {
+          const admin = await verifyAdmin(req)
+          if (!admin) {
+            sendJson(res, 403, { error: 'Admin authorization required for Control Plane API' })
+            return
+          }
+
+          const sub = pathname.slice('/api/ops/'.length)
+
+          // (a) Cluster machines & topology
+          if (sub === 'cluster' && method === 'GET') {
+            const [nodes, routes, sandboxes, redisProbe] = await Promise.all([
+              mergedClusterNodes(),
+              bus.listAllUserRoutes(),
+              bus.listSandboxExecs(),
+              bus.pingMs(),
+            ])
+
+            const alerts: Array<{ level: 'warn' | 'crit'; code: string; message: string }> = []
+            const onlineWorkers = nodes.filter((n) => n.nodeRole === 'worker' && n.healthy && n.status === 'online')
+            const onlineSandboxes = nodes.filter((n) => n.nodeRole === 'sandbox' && n.healthy && n.status === 'online')
+            const offlineNodes = nodes.filter((n) => !n.healthy || n.status === 'offline')
+
+            if (onlineWorkers.length === 0) {
+              alerts.push({ level: 'crit', code: 'NO_ONLINE_WORKERS', message: '当前没有任何在线 Worker 节点，用户对话服务已中断！' })
+            }
+            if (onlineSandboxes.length === 0) {
+              alerts.push({ level: 'crit', code: 'NO_ONLINE_SANDBOXES', message: '当前没有任何在线 Sandbox Runner 节点，沙盒命令无法执行！' })
+            }
+            for (const off of offlineNodes) {
+              alerts.push({ level: 'warn', code: 'NODE_OFFLINE', message: `节点 ${off.nodeId} (${off.nodeRole}) 离线或心跳超时` })
+            }
+            for (const n of nodes) {
+              if (n.healthy && n.cpuPct >= 85) {
+                alerts.push({ level: 'warn', code: 'HIGH_CPU', message: `节点 ${n.nodeId} CPU 水位偏高 (${n.cpuPct}%)` })
+              }
+              if (n.healthy && n.memPct >= 85) {
+                alerts.push({ level: 'warn', code: 'HIGH_MEM', message: `节点 ${n.nodeId} 内存水位偏高 (${n.memPct}%)` })
+              }
+            }
+
+            sendJson(res, 200, {
+              controlPlaneNodeId: opts.nodeId,
+              summary: {
+                totalNodes: nodes.length,
+                onlineNodes: nodes.filter((n) => n.healthy && n.status === 'online').length,
+                drainingNodes: nodes.filter((n) => n.status === 'draining').length,
+                offlineNodes: offlineNodes.length,
+                gateways: nodes.filter((n) => n.nodeRole === 'gateway').length,
+                sharedWorkers: nodes.filter((n) => n.nodeRole === 'worker' && n.tier === 'shared').length,
+                vipWorkers: nodes.filter((n) => n.nodeRole === 'worker' && n.tier === 'vip').length,
+                sandboxNodes: nodes.filter((n) => n.nodeRole === 'sandbox').length,
+                stickyRoutes: routes.length,
+                runningSandboxes: sandboxes.filter((s) => s.status === 'running').length,
+                totalActiveWs: nodes
+                  .filter((n) => n.nodeRole === 'worker' && n.healthy)
+                  .reduce((s, n) => s + n.activeWs, 0),
+                totalActiveAgents: nodes
+                  .filter((n) => n.nodeRole === 'worker' && n.healthy)
+                  .reduce((s, n) => s + n.activeAgents, 0),
+                redisLatencyMs: redisProbe.latencyMs,
+                redisOk: redisProbe.ok,
+              },
+              vipPoolSlot: {
+                enabled: false,
+                reservedCapacity: 'TENANCY_MODE=single (已预留路由协议与编排槽位，暂未启用 VIP 独享编排器)',
+              },
+              alerts,
+              nodes,
+            })
+            return
+          }
+
+          // Node Drain / Resume actions
+          const drainMatch = /^nodes\/([^/]+)\/(drain|resume)$/.exec(sub)
+          if (drainMatch && method === 'POST') {
+            const targetNodeId = decodeURIComponent(drainMatch[1]!)
+            const action = drainMatch[2] as 'drain' | 'resume'
+            const newStatus: ClusterNodeStatus = action === 'drain' ? 'draining' : 'online'
+            await clusterRepo.setNodeStatus(targetNodeId, newStatus)
+            await bus.publishControl(
+              action === 'drain'
+                ? { type: 'drain_node', nodeId: targetNodeId }
+                : { type: 'resume_node', nodeId: targetNodeId },
+            )
+            // Also directly hit node internal HTTP API if reachable
+            const node = await bus.getNode(targetNodeId)
+            if (node) {
+              void fetch(`${node.endpointUrl}/internal/${action}`, {
+                method: 'POST',
+                headers: buildServiceAuthHeaders(),
+              }).catch(() => {})
+            }
+            await store.recordAudit({
+              actorUserId: admin.user.id,
+              action: `cluster.node.${action}`,
+              targetType: 'node',
+              targetId: targetNodeId,
+            })
+            sendJson(res, 200, { ok: true, nodeId: targetNodeId, status: newStatus })
+            return
+          }
+
+          // (b) Daily Inventory & Storage Growth
+          if (sub === 'inventory' && method === 'GET') {
+            const days = Number(url.searchParams.get('days') ?? 14)
+            const [wsMb, attSummary] = await Promise.all([
+              computeDirSizeMb(opts.usersRoot),
+              attachmentRepo.getStorageUsageSummary(),
+            ])
+            const inv = await clusterRepo.captureAndListDailyInventory({ days, workspacesMb: wsMb })
+            sendJson(res, 200, {
+              ...inv,
+              attachments: {
+                driver: attachmentRepo.driverName,
+                s3SlotReady: true,
+                ...attSummary,
+              },
+            })
+            return
+          }
+
+          // (c) Connectivity Probes & Sticky User Routing Table
+          if (sub === 'connectivity' && method === 'GET') {
+            const pgStarted = Date.now()
+            let pgOk = true
+            let pgError: string | undefined
+            try {
+              await pool.query('SELECT 1')
+            } catch (err) {
+              pgOk = false
+              pgError = err instanceof Error ? err.message : String(err)
+            }
+            const pgLatencyMs = Date.now() - pgStarted
+
+            const [redisProbe, nodes, routes] = await Promise.all([
+              bus.pingMs(),
+              mergedClusterNodes(),
+              bus.listAllUserRoutes(),
+            ])
+
+            const nodeProbes = await Promise.all(
+              nodes
+                .filter((n) => n.nodeRole !== 'control-plane')
+                .map(async (n) => {
+                  const p = await probeHttpEndpoint(`${n.endpointUrl}/health`, 3000)
+                  return {
+                    nodeId: n.nodeId,
+                    nodeRole: n.nodeRole,
+                    endpointUrl: n.endpointUrl,
+                    status: n.status,
+                    ...p,
+                  }
+                }),
+            )
+
+            sendJson(res, 200, {
+              infrastructure: [
+                { name: 'PostgreSQL 16 (Primary Store)', ok: pgOk, latencyMs: pgLatencyMs, error: pgError },
+                { name: 'Redis 7 (Sticky Router & Control Bus)', ok: redisProbe.ok, latencyMs: redisProbe.latencyMs, error: redisProbe.error },
+              ],
+              nodes: nodeProbes,
+              stickyRoutes: routes,
+            })
+            return
+          }
+
+          // Reroute or Kick user across the cluster
+          const userCtrlMatch = /^routes\/([^/]+)\/(kick|reroute)$/.exec(sub)
+          if (userCtrlMatch && method === 'POST') {
+            const targetUserId = decodeURIComponent(userCtrlMatch[1]!)
+            const action = userCtrlMatch[2] as 'kick' | 'reroute'
+            await bus.deleteUserRoute(targetUserId)
+            await bus.publishControl(
+              action === 'kick'
+                ? { type: 'kick_user', userId: targetUserId, reason: 'admin_kick' }
+                : { type: 'reroute_user', userId: targetUserId, reason: 'admin_reroute' },
+            )
+            await store.recordAudit({
+              actorUserId: admin.user.id,
+              action: `cluster.user.${action}`,
+              targetType: 'user',
+              targetId: targetUserId,
+            })
+            sendJson(res, 200, { ok: true, userId: targetUserId, action })
+            return
+          }
+
+          // (d) Sandbox Pool & Live Executions + Force Kill
+          if (sub === 'sandboxes' && method === 'GET') {
+            const [nodes, redisExecs] = await Promise.all([
+              mergedClusterNodes(),
+              bus.listSandboxExecs(),
+            ])
+            const sandboxNodes = nodes.filter((n) => n.nodeRole === 'sandbox')
+
+            // Also query each live sandbox node directly for complete running/recent breakdown
+            const liveDetails = await Promise.all(
+              sandboxNodes
+                .filter((n) => n.healthy)
+                .map(async (n) => {
+                  try {
+                    const r = await fetch(`${n.endpointUrl}/internal/sandboxes`, {
+                      headers: buildServiceAuthHeaders(),
+                    })
+                    if (r.ok) return (await r.json()) as { running?: unknown[]; recent?: unknown[]; queued?: number }
+                  } catch {
+                    // ignore
+                  }
+                  return null
+                }),
+            )
+
+            sendJson(res, 200, {
+              nodes: sandboxNodes,
+              executions: redisExecs,
+              liveNodeSnapshots: liveDetails.filter(Boolean),
+            })
+            return
+          }
+
+          const killSbxMatch = /^sandboxes\/([^/]+)\/kill$/.exec(sub)
+          if (killSbxMatch && method === 'POST') {
+            const execId = decodeURIComponent(killSbxMatch[1]!)
+            const body = await readJsonBody<{ sandboxNodeId?: string }>(req).catch(
+              () => ({}) as { sandboxNodeId?: string },
+            )
+            await bus.publishControl({
+              type: 'kill_sandbox',
+              execId,
+              sandboxNodeId: body.sandboxNodeId,
+            })
+            // Direct HTTP kill call as fast-path
+            if (body.sandboxNodeId) {
+              const sNode = await bus.getNode(body.sandboxNodeId)
+              if (sNode) {
+                await fetch(`${sNode.endpointUrl}/internal/sandboxes/${encodeURIComponent(execId)}/kill`, {
+                  method: 'POST',
+                  headers: buildServiceAuthHeaders(),
+                }).catch(() => {})
+              }
+            }
+            await store.recordAudit({
+              actorUserId: admin.user.id,
+              action: 'cluster.sandbox.kill',
+              targetType: 'sandbox_exec',
+              targetId: execId,
+            })
+            sendJson(res, 200, { ok: true, execId })
+            return
+          }
+
+          // (e) Multi-Node 7-Day System Monitoring
+          if (sub === 'metrics' && method === 'GET') {
+            const rangeRaw = url.searchParams.get('range') ?? '1h'
+            const range = (['1h', '6h', '24h', '7d'].includes(rangeRaw) ? rangeRaw : '1h') as '1h' | '6h' | '24h' | '7d'
+            const nodeId = url.searchParams.get('nodeId') || undefined
+            const roleRaw = url.searchParams.get('role') || undefined
+            const nodeRole = (
+              roleRaw && ['gateway', 'worker', 'sandbox', 'control-plane'].includes(roleRaw) ? roleRaw : undefined
+            ) as ClusterNodeRole | undefined
+
+            const [history, nodes] = await Promise.all([
+              clusterRepo.queryMetricsHistory({ range, nodeId, nodeRole, maxPoints: 180 }),
+              mergedClusterNodes(),
+            ])
+
+            const latest = history[history.length - 1] ?? null
+            sendJson(res, 200, {
+              range,
+              nodeId: nodeId ?? 'all',
+              availableNodes: nodes.map((n) => ({ nodeId: n.nodeId, nodeRole: n.nodeRole, status: n.status })),
+              latest,
+              history,
+            })
+            return
+          }
+
+          if (sub === 'metrics/sample' && method === 'POST') {
+            const sample = await reporter.sampleAndPersistMetrics()
+            sendJson(res, 200, { ok: true, sample })
+            return
+          }
+
+          // (f) Users, Quotas, Platform Keys, Invites & Audit Logs (Full Admin Parity)
+          if (sub === 'users' && method === 'GET') {
+            const users = await store.listUsers()
+            sendJson(res, 200, { users })
+            return
+          }
+          if (sub === 'users' && method === 'POST') {
+            const body = await readJsonBody<{ username?: string; password?: string; displayName?: string; role?: 'admin' | 'user' }>(req)
+            const created = await store.createUser({
+              username: String(body.username ?? ''),
+              password: String(body.password ?? ''),
+              displayName: String(body.displayName ?? body.username ?? ''),
+              role: body.role === 'admin' ? 'admin' : 'user',
+            })
+            sendJson(res, 201, { user: created })
+            return
+          }
+          const userPatch = /^users\/([^/]+)$/.exec(sub)
+          if (userPatch) {
+            const uid = decodeURIComponent(userPatch[1]!)
+            if (method === 'PATCH') {
+              const body = await readJsonBody<{
+                displayName?: string
+                role?: 'admin' | 'user'
+                status?: 'active' | 'disabled'
+                password?: string
+              }>(req)
+              const updated = await store.updateUser(uid, body)
+              if (body.status === 'disabled') {
+                await bus.publishControl({ type: 'kick_user', userId: uid, reason: 'user_disabled' })
+              }
+              sendJson(res, updated ? 200 : 404, updated ? { user: updated } : { error: 'Not found' })
+              return
+            }
+            if (method === 'DELETE') {
+              await bus.publishControl({ type: 'kick_user', userId: uid, reason: 'user_deleted' })
+              const ok = await store.deleteUser(uid)
+              sendJson(res, ok ? 200 : 404, { ok })
+              return
+            }
+          }
+
+          if (sub === 'platform-keys' && method === 'GET') {
+            const keys = await store.listPlatformProviderKeys()
+            sendJson(res, 200, { supportedProviders: SUPPORTED_LLM_PROVIDERS, keys })
+            return
+          }
+          if (sub === 'platform-keys' && method === 'POST') {
+            const body = await readJsonBody<{
+              provider?: string
+              label?: string
+              apiKey?: string
+              baseUrl?: string
+              defaultModel?: string
+              allowedModels?: string[]
+              isDefault?: boolean
+            }>(req)
+            const created = await store.createProviderKey({
+              scope: 'platform',
+              userId: null,
+              provider: String(body.provider ?? ''),
+              label: String(body.label ?? ''),
+              apiKey: String(body.apiKey ?? ''),
+              baseUrl: body.baseUrl,
+              defaultModel: body.defaultModel,
+              allowedModels: body.allowedModels,
+              isDefault: Boolean(body.isDefault ?? true),
+            })
+            sendJson(res, 201, { key: created })
+            return
+          }
+          const pkDel = /^platform-keys\/([^/]+)$/.exec(sub)
+          if (pkDel && method === 'DELETE') {
+            const ok = await store.deleteProviderKey(decodeURIComponent(pkDel[1]!), admin.user.id, true)
+            sendJson(res, ok ? 200 : 404, { ok })
+            return
+          }
+
+          if (sub === 'audit' && method === 'GET') {
+            const limit = Number(url.searchParams.get('limit') ?? 50)
+            const logs = await store.listAuditLogs(Math.max(1, Math.min(limit, 200)))
+            sendJson(res, 200, { logs })
+            return
+          }
+
+          sendJson(res, 404, { error: `Unknown Control Plane endpoint: /api/ops/${sub}` })
+          return
+        }
+
+        res.writeHead(302, { location: '/ops' })
+        res.end()
+      } catch (err) {
+        if (!res.headersSent) {
+          sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) })
+        }
+      }
+    })()
+  })
+
+  const reporter = new ClusterNodeReporter({
+    nodeId: opts.nodeId,
+    nodeRole: 'control-plane',
+    endpointUrl: opts.advertiseUrl,
+    tenancyMode: 'multi',
+    tier: 'shared',
+    dataDir: opts.dshHome,
+    bus,
+    pool,
+    getStatus: () => nodeStatus,
+    getLiveCounts: () => ({
+      metadata: { independentOfDsh: true },
+    }),
+  })
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(opts.port, opts.host, () => resolve())
+  })
+  await reporter.start()
+
+  const close = async () => {
+    await reporter.stop()
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    await bus.close()
+    await pool.end()
+  }
+
+  return { server, close, pool, bus, store, clusterRepo }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const port = Number(process.env.CONTROL_PLANE_PORT ?? process.env.PORT ?? 3090)
+  const host = process.env.CONTROL_PLANE_HOST ?? '0.0.0.0'
+  const nodeId = process.env.DSH_NODE_ID ?? `control-plane-${os.hostname()}`
+  const advertiseUrl = process.env.DSH_NODE_ENDPOINT_URL ?? `http://${nodeId}:${port}`
+  const databaseUrl = process.env.DATABASE_URL ?? 'postgres://dsh:dsh_dev_password@127.0.0.1:5432/dsh_server'
+  const redisUrl = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379'
+  const dshHome = process.env.DSH_HOME ?? '/var/lib/dsh-server'
+  const usersRoot = process.env.DSH_USERS_ROOT ?? path.join(dshHome, 'users')
+
+  const inst = await startControlPlaneServer({
+    nodeId,
+    host,
+    port,
+    advertiseUrl,
+    databaseUrl,
+    redisUrl,
+    dshHome,
+    usersRoot,
+  })
+  console.log(`[dsh-control-plane] ${nodeId} listening on ${host}:${port} (DSH-independent)`)
+
+  const shutdown = async () => {
+    console.log(`[dsh-control-plane] ${nodeId} shutting down...`)
+    await inst.close()
+    process.exit(0)
+  }
+  process.on('SIGTERM', () => void shutdown())
+  process.on('SIGINT', () => void shutdown())
+}

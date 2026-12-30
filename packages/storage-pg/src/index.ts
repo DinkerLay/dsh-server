@@ -36,5 +36,36 @@ export type {
   UserWithQuota,
   VerifiedAuthSession,
 } from './repositories.js'
-export { PgSessionLogStore } from './session-persistence.js'
-export type { PgSessionSnapshot, PgStoredEvent, PgStoredSessionHeader } from './session-persistence.js'
+export { extractSearchText, PgSessionLogStore } from './session-persistence.js'
+export type {
+  PgSessionSearchHit,
+  PgSessionSnapshot,
+  PgStoredEvent,
+  PgStoredSessionHeader,
+} from './session-persistence.js'
+export { GLOBAL_KEY, GLOBAL_TABLE, PgStorageRepository } from './kv-storage.js'
+export type { LoadedKvUnit } from './kv-storage.js'
+export {
+  PgAttachmentRepository,
+  PgInlineBlobDriver,
+  S3BlobDriverPlaceholder,
+} from './attachments.js'
+export type {
+  AttachmentBlobDriver,
+  AttachmentKind,
+  AttachmentStorageDriverName,
+  S3BlobDriverConfig,
+  StoredAttachmentMeta,
+  StoredAttachmentRecord,
+} from './attachments.js'
+export { PgClusterRepository } from './cluster-inventory.js'
+export type {
+  ClusterNodeRecord,
+  ClusterNodeRole,
+  ClusterNodeStatus,
+  DailyInventoryRow,
+  NodeMetricsPoint,
+  NodeMetricsSampleInput,
+  NodeTier,
+  TenancyMode,
+} from './cluster-inventory.js'

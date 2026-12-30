@@ -8,6 +8,7 @@ import {
   unwrapCordisService,
   type UserRequestContext,
 } from './user-context.js'
+import { assertPublicFetchUrl } from './ssrf-guard.js'
 
 interface TokenUsageLike {
   inputTokens?: number
@@ -201,10 +202,25 @@ export async function testProviderKeyConnectivity(opts: {
     }
   }
 
+  // Security: close SSRF vector on user-supplied baseUrl (blocks RFC1918, loopback, cloud metadata 169.254.169.254)
+  if (process.env.DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS !== 'true') {
+    try {
+      await assertPublicFetchUrl(url)
+    } catch (err) {
+      return {
+        ok: false,
+        provider: opts.provider,
+        latencyMs: Date.now() - started,
+        models: [],
+        error: err instanceof Error ? err.message : '禁止访问内网或受限地址 (SSRF blocked)',
+      }
+    }
+  }
+
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), 12_000)
   try {
-    const res = await fetch(url, { method: 'GET', headers, signal: ctrl.signal })
+    const res = await fetch(url, { method: 'GET', headers, redirect: 'error', signal: ctrl.signal })
     const latencyMs = Date.now() - started
     const text = await res.text()
     if (!res.ok) {
@@ -290,7 +306,10 @@ export function installLlmByokBridge(
   ctx: Context,
   store: DshServerStore,
   quota: QuotaConcurrencyManager,
+  opts?: { defaultUserContext?: UserRequestContext },
 ): void {
+  const resolveUserCtx = (): UserRequestContext | undefined =>
+    getCurrentUserContext() ?? opts?.defaultUserContext
   // Per-key short-TTL cache for DeepSeek `/models` discovery (NEVER shared across different keys!)
   const deepseekModelCache = new Map<
     string,
@@ -345,7 +364,7 @@ export function installLlmByokBridge(
   const resolveForCurrentUser = async (
     provider: LlmProviderId,
   ): Promise<ResolvedProviderKey | null | undefined> => {
-    const reqCtx = getCurrentUserContext()
+    const reqCtx = resolveUserCtx()
     if (!reqCtx) return undefined // outside user execution context -> defer to host credentials
     const resolved = await store.resolveEffectiveProviderKey(reqCtx.user.id, provider)
     if (resolved) return resolved
@@ -398,7 +417,7 @@ export function installLlmByokBridge(
         }
         if (hit === null) return undefined
       }
-      const reqCtx = getCurrentUserContext()
+      const reqCtx = resolveUserCtx()
       if (reqCtx && reqCtx.user.role !== 'admin') {
         return undefined
       }
@@ -421,7 +440,7 @@ export function installLlmByokBridge(
             return { configured: false, writable: false }
           }
         }
-        const reqCtx = getCurrentUserContext()
+        const reqCtx = resolveUserCtx()
         if (reqCtx && reqCtx.user.role !== 'admin') {
           return { configured: false, writable: false }
         }
@@ -439,7 +458,7 @@ export function installLlmByokBridge(
           }
           if (hit === null) return undefined
         }
-        const reqCtx = getCurrentUserContext()
+        const reqCtx = resolveUserCtx()
         if (reqCtx && reqCtx.user.role !== 'admin') {
           return undefined
         }
@@ -455,7 +474,7 @@ export function installLlmByokBridge(
           if (hit) return { configured: true, kind: 'api-key', writable: false }
           if (hit === null) return { configured: false, writable: false }
         }
-        const reqCtx = getCurrentUserContext()
+        const reqCtx = resolveUserCtx()
         if (reqCtx && reqCtx.user.role !== 'admin') {
           return { configured: false, writable: false }
         }
@@ -465,7 +484,7 @@ export function installLlmByokBridge(
 
     if (origListRecords) {
       creds.listRecords = async () => {
-        const reqCtx = getCurrentUserContext()
+        const reqCtx = resolveUserCtx()
         if (!reqCtx) return origListRecords()
         const effective = await store.listEffectiveProvidersForUser(reqCtx.user.id)
         const userKeys = new Set<string>()
@@ -502,7 +521,7 @@ export function installLlmByokBridge(
 
     if (origListConfigurable) {
       llm.listConfigurableProviders = () => {
-        const reqCtx = getCurrentUserContext()
+        const reqCtx = resolveUserCtx()
         if (reqCtx && reqCtx.user.role !== 'admin') {
           return []
         }
@@ -511,7 +530,7 @@ export function installLlmByokBridge(
     }
 
     llm.listModels = async (providerId: string) => {
-      const reqCtx = getCurrentUserContext()
+      const reqCtx = resolveUserCtx()
       if (!reqCtx) return origListModels(providerId)
 
       const byokProvider = normalizeProviderFromHint(providerId)
@@ -550,7 +569,7 @@ export function installLlmByokBridge(
 
     const origCatalog = mc.catalog.bind(mc)
     mc.catalog = async () => {
-      const reqCtx = getCurrentUserContext()
+      const reqCtx = resolveUserCtx()
       if (!reqCtx) return origCatalog()
 
       const isAdmin = reqCtx.user.role === 'admin'
@@ -675,7 +694,7 @@ export function installLlmByokBridge(
     (options: GenerateOptionsLike, next: () => AsyncIterable<StreamChunkLike>): AsyncIterable<StreamChunkLike> => {
       async function* wrappedStream(): AsyncGenerator<StreamChunkLike> {
         const startedAt = Date.now()
-        let reqCtx: UserRequestContext | undefined = getCurrentUserContext()
+        let reqCtx: UserRequestContext | undefined = resolveUserCtx()
 
         // If `llm/stream` was triggered asynchronously by an agent loop outside HTTP ALS,
         // resolve the owning user directly from `options.sessionId`.

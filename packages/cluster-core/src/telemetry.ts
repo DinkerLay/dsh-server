@@ -1,0 +1,331 @@
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import { monitorEventLoopDelay } from 'node:perf_hooks'
+import type pg from 'pg'
+import {
+  PgClusterRepository,
+  type ClusterNodeRole,
+  type ClusterNodeStatus,
+  type NodeMetricsSampleInput,
+  type NodeTier,
+  type TenancyMode,
+} from '@dsh-server/storage-pg'
+import type { LiveNodeHeartbeat, RedisClusterBus } from './redis-bus.js'
+
+interface CpuTicks {
+  idle: number
+  total: number
+}
+
+function round1(n: number): number {
+  return Math.round(n * 10) / 10
+}
+function round2(n: number): number {
+  return Math.round(n * 100) / 100
+}
+
+async function readProcStatTicks(): Promise<CpuTicks | null> {
+  try {
+    const raw = await fs.readFile('/proc/stat', 'utf8')
+    const line = raw.split('\n')[0] ?? ''
+    if (!line.startsWith('cpu ')) return null
+    const nums = line
+      .trim()
+      .split(/\s+/)
+      .slice(1)
+      .map((s) => Number(s) || 0)
+    const idle = (nums[3] ?? 0) + (nums[4] ?? 0)
+    const total = nums.reduce((acc, v) => acc + v, 0)
+    return { idle, total }
+  } catch {
+    return null
+  }
+}
+
+async function readMemInfo(): Promise<{ totalMb: number; usedMb: number; availMb: number; pct: number; swapUsedMb: number }> {
+  try {
+    const raw = await fs.readFile('/proc/meminfo', 'utf8')
+    const kv: Record<string, number> = {}
+    for (const line of raw.split('\n')) {
+      const m = /^([A-Za-z0-9_()]+):\s+(\d+)/.exec(line)
+      if (m) kv[m[1]!] = Number(m[2])
+    }
+    const totalKb = kv.MemTotal ?? Math.round(os.totalmem() / 1024)
+    const availKb = kv.MemAvailable ?? kv.MemFree ?? Math.round(os.freemem() / 1024)
+    const usedKb = Math.max(0, totalKb - availKb)
+    const swapUsedKb = Math.max(0, (kv.SwapTotal ?? 0) - (kv.SwapFree ?? 0))
+    return {
+      totalMb: round1(totalKb / 1024),
+      usedMb: round1(usedKb / 1024),
+      availMb: round1(availKb / 1024),
+      pct: totalKb > 0 ? round1((usedKb / totalKb) * 100) : 0,
+      swapUsedMb: round1(swapUsedKb / 1024),
+    }
+  } catch {
+    const totalMb = round1(os.totalmem() / (1024 * 1024))
+    const availMb = round1(os.freemem() / (1024 * 1024))
+    const usedMb = round1(Math.max(0, totalMb - availMb))
+    return { totalMb, usedMb, availMb, pct: totalMb > 0 ? round1((usedMb / totalMb) * 100) : 0, swapUsedMb: 0 }
+  }
+}
+
+async function readDisk(targetPath: string): Promise<{ totalGb: number; usedGb: number; availGb: number; pct: number }> {
+  try {
+    const st = await fs.statfs(targetPath)
+    const bsize = Number(st.bsize || 4096)
+    const total = Number(st.blocks) * bsize
+    const avail = Number(st.bavail) * bsize
+    const free = Number(st.bfree) * bsize
+    const used = Math.max(0, total - free)
+    const gb = 1024 * 1024 * 1024
+    return {
+      totalGb: round2(total / gb),
+      usedGb: round2(used / gb),
+      availGb: round2(avail / gb),
+      pct: total > 0 ? round1((used / total) * 100) : 0,
+    }
+  } catch {
+    return { totalGb: 0, usedGb: 0, availGb: 0, pct: 0 }
+  }
+}
+
+export interface NodeLiveCounts {
+  activeUsers?: number
+  activeWs?: number
+  activeAgents?: number
+  activeSandboxes?: number
+  sandboxQueued?: number
+  metadata?: Record<string, unknown>
+}
+
+export interface ClusterNodeReporterOptions {
+  nodeId: string
+  nodeRole: ClusterNodeRole
+  endpointUrl: string
+  tenancyMode?: TenancyMode
+  tier?: NodeTier
+  version?: string
+  dataDir?: string
+  bus?: RedisClusterBus | null
+  pool?: pg.Pool | null
+  getLiveCounts: () => NodeLiveCounts
+  getStatus?: () => ClusterNodeStatus
+  heartbeatIntervalMs?: number
+  metricsIntervalMs?: number
+}
+
+/**
+ * Unified telemetry & heartbeat reporter mounted by EVERY node in the cluster
+ * (`gateway`, `worker-1`, `worker-2`, `sandbox-1`, `control-plane`).
+ *
+ * - Publishes live node heartbeats to Redis every 5s (fast failover detection)
+ * - Syncs `cluster_nodes` and inserts 7-day time-series points into PostgreSQL
+ *   `server_metrics_samples` tagged with `(node_id, node_role)` every 30s.
+ */
+export class ClusterNodeReporter {
+  private readonly hist = monitorEventLoopDelay({ resolution: 20 })
+  private readonly startedAt = new Date().toISOString()
+  private readonly clusterRepo: PgClusterRepository | null
+  private prevTicks: CpuTicks | null = null
+  private lastCpuPct = 0
+  private hbTimer: NodeJS.Timeout | null = null
+  private metricsTimer: NodeJS.Timeout | null = null
+  private latestSample: NodeMetricsSampleInput | null = null
+
+  constructor(private readonly opts: ClusterNodeReporterOptions) {
+    this.clusterRepo = opts.pool ? new PgClusterRepository(opts.pool) : null
+    this.hist.enable()
+  }
+
+  get currentSample(): NodeMetricsSampleInput | null {
+    return this.latestSample
+  }
+
+  async start(): Promise<void> {
+    this.prevTicks = await readProcStatTicks()
+    await this.pushHeartbeat()
+    await this.sampleAndPersistMetrics()
+
+    const hbMs = this.opts.heartbeatIntervalMs ?? 5_000
+    this.hbTimer = setInterval(() => {
+      void this.pushHeartbeat().catch(() => {})
+    }, hbMs)
+    this.hbTimer.unref()
+
+    const metMs = this.opts.metricsIntervalMs ?? 30_000
+    this.metricsTimer = setInterval(() => {
+      void this.sampleAndPersistMetrics().catch(() => {})
+    }, metMs)
+    this.metricsTimer.unref()
+  }
+
+  async stop(): Promise<void> {
+    if (this.hbTimer) clearInterval(this.hbTimer)
+    if (this.metricsTimer) clearInterval(this.metricsTimer)
+    this.hbTimer = null
+    this.metricsTimer = null
+    this.hist.disable()
+
+    if (this.opts.bus) {
+      await this.opts.bus.removeNode(this.opts.nodeId).catch(() => {})
+    }
+    if (this.clusterRepo) {
+      await this.clusterRepo.setNodeStatus(this.opts.nodeId, 'offline').catch(() => {})
+    }
+  }
+
+  async collectSample(resetHistogram = false): Promise<NodeMetricsSampleInput> {
+    const [curTicks, mem, disk, pgStats] = await Promise.all([
+      readProcStatTicks(),
+      readMemInfo(),
+      readDisk(this.opts.dataDir ?? process.cwd()),
+      this.readPgStats(),
+    ])
+
+    let hostCpuPct = this.lastCpuPct
+    if (curTicks && this.prevTicks) {
+      const dTotal = curTicks.total - this.prevTicks.total
+      const dIdle = curTicks.idle - this.prevTicks.idle
+      if (dTotal >= 50) {
+        hostCpuPct = round1(Math.max(0, Math.min(100, ((dTotal - dIdle) / dTotal) * 100)))
+        this.lastCpuPct = hostCpuPct
+        if (resetHistogram) this.prevTicks = curTicks
+      }
+    } else if (curTicks) {
+      this.prevTicks = curTicks
+    }
+
+    const load = os.loadavg()
+    const nodeMem = process.memoryUsage()
+    const p50 = round2(this.hist.percentile(50) / 1e6)
+    const p99 = round2(this.hist.percentile(99) / 1e6)
+    if (resetHistogram) this.hist.reset()
+
+    const counts = this.opts.getLiveCounts()
+    const sample: NodeMetricsSampleInput = {
+      nodeId: this.opts.nodeId,
+      nodeRole: this.opts.nodeRole,
+      hostCpuPct,
+      load1m: round2(load[0] ?? 0),
+      load5m: round2(load[1] ?? 0),
+      load15m: round2(load[2] ?? 0),
+      memTotalMb: mem.totalMb,
+      memUsedMb: mem.usedMb,
+      memAvailableMb: mem.availMb,
+      memPct: mem.pct,
+      swapUsedMb: mem.swapUsedMb,
+      nodeRssMb: round1(nodeMem.rss / (1024 * 1024)),
+      nodeHeapUsedMb: round1(nodeMem.heapUsed / (1024 * 1024)),
+      nodeHeapTotalMb: round1(nodeMem.heapTotal / (1024 * 1024)),
+      eventLoopP50Ms: Number.isFinite(p50) ? p50 : 0,
+      eventLoopP99Ms: Number.isFinite(p99) ? p99 : 0,
+      diskTotalGb: disk.totalGb,
+      diskUsedGb: disk.usedGb,
+      diskAvailGb: disk.availGb,
+      diskPct: disk.pct,
+      activeUsers: counts.activeUsers ?? 0,
+      activeWs: counts.activeWs ?? 0,
+      activeAgents: counts.activeAgents ?? 0,
+      sandboxRunning: counts.activeSandboxes ?? 0,
+      sandboxQueued: counts.sandboxQueued ?? 0,
+      pgActiveConns: pgStats.active,
+      pgTotalConns: pgStats.total,
+      pgDbSizeMb: pgStats.dbSizeMb,
+    }
+    this.latestSample = sample
+    return sample
+  }
+
+  async pushHeartbeat(): Promise<LiveNodeHeartbeat> {
+    const sample = await this.collectSample(false)
+    const counts = this.opts.getLiveCounts()
+    const status = this.opts.getStatus ? this.opts.getStatus() : 'online'
+    const hb: LiveNodeHeartbeat = {
+      nodeId: this.opts.nodeId,
+      nodeRole: this.opts.nodeRole,
+      tenancyMode: this.opts.tenancyMode ?? 'multi',
+      tier: this.opts.tier ?? 'shared',
+      endpointUrl: this.opts.endpointUrl,
+      hostname: os.hostname(),
+      status,
+      cpuCores: os.cpus().length || 1,
+      cpuPct: sample.hostCpuPct,
+      load1m: sample.load1m,
+      memTotalMb: sample.memTotalMb,
+      memUsedMb: sample.memUsedMb,
+      memPct: sample.memPct,
+      nodeRssMb: sample.nodeRssMb,
+      eventLoopP99Ms: sample.eventLoopP99Ms,
+      activeUsers: sample.activeUsers,
+      activeWs: sample.activeWs,
+      activeAgents: sample.activeAgents,
+      activeSandboxes: sample.sandboxRunning,
+      sandboxQueued: sample.sandboxQueued,
+      version: this.opts.version ?? '2.0.0',
+      startedAt: this.startedAt,
+      updatedAt: new Date().toISOString(),
+      metadata: counts.metadata,
+    }
+
+    const ops: Promise<unknown>[] = []
+    if (this.opts.bus) {
+      ops.push(this.opts.bus.publishHeartbeat(hb, 25))
+    }
+    if (this.clusterRepo) {
+      ops.push(
+        this.clusterRepo.upsertNodeHeartbeat({
+          nodeId: hb.nodeId,
+          nodeRole: hb.nodeRole,
+          tenancyMode: hb.tenancyMode,
+          tier: hb.tier,
+          endpointUrl: hb.endpointUrl,
+          hostname: hb.hostname,
+          cpuCores: hb.cpuCores,
+          memTotalMb: hb.memTotalMb,
+          status: hb.status,
+          activeUsers: hb.activeUsers,
+          activeWs: hb.activeWs,
+          activeAgents: hb.activeAgents,
+          activeSandboxes: hb.activeSandboxes,
+          version: hb.version,
+          metadata: hb.metadata,
+        }),
+      )
+    }
+    await Promise.allSettled(ops)
+    return hb
+  }
+
+  async sampleAndPersistMetrics(): Promise<NodeMetricsSampleInput> {
+    const sample = await this.collectSample(true)
+    if (this.clusterRepo) {
+      await this.clusterRepo.insertMetricsSample(sample)
+    }
+    return sample
+  }
+
+  private async readPgStats(): Promise<{ active: number; total: number; dbSizeMb: number }> {
+    if (!this.opts.pool) return { active: 0, total: 0, dbSizeMb: 0 }
+    try {
+      const { rows } = await this.opts.pool.query<{
+        active_conns: number
+        total_conns: number
+        db_size_mb: number
+      }>(
+        `SELECT
+           COUNT(*) FILTER (WHERE state = 'active')::int AS active_conns,
+           COUNT(*)::int AS total_conns,
+           ROUND((pg_database_size(current_database())::numeric / (1024 * 1024)), 2)::float8 AS db_size_mb
+         FROM pg_stat_activity
+         WHERE datname = current_database()`,
+      )
+      return {
+        active: Number(rows[0]?.active_conns ?? 0),
+        total: Number(rows[0]?.total_conns ?? 0),
+        dbSizeMb: Number(rows[0]?.db_size_mb ?? 0),
+      }
+    } catch {
+      return { active: 0, total: 0, dbSizeMb: 0 }
+    }
+  }
+}

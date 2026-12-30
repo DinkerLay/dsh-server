@@ -1646,8 +1646,8 @@ export function renderUserOverlayScript(): string {
 
   if (info.isAdmin) {
     var adminLink = document.createElement('a');
-    adminLink.href = '/admin';
-    adminLink.textContent = '管理后台';
+    adminLink.href = '/ops';
+    adminLink.textContent = '集群控制台';
     bar.appendChild(adminLink);
   }
 

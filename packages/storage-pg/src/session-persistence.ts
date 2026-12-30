@@ -21,21 +21,77 @@ export interface PgSessionSnapshot {
   revision: string
   eventCount: number
   inheritedEventCount: number
+  ownerNodeId?: string | null
+  ownerFence?: number
+}
+
+export interface PgSessionSearchHit {
+  sessionId: string
+  cwd: string | null
+  createdAt: number
+  seq: number
+  eventType: string
+  tsMs: number
+  snippet: string
+}
+
+/** Extract searchable plain text from a raw DSH session event for PG FTS / CJK search. */
+export function extractSearchText(ev: PgStoredEvent): string {
+  const parts: string[] = []
+  const visit = (val: unknown, depth: number): void => {
+    if (depth > 4 || val === null || val === undefined) return
+    if (typeof val === 'string') {
+      if (val.length > 0 && val.length <= 20_000) parts.push(val)
+      return
+    }
+    if (Array.isArray(val)) {
+      for (const item of val.slice(0, 32)) visit(item, depth + 1)
+      return
+    }
+    if (typeof val === 'object') {
+      const rec = val as Record<string, unknown>
+      for (const key of ['text', 'content', 'prompt', 'title', 'summary', 'output', 'result', 'command', 'thinking', 'message']) {
+        if (key in rec) visit(rec[key], depth + 1)
+      }
+    }
+  }
+  visit(ev, 0)
+  return parts.join(' ').replace(/\u0000/g, '').replace(/\s+/g, ' ').trim().slice(0, 16_000)
 }
 
 /**
- * High-concurrency PostgreSQL session event log engine.
+ * High-concurrency, multi-node PostgreSQL session event log engine.
  *
- * Uses MVCC row-level writes, batched unnest INSERTs on flush, and in-process
- * single-writer lease tracking so concurrent sessions never contend on a global
- * SQLite write lock.
+ * v2 guarantees:
+ * 1. DB-level fencing (`owner_node_id`, `owner_fence`, `lease_expires_at`) on `session_meta`
+ *    prevents split-brain writes when a Worker crashes or freezes and another Worker takes over.
+ * 2. Every batch flushes durably via a single atomic PostgreSQL CTE (zero restart loss).
+ * 3. Extracts `search_text` into `session_events` so full-text & CJK substring search runs
+ *    directly in PostgreSQL without per-user in-memory SQLite FTS indexes.
  */
 export class PgSessionLogStore {
   private readonly activeWriters = new Set<string>()
+  private readonly activeFences = new Map<string, number>()
   private readonly pendingBuffers = new Map<string, PgStoredEvent[]>()
   private readonly flushing = new Map<string, Promise<void>>()
+  private readonly nodeId: string
+  private readonly leaseMs: number
 
-  constructor(private readonly pool: pg.Pool) {}
+  constructor(
+    private readonly pool: pg.Pool,
+    options?: { nodeId?: string; leaseMs?: number },
+  ) {
+    this.nodeId = options?.nodeId ?? process.env.DSH_NODE_ID ?? 'node-local'
+    this.leaseMs = options?.leaseMs ?? 90_000
+  }
+
+  get currentNodeId(): string {
+    return this.nodeId
+  }
+
+  getHeldFence(sessionId: string): number | undefined {
+    return this.activeFences.get(sessionId)
+  }
 
   async createSession(
     header: PgStoredSessionHeader,
@@ -48,7 +104,7 @@ export class PgSessionLogStore {
         continuation: readonly PgStoredEvent[]
       }
     },
-  ): Promise<{ header: PgStoredSessionHeader; inheritedEventCount: number }> {
+  ): Promise<{ header: PgStoredSessionHeader; inheritedEventCount: number; ownerFence: number }> {
     const sessionId = header.id
     if (this.activeWriters.has(sessionId)) {
       throw Object.assign(new Error(`Session already owned: ${sessionId}`), {
@@ -91,8 +147,9 @@ export class PgSessionLogStore {
       await client.query(
         `INSERT INTO session_meta (
            session_id, user_id, parent_session_id, parent_end_seq, cwd,
-           format_version, event_count, header_json
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+           format_version, event_count, header_json,
+           owner_node_id, owner_fence, lease_expires_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, NOW() + ($10::bigint * INTERVAL '1 millisecond'))`,
         [
           sessionId,
           options?.userId ?? null,
@@ -102,13 +159,15 @@ export class PgSessionLogStore {
           typeof header.version === 'number' ? header.version : 4,
           initialEventCount,
           JSON.stringify({ ...header, __inheritedEventCount: inheritedCount }),
+          this.nodeId,
+          this.leaseMs,
         ],
       )
 
       if (options?.parentSource && options.parentSource.endSeq > 0) {
         await client.query(
-          `INSERT INTO session_events (session_id, seq, event_type, ts_ms, payload)
-           SELECT $1, seq, event_type, ts_ms, payload
+          `INSERT INTO session_events (session_id, seq, event_type, ts_ms, payload, search_text)
+           SELECT $1, seq, event_type, ts_ms, payload, search_text
            FROM session_events
            WHERE session_id = $2 AND seq < $3
            ORDER BY seq ASC`,
@@ -122,7 +181,8 @@ export class PgSessionLogStore {
 
       await client.query('COMMIT')
       this.activeWriters.add(sessionId)
-      return { header, inheritedEventCount: inheritedCount }
+      this.activeFences.set(sessionId, 1)
+      return { header, inheritedEventCount: inheritedCount, ownerFence: 1 }
     } catch (err) {
       await client.query('ROLLBACK')
       throw err
@@ -131,6 +191,10 @@ export class PgSessionLogStore {
     }
   }
 
+  /**
+   * Synchronous in-process writer reservation (backwards-compatible with single-node callers),
+   * paired with async DB fencing via `acquireFence()` for multi-worker failover safety.
+   */
   acquireWriter(sessionId: string): void {
     if (this.activeWriters.has(sessionId)) {
       throw Object.assign(new Error(`Session already owned: ${sessionId}`), {
@@ -140,12 +204,77 @@ export class PgSessionLogStore {
     this.activeWriters.add(sessionId)
   }
 
+  /**
+   * Atomically claim or take over DB-level write ownership on a session by incrementing
+   * `owner_fence`. Any previous zombie Worker holding a lower fence will have its next
+   * write rejected with `SESSION_FENCE_STALE`.
+   */
+  async acquireFence(sessionId: string, options?: { forceTakeover?: boolean }): Promise<number> {
+    const force = options?.forceTakeover ?? true
+    const { rows } = await this.pool.query<{ owner_fence: string }>(
+      force
+        ? `UPDATE session_meta
+           SET owner_node_id = $2,
+               owner_fence = owner_fence + 1,
+               lease_expires_at = NOW() + ($3::bigint * INTERVAL '1 millisecond'),
+               updated_at = NOW()
+           WHERE session_id = $1
+           RETURNING owner_fence::text`
+        : `UPDATE session_meta
+           SET owner_node_id = $2,
+               owner_fence = owner_fence + 1,
+               lease_expires_at = NOW() + ($3::bigint * INTERVAL '1 millisecond'),
+               updated_at = NOW()
+           WHERE session_id = $1
+             AND (owner_node_id IS NULL OR owner_node_id = $2 OR lease_expires_at IS NULL OR lease_expires_at < NOW())
+           RETURNING owner_fence::text`,
+      [sessionId, this.nodeId, this.leaseMs],
+    )
+    if (!rows[0]) {
+      throw Object.assign(new Error(`Session fenced by another active worker: ${sessionId}`), {
+        code: 'SESSION_ALREADY_OWNED',
+      })
+    }
+    const fence = Number(rows[0].owner_fence)
+    this.activeWriters.add(sessionId)
+    this.activeFences.set(sessionId, fence)
+    return fence
+  }
+
+  async renewLeases(): Promise<void> {
+    if (this.activeFences.size === 0) return
+    const ids = [...this.activeFences.keys()]
+    await this.pool.query(
+      `UPDATE session_meta
+       SET lease_expires_at = NOW() + ($3::bigint * INTERVAL '1 millisecond')
+       WHERE session_id = ANY($1::text[]) AND owner_node_id = $2`,
+      [ids, this.nodeId, this.leaseMs],
+    )
+  }
+
   async releaseWriter(sessionId: string): Promise<void> {
+    const fence = this.activeFences.get(sessionId)
     try {
       await this.flushSession(sessionId)
     } finally {
       this.activeWriters.delete(sessionId)
+      this.activeFences.delete(sessionId)
+      if (fence !== undefined) {
+        await this.pool
+          .query(
+            `UPDATE session_meta
+             SET owner_node_id = NULL, lease_expires_at = NULL
+             WHERE session_id = $1 AND owner_node_id = $2 AND owner_fence = $3`,
+            [sessionId, this.nodeId, fence],
+          )
+          .catch(() => {})
+      }
     }
+  }
+
+  async releaseAllWritersForNode(): Promise<void> {
+    const ids = [...this.activeWriters]
+    await Promise.allSettled(ids.map((id) => this.releaseWriter(id)))
   }
 
   isWriterHeld(sessionId: string): boolean {
@@ -165,8 +294,6 @@ export class PgSessionLogStore {
       this.pendingBuffers.set(sessionId, buf)
     }
     for (const ev of events) buf.push(ev)
-    // DSH's SessionHandle.append() contract requires durability per batch so container
-    // restarts never lose recent messages and RAM buffers never accumulate unboundedly.
     await this.flushSession(sessionId)
   }
 
@@ -178,41 +305,74 @@ export class PgSessionLogStore {
     if (!buf || buf.length === 0) return
     const batch = buf.splice(0, buf.length)
 
+    const heldFence = this.activeFences.get(sessionId)
+
     const p = (async () => {
       const seqs: number[] = []
       const types: string[] = []
       const timestamps: number[] = []
       const payloads: string[] = []
+      const searchTexts: string[] = []
       const now = Date.now()
       for (const ev of batch) {
         seqs.push(ev.seq)
         types.push(String(ev.type ?? 'unknown'))
         timestamps.push(typeof ev.timestamp === 'number' ? ev.timestamp : now)
-        // PostgreSQL jsonb rejects \u0000 NUL code points that can appear in raw tool output
         payloads.push(JSON.stringify(ev).replace(/\\u0000/g, ''))
+        searchTexts.push(extractSearchText(ev))
       }
       const lastSeq = batch[batch.length - 1]!.seq
       try {
-        // Single atomic PostgreSQL CTE statement: collapses 4 network round-trips
-        // (BEGIN + INSERT + UPDATE + COMMIT) into 1 round-trip with full ACID atomicity.
-        await this.pool.query(
-          `WITH ins AS (
-             INSERT INTO session_events (session_id, seq, event_type, ts_ms, payload)
-             SELECT $1, u.seq, u.event_type, u.ts_ms, u.payload::jsonb
-             FROM UNNEST($2::int[], $3::text[], $4::bigint[], $5::text[])
-               AS u(seq, event_type, ts_ms, payload)
-             ON CONFLICT (session_id, seq) DO NOTHING
-           )
-           UPDATE session_meta
-           SET event_count = GREATEST(event_count, $6),
-               updated_at = NOW()
-           WHERE session_id = $1`,
-          [sessionId, seqs, types, timestamps, payloads, lastSeq + 1],
-        )
+        if (heldFence !== undefined) {
+          // Fenced atomic CTE: only inserts events if this Worker still holds the latest owner_fence!
+          const { rowCount } = await this.pool.query(
+            `WITH guard AS (
+               UPDATE session_meta
+               SET event_count = GREATEST(event_count, $6),
+                   lease_expires_at = NOW() + ($8::bigint * INTERVAL '1 millisecond'),
+                   updated_at = NOW()
+               WHERE session_id = $1 AND owner_fence = $7
+               RETURNING session_id
+             ),
+             ins AS (
+               INSERT INTO session_events (session_id, seq, event_type, ts_ms, payload, search_text)
+               SELECT g.session_id, u.seq, u.event_type, u.ts_ms, u.payload::jsonb, u.search_text
+               FROM guard g
+               CROSS JOIN UNNEST($2::int[], $3::text[], $4::bigint[], $5::text[], $9::text[])
+                 AS u(seq, event_type, ts_ms, payload, search_text)
+               ON CONFLICT (session_id, seq) DO NOTHING
+             )
+             SELECT session_id FROM guard`,
+            [sessionId, seqs, types, timestamps, payloads, lastSeq + 1, heldFence, this.leaseMs, searchTexts],
+          )
+          if (!rowCount || rowCount === 0) {
+            this.activeWriters.delete(sessionId)
+            this.activeFences.delete(sessionId)
+            throw Object.assign(new Error(`Session write fence stale for ${sessionId} (fence=${heldFence})`), {
+              code: 'SESSION_FENCE_STALE',
+            })
+          }
+        } else {
+          await this.pool.query(
+            `WITH ins AS (
+               INSERT INTO session_events (session_id, seq, event_type, ts_ms, payload, search_text)
+               SELECT $1, u.seq, u.event_type, u.ts_ms, u.payload::jsonb, u.search_text
+               FROM UNNEST($2::int[], $3::text[], $4::bigint[], $5::text[], $7::text[])
+                 AS u(seq, event_type, ts_ms, payload, search_text)
+               ON CONFLICT (session_id, seq) DO NOTHING
+             )
+             UPDATE session_meta
+             SET event_count = GREATEST(event_count, $6),
+                 updated_at = NOW()
+             WHERE session_id = $1`,
+            [sessionId, seqs, types, timestamps, payloads, lastSeq + 1, searchTexts],
+          )
+        }
       } catch (err) {
-        // Re-prepend failed events so no acknowledged event is lost
-        const cur = this.pendingBuffers.get(sessionId) ?? []
-        this.pendingBuffers.set(sessionId, [...batch, ...cur])
+        if ((err as { code?: string })?.code !== 'SESSION_FENCE_STALE') {
+          const cur = this.pendingBuffers.get(sessionId) ?? []
+          this.pendingBuffers.set(sessionId, [...batch, ...cur])
+        }
         throw err
       }
     })()
@@ -231,7 +391,6 @@ export class PgSessionLogStore {
   }
 
   async readEvents(sessionId: string, offset = 0, length?: number): Promise<PgStoredEvent[]> {
-    // Ensure reads observe all acknowledged appends on this backend
     await this.flushSession(sessionId)
     const params: unknown[] = [sessionId, Math.max(0, offset)]
     let sql = `SELECT payload FROM session_events WHERE session_id = $1 AND seq >= $2 ORDER BY seq ASC`
@@ -243,13 +402,22 @@ export class PgSessionLogStore {
     return rows.map((r) => r.payload)
   }
 
-  async statSession(sessionId: string): Promise<PgSessionSnapshot | undefined> {
+  async statSession(sessionId: string, userId?: string): Promise<PgSessionSnapshot | undefined> {
     const pending = this.pendingBuffers.get(sessionId)?.length ?? 0
+    const params: unknown[] = [sessionId]
+    let sql = `SELECT header_json, event_count, updated_at, owner_node_id, owner_fence
+               FROM session_meta WHERE session_id = $1`
+    if (userId) {
+      sql += ` AND user_id = $2`
+      params.push(userId)
+    }
     const { rows } = await this.pool.query<{
       header_json: PgStoredSessionHeader
       event_count: number
       updated_at: Date
-    }>('SELECT header_json, event_count, updated_at FROM session_meta WHERE session_id = $1', [sessionId])
+      owner_node_id: string | null
+      owner_fence: string
+    }>(sql, params)
     const row = rows[0]
     if (!row) return undefined
     const header = { ...row.header_json }
@@ -261,16 +429,27 @@ export class PgSessionLogStore {
       inheritedEventCount,
       eventCount: totalCount,
       revision: `${totalCount}:${new Date(row.updated_at).getTime()}`,
+      ownerNodeId: row.owner_node_id,
+      ownerFence: Number(row.owner_fence ?? 0),
     }
   }
 
-  async listSessions(): Promise<PgSessionSnapshot[]> {
+  async listSessions(userId?: string): Promise<PgSessionSnapshot[]> {
     const { rows } = await this.pool.query<{
       session_id: string
       header_json: PgStoredSessionHeader
       event_count: number
       updated_at: Date
-    }>('SELECT session_id, header_json, event_count, updated_at FROM session_meta ORDER BY updated_at DESC')
+      owner_node_id: string | null
+      owner_fence: string
+    }>(
+      userId
+        ? `SELECT session_id, header_json, event_count, updated_at, owner_node_id, owner_fence
+           FROM session_meta WHERE user_id = $1 ORDER BY updated_at DESC`
+        : `SELECT session_id, header_json, event_count, updated_at, owner_node_id, owner_fence
+           FROM session_meta ORDER BY updated_at DESC`,
+      userId ? [userId] : [],
+    )
 
     return rows.map((row) => {
       const pending = this.pendingBuffers.get(row.session_id)?.length ?? 0
@@ -283,13 +462,87 @@ export class PgSessionLogStore {
         inheritedEventCount,
         eventCount: totalCount,
         revision: `${totalCount}:${new Date(row.updated_at).getTime()}`,
+        ownerNodeId: row.owner_node_id,
+        ownerFence: Number(row.owner_fence ?? 0),
       }
     })
   }
 
-  async deleteSession(sessionId: string): Promise<void> {
+  /**
+   * Tenant-isolated PostgreSQL full-text + CJK substring search over session events.
+   * Replaces per-user in-memory SQLite FTS indexes (`session-search-sqlite`).
+   */
+  async searchSessions(opts: {
+    userId?: string
+    query: string
+    workspacePaths?: readonly string[]
+    sessionId?: string
+    limit?: number
+  }): Promise<PgSessionSearchHit[]> {
+    const q = opts.query.trim()
+    if (!q) return []
+    const limit = Math.max(1, Math.min(opts.limit ?? 20, 100))
+    const params: unknown[] = [`%${q}%`, q, limit]
+    const conds: string[] = [
+      `(COALESCE(e.search_text, '') ILIKE $1 OR to_tsvector('simple', COALESCE(e.search_text, '')) @@ plainto_tsquery('simple', $2))`,
+    ]
+    if (opts.userId) {
+      params.push(opts.userId)
+      conds.push(`m.user_id = $${params.length}`)
+    }
+    if (opts.sessionId) {
+      params.push(opts.sessionId)
+      conds.push(`m.session_id = $${params.length}`)
+    }
+    if (opts.workspacePaths && opts.workspacePaths.length > 0) {
+      params.push([...opts.workspacePaths])
+      conds.push(`m.cwd = ANY($${params.length}::text[])`)
+    }
+
+    const { rows } = await this.pool.query<{
+      session_id: string
+      cwd: string | null
+      created_at: Date
+      seq: number
+      event_type: string
+      ts_ms: string
+      search_text: string
+    }>(
+      `SELECT DISTINCT ON (m.session_id)
+         m.session_id, m.cwd, m.created_at, e.seq, e.event_type, e.ts_ms::text, COALESCE(e.search_text, '') AS search_text
+       FROM session_events e
+       JOIN session_meta m ON m.session_id = e.session_id
+       WHERE ${conds.join(' AND ')}
+       ORDER BY m.session_id, e.ts_ms DESC
+       LIMIT $3`,
+      params,
+    )
+
+    return rows.map((r) => {
+      const idx = r.search_text.toLowerCase().indexOf(q.toLowerCase())
+      const start = Math.max(0, idx >= 0 ? idx - 40 : 0)
+      const snippet = r.search_text.slice(start, start + 180)
+      return {
+        sessionId: r.session_id,
+        cwd: r.cwd,
+        createdAt: r.created_at.getTime(),
+        seq: r.seq,
+        eventType: r.event_type,
+        tsMs: Number(r.ts_ms),
+        snippet,
+      }
+    })
+  }
+
+  async deleteSession(sessionId: string, userId?: string): Promise<void> {
     this.pendingBuffers.delete(sessionId)
-    await this.pool.query('DELETE FROM session_meta WHERE session_id = $1', [sessionId])
+    this.activeWriters.delete(sessionId)
+    this.activeFences.delete(sessionId)
+    if (userId) {
+      await this.pool.query('DELETE FROM session_meta WHERE session_id = $1 AND user_id = $2', [sessionId, userId])
+    } else {
+      await this.pool.query('DELETE FROM session_meta WHERE session_id = $1', [sessionId])
+    }
   }
 
   private async insertEventsTx(
@@ -301,19 +554,21 @@ export class PgSessionLogStore {
     const types: string[] = []
     const timestamps: number[] = []
     const payloads: string[] = []
+    const searchTexts: string[] = []
     const now = Date.now()
     for (const ev of events) {
       seqs.push(ev.seq)
       types.push(String(ev.type ?? 'unknown'))
       timestamps.push(typeof ev.timestamp === 'number' ? ev.timestamp : now)
-      payloads.push(JSON.stringify(ev))
+      payloads.push(JSON.stringify(ev).replace(/\\u0000/g, ''))
+      searchTexts.push(extractSearchText(ev))
     }
     await client.query(
-      `INSERT INTO session_events (session_id, seq, event_type, ts_ms, payload)
-       SELECT $1, u.seq, u.event_type, u.ts_ms, u.payload::jsonb
-       FROM UNNEST($2::int[], $3::text[], $4::bigint[], $5::text[]) AS u(seq, event_type, ts_ms, payload)
+      `INSERT INTO session_events (session_id, seq, event_type, ts_ms, payload, search_text)
+       SELECT $1, u.seq, u.event_type, u.ts_ms, u.payload::jsonb, u.search_text
+       FROM UNNEST($2::int[], $3::text[], $4::bigint[], $5::text[], $6::text[]) AS u(seq, event_type, ts_ms, payload, search_text)
        ON CONFLICT (session_id, seq) DO NOTHING`,
-      [sessionId, seqs, types, timestamps, payloads],
+      [sessionId, seqs, types, timestamps, payloads, searchTexts],
     )
   }
 }

@@ -58,7 +58,7 @@ import {
   SESSION_SCOPED_METHODS,
   WORKSPACE_SCOPED_METHODS,
 } from './rbac.js'
-import { installSsrfGuard } from './ssrf-guard.js'
+import { assertPublicFetchUrl, installSsrfGuard } from './ssrf-guard.js'
 import { installStreamIsolationGuard } from './stream-guard.js'
 import { parseMetricsRange, ServerMetricsCollector } from './system-metrics.js'
 import { calculateDirectorySizeBytes } from './strict-fs-plugin.js'
@@ -1265,6 +1265,14 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
             defaultModel?: string
             isDefault?: boolean
           }>(req)
+          if (body.baseUrl && body.baseUrl.trim() && process.env.DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS !== 'true') {
+            try {
+              await assertPublicFetchUrl(body.baseUrl.trim())
+            } catch (err) {
+              sendJson(res, 400, { error: err instanceof Error ? err.message : '自定义 Base URL 禁止指向内网或保留地址' })
+              return
+            }
+          }
           const created = await store.createProviderKey({
             scope: 'user',
             userId: user.id,
@@ -2769,6 +2777,7 @@ export default { name, inject, apply }
 export { deriveUserCapabilities, evaluateMethodPolicy, ADMIN_ONLY_NAMESPACES, USER_ALLOWED_METHODS } from './rbac.js'
 export {
   renderAdminPage,
+  renderAuthFallbackHeadScript,
   renderLoginPage,
   renderSetupPage,
   renderUserAccountPage,
@@ -2798,14 +2807,20 @@ export {
 } from './system-metrics.js'
 export {
   installLlmByokBridge,
+  testProviderKeyConnectivity,
   normalizeProviderFromHint,
   mapCredentialRefToProvider,
   mapCredentialKeyToProvider,
 } from './llm-byok-bridge.js'
 export {
+  StrictUserSandboxedFileSystem,
+  calculateDirectorySizeBytes,
+  type StrictFsConfig,
+} from './strict-fs-plugin.js'
+export {
   userContextStorage,
   getCurrentUserContext,
   runWithUserContext,
+  unwrapCordisService,
   type UserRequestContext,
 } from './user-context.js'
-export { calculateDirectorySizeBytes, StrictUserSandboxedFileSystem } from './strict-fs-plugin.js'

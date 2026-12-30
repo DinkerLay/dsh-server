@@ -73,6 +73,11 @@
 - id: fs-sandbox
   disabled: true
 
+# Raise WS ping heartbeat from loopback default 2000ms to 20000ms for public internet / Cloudflare stability
+- id: typert-gateway
+  config:
+    websocketHeartbeatIntervalMs: 20000
+
 # ── 3. Harden Linux bwrap sandbox runner (read + write + env + rlimit) ───────
 
 - id: sandbox-policy

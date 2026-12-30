@@ -14,6 +14,10 @@
     "test": "vitest run",
     "test:e2e": "tsx tests/e2e-live.ts",
     "start": "node packages/cli/dist/bin.js",
+    "start:gateway": "node apps/gateway/dist/server.js",
+    "start:worker": "node apps/worker/dist/server.js",
+    "start:sandbox": "node apps/sandbox-runner/dist/server.js",
+    "start:control-plane": "node apps/control-plane/dist/server.js",
     "dev": "tsx packages/cli/src/bin.ts",
     "db:migrate": "tsx packages/storage-pg/src/migrate-cli.ts",
     "bench": "tsx benchmarks/load-test.ts"
@@ -21,13 +25,18 @@
   "dependencies": {
     "@deepseek-ai/dsh": "0.4.0-rc.2",
     "@dsh-server/cli": "workspace:*",
+    "@dsh-server/cluster-core": "workspace:*",
+    "@dsh-server/control-plane": "workspace:*",
     "@dsh-server/feature-openui": "workspace:*",
     "@dsh-server/feature-user-theme": "workspace:*",
+    "@dsh-server/gateway": "workspace:*",
     "@dsh-server/plugin-compiler": "workspace:*",
     "@dsh-server/quota": "workspace:*",
     "@dsh-server/sandbox": "workspace:*",
+    "@dsh-server/sandbox-runner": "workspace:*",
     "@dsh-server/server-plugin": "workspace:*",
-    "@dsh-server/storage-pg": "workspace:*"
+    "@dsh-server/storage-pg": "workspace:*",
+    "@dsh-server/worker": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

@@ -31,6 +31,7 @@ export const inject = ['sandboxPolicy']
 
 export interface StrictFsConfig extends SandboxFsConfig {
   usersRoot?: string
+  fallbackWorkspaceRoot?: string
 }
 
 /**
@@ -83,6 +84,7 @@ export async function calculateDirectorySizeBytes(rootDir: string, maxEntries = 
  */
 export class StrictUserSandboxedFileSystem extends SandboxedFileSystem {
   private readonly usersRoot: string
+  private readonly fixedWorkspaceRoot?: string
   private readonly dirSizeCache = new Map<string, { bytes: number; ts: number }>()
 
   constructor(ctx: Context, config: StrictFsConfig = {}) {
@@ -90,10 +92,13 @@ export class StrictUserSandboxedFileSystem extends SandboxedFileSystem {
       config.usersRoot ?? process.env.DSH_USERS_ROOT ?? path.resolve(process.cwd(), '.dsh-data/users'),
     )
     super(ctx, {
-      cwd: config.cwd ?? usersRoot,
+      cwd: config.cwd ?? config.fallbackWorkspaceRoot ?? usersRoot,
       diffBasisMaxBytes: config.diffBasisMaxBytes ?? 10 * 1024 * 1024,
     })
     this.usersRoot = usersRoot
+    this.fixedWorkspaceRoot = config.fallbackWorkspaceRoot
+      ? canonicalizeWithAncestors(config.fallbackWorkspaceRoot)
+      : undefined
   }
 
   private async getWorkspaceSizeCached(workspace: string): Promise<number> {
@@ -168,8 +173,8 @@ export class StrictUserSandboxedFileSystem extends SandboxedFileSystem {
       return sandboxPolicy
     }
 
-    const policyRoot = sandboxPolicy?.workspaceRoot ?? this.config.cwd
-    const ownerWorkspace = resolveUserWorkspaceFromPath(policyRoot, this.usersRoot)
+    const policyRoot = this.fixedWorkspaceRoot ?? sandboxPolicy?.workspaceRoot ?? this.config.cwd
+    const ownerWorkspace = this.fixedWorkspaceRoot ?? resolveUserWorkspaceFromPath(policyRoot, this.usersRoot)
 
     // If the session operates inside a user's workspace, strictly fence BOTH reads & writes
     // and never permit `danger-full-access` to bypass the sandbox.
