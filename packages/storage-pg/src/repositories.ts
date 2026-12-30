@@ -1344,4 +1344,354 @@ export class DshServerStore {
     await fs.rename(userDir, archivePath)
     return { action: 'archive', archivePath }
   }
+
+  // ── Per-User Frontend Profiles & Client Cordis Plugins ──────────────────────
+
+  async getUserFrontendProfile(userId: string): Promise<UserFrontendProfile> {
+    const { rows } = await this.pool.query<{ profile_json: unknown; updated_at: string | Date }>(
+      'SELECT profile_json, updated_at FROM user_frontend_profiles WHERE user_id = $1',
+      [userId],
+    )
+    const row = rows[0]
+    if (!row) return normalizeUserFrontendProfile({})
+    return normalizeUserFrontendProfile(row.profile_json, new Date(row.updated_at).toISOString())
+  }
+
+  async upsertUserFrontendProfile(
+    userId: string,
+    patch: Partial<UserFrontendProfile>,
+  ): Promise<UserFrontendProfile> {
+    const current = await this.getUserFrontendProfile(userId)
+    const merged = normalizeUserFrontendProfile({
+      theme: { ...current.theme, ...(patch.theme ?? {}) },
+      features: { ...current.features, ...(patch.features ?? {}) },
+      slotPreferences: { ...current.slotPreferences, ...(patch.slotPreferences ?? {}) },
+    })
+    const { rows } = await this.pool.query<{ updated_at: string | Date }>(
+      `INSERT INTO user_frontend_profiles (user_id, profile_json, updated_at)
+       VALUES ($1, $2, NOW())
+       ON CONFLICT (user_id) DO UPDATE
+         SET profile_json = EXCLUDED.profile_json,
+             updated_at = NOW()
+       RETURNING updated_at`,
+      [userId, JSON.stringify({ theme: merged.theme, features: merged.features, slotPreferences: merged.slotPreferences })],
+    )
+    return { ...merged, updatedAt: new Date(rows[0]!.updated_at).toISOString() }
+  }
+
+  async listUserClientPlugins(userId: string, includeCompiled = false): Promise<UserClientPluginRecord[]> {
+    const cols = includeCompiled
+      ? '*'
+      : `id, owner_user_id, slug, name, description, target_slots, source_code, '' AS compiled_js,
+         compiled_rev, external_deps, inject_services, isolation_mode, config_json, enabled, visibility, created_at, updated_at`
+    const { rows } = await this.pool.query(
+      `SELECT ${cols}
+       FROM user_client_plugins
+       WHERE owner_user_id = $1
+       ORDER BY created_at ASC`,
+      [userId],
+    )
+    return rows.map((r) => mapUserClientPluginRow(r))
+  }
+
+  async listEnabledUserClientPlugins(userId: string): Promise<UserClientPluginRecord[]> {
+    const { rows } = await this.pool.query(
+      `SELECT id, owner_user_id, slug, name, description, target_slots, '' AS source_code, '' AS compiled_js,
+              compiled_rev, external_deps, inject_services, isolation_mode, config_json, enabled, visibility, created_at, updated_at
+       FROM user_client_plugins
+       WHERE owner_user_id = $1 AND enabled = TRUE AND compiled_rev <> ''
+       ORDER BY created_at ASC`,
+      [userId],
+    )
+    return rows.map((r) => mapUserClientPluginRow(r))
+  }
+
+  async getUserClientPluginById(pluginId: string): Promise<UserClientPluginRecord | undefined> {
+    const { rows } = await this.pool.query('SELECT * FROM user_client_plugins WHERE id = $1', [pluginId])
+    return rows[0] ? mapUserClientPluginRow(rows[0]) : undefined
+  }
+
+  async createUserClientPlugin(input: {
+    ownerUserId: string
+    slug: string
+    name: string
+    description?: string
+    targetSlots?: string[]
+    sourceCode: string
+    compiledJs: string
+    compiledRev: string
+    externalDeps: string[]
+    injectServices: string[]
+    isolationMode?: ClientPluginIsolationMode
+    config?: Record<string, unknown>
+    enabled?: boolean
+  }): Promise<UserClientPluginRecord> {
+    const slug = sanitizePluginSlug(input.slug)
+    const cleanName = input.name.trim().slice(0, 80)
+    if (!cleanName) throw new Error('Plugin name is required')
+    const id = `uplug_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`
+    const isolation = normalizeIsolationMode(input.isolationMode)
+    const { rows } = await this.pool.query(
+      `INSERT INTO user_client_plugins (
+         id, owner_user_id, slug, name, description, target_slots,
+         source_code, compiled_js, compiled_rev, external_deps, inject_services,
+         isolation_mode, config_json, enabled, visibility
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'private')
+       RETURNING *`,
+      [
+        id,
+        input.ownerUserId,
+        slug,
+        cleanName,
+        (input.description ?? '').trim().slice(0, 300),
+        (input.targetSlots ?? []).slice(0, 20),
+        input.sourceCode,
+        input.compiledJs,
+        input.compiledRev,
+        input.externalDeps,
+        input.injectServices,
+        isolation,
+        JSON.stringify(input.config ?? {}),
+        input.enabled ?? true,
+      ],
+    )
+    return mapUserClientPluginRow(rows[0]!)
+  }
+
+  async updateUserClientPlugin(
+    pluginId: string,
+    actorUserId: string,
+    isAdmin: boolean,
+    patch: {
+      name?: string
+      description?: string
+      targetSlots?: string[]
+      sourceCode?: string
+      compiledJs?: string
+      compiledRev?: string
+      externalDeps?: string[]
+      injectServices?: string[]
+      isolationMode?: ClientPluginIsolationMode
+      config?: Record<string, unknown>
+      enabled?: boolean
+      visibility?: 'private' | 'published'
+    },
+  ): Promise<UserClientPluginRecord | undefined> {
+    const existing = await this.getUserClientPluginById(pluginId)
+    if (!existing) return undefined
+    if (existing.ownerUserId !== actorUserId && !isAdmin) {
+      throw new Error('Access denied: cannot modify another user\'s frontend plugin')
+    }
+    if (patch.visibility === 'published' && !isAdmin) {
+      throw new Error('Only administrators may publish a frontend plugin globally')
+    }
+
+    const sets: string[] = ['updated_at = NOW()']
+    const vals: unknown[] = []
+    const push = (col: string, val: unknown): void => {
+      vals.push(val)
+      sets.push(`${col} = $${vals.length}`)
+    }
+
+    if (patch.name !== undefined) push('name', patch.name.trim().slice(0, 80))
+    if (patch.description !== undefined) push('description', patch.description.trim().slice(0, 300))
+    if (patch.targetSlots !== undefined) push('target_slots', patch.targetSlots.slice(0, 20))
+    if (patch.sourceCode !== undefined) push('source_code', patch.sourceCode)
+    if (patch.compiledJs !== undefined) push('compiled_js', patch.compiledJs)
+    if (patch.compiledRev !== undefined) push('compiled_rev', patch.compiledRev)
+    if (patch.externalDeps !== undefined) push('external_deps', patch.externalDeps)
+    if (patch.injectServices !== undefined) push('inject_services', patch.injectServices)
+    if (patch.isolationMode !== undefined) push('isolation_mode', normalizeIsolationMode(patch.isolationMode))
+    if (patch.config !== undefined) push('config_json', JSON.stringify(patch.config))
+    if (patch.enabled !== undefined) push('enabled', Boolean(patch.enabled))
+    if (patch.visibility !== undefined) push('visibility', patch.visibility)
+
+    vals.push(pluginId)
+    const { rows } = await this.pool.query(
+      `UPDATE user_client_plugins SET ${sets.join(', ')} WHERE id = $${vals.length} RETURNING *`,
+      vals,
+    )
+    return rows[0] ? mapUserClientPluginRow(rows[0]) : undefined
+  }
+
+  async deleteUserClientPlugin(pluginId: string, actorUserId: string, isAdmin: boolean): Promise<boolean> {
+    const existing = await this.getUserClientPluginById(pluginId)
+    if (!existing) return false
+    if (existing.ownerUserId !== actorUserId && !isAdmin) {
+      throw new Error('Access denied: cannot delete another user\'s frontend plugin')
+    }
+    const res = await this.pool.query('DELETE FROM user_client_plugins WHERE id = $1', [pluginId])
+    return (res.rowCount ?? 0) > 0
+  }
+}
+
+export type ClientPluginIsolationMode = 'none' | 'style' | 'script' | 'scriptandstyle'
+
+export interface UserFrontendThemeConfig {
+  accentColor: string
+  backgroundImage: string
+  backgroundOpacity: number
+  blurPx: number
+  brandName: string
+  customCssVars: Record<string, string>
+}
+
+export interface UserFrontendFeatureFlags {
+  openui: boolean
+  sidebarBrowser: boolean
+  userTheme: boolean
+}
+
+export interface UserFrontendProfile {
+  theme: UserFrontendThemeConfig
+  features: UserFrontendFeatureFlags
+  slotPreferences: Record<string, unknown>
+  updatedAt?: string
+}
+
+export interface UserClientPluginRecord {
+  id: string
+  ownerUserId: string
+  slug: string
+  name: string
+  description: string
+  targetSlots: string[]
+  sourceCode: string
+  compiledJs: string
+  compiledRev: string
+  externalDeps: string[]
+  injectServices: string[]
+  isolationMode: ClientPluginIsolationMode
+  config: Record<string, unknown>
+  enabled: boolean
+  visibility: 'private' | 'published'
+  createdAt: string
+  updatedAt: string
+}
+
+export const DEFAULT_USER_FRONTEND_PROFILE: UserFrontendProfile = {
+  theme: {
+    accentColor: '',
+    backgroundImage: '',
+    backgroundOpacity: 0.22,
+    blurPx: 0,
+    brandName: '',
+    customCssVars: {},
+  },
+  features: {
+    openui: true,
+    sidebarBrowser: true,
+    userTheme: true,
+  },
+  slotPreferences: {},
+}
+
+export function sanitizePluginSlug(raw: string): string {
+  const clean = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40)
+  if (clean.length < 2) {
+    throw new Error('插件标识 (slug) 须包含至少 2 个小写字母或数字')
+  }
+  return clean
+}
+
+function normalizeIsolationMode(raw: unknown): ClientPluginIsolationMode {
+  if (raw === 'style' || raw === 'script' || raw === 'scriptandstyle') return raw
+  return 'none'
+}
+
+function sanitizeSafeCssUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim().slice(0, 1000)
+  if (!trimmed) return ''
+  // Allow clean CSS gradients or https:// / http:// image URLs only
+  if (/^(linear-gradient|radial-gradient|conic-gradient)\([^;{}<>]{1,400}\)$/i.test(trimmed)) {
+    return trimmed
+  }
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString()
+    }
+  } catch {
+    // reject invalid / javascript: / data:text/html
+  }
+  return ''
+}
+
+function sanitizeSafeColor(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim().slice(0, 64)
+  if (/^#[0-9a-fA-F]{3,8}$/.test(trimmed)) return trimmed
+  if (/^(rgb|rgba|hsl|hsla)\([0-9.,%\s/]+\)$/i.test(trimmed)) return trimmed
+  return ''
+}
+
+export function normalizeUserFrontendProfile(raw: unknown, updatedAt?: string): UserFrontendProfile {
+  const rec = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+  const t = rec.theme && typeof rec.theme === 'object' ? (rec.theme as Record<string, unknown>) : {}
+  const f = rec.features && typeof rec.features === 'object' ? (rec.features as Record<string, unknown>) : {}
+  const sp =
+    rec.slotPreferences && typeof rec.slotPreferences === 'object' && !Array.isArray(rec.slotPreferences)
+      ? (rec.slotPreferences as Record<string, unknown>)
+      : {}
+
+  const customCssVars: Record<string, string> = {}
+  if (t.customCssVars && typeof t.customCssVars === 'object' && !Array.isArray(t.customCssVars)) {
+    for (const [k, v] of Object.entries(t.customCssVars as Record<string, unknown>)) {
+      if (/^--[a-zA-Z0-9_-]{1,64}$/.test(k) && typeof v === 'string' && !/[;{}<>]|url\s*\(/i.test(v)) {
+        customCssVars[k] = v.trim().slice(0, 120)
+      }
+    }
+  }
+
+  const opacityNum = Number(t.backgroundOpacity)
+  const blurNum = Number(t.blurPx)
+
+  return {
+    theme: {
+      accentColor: sanitizeSafeColor(t.accentColor),
+      backgroundImage: sanitizeSafeCssUrl(t.backgroundImage),
+      backgroundOpacity: Number.isFinite(opacityNum) ? Math.min(0.95, Math.max(0.05, opacityNum)) : 0.22,
+      blurPx: Number.isFinite(blurNum) ? Math.min(32, Math.max(0, Math.round(blurNum))) : 0,
+      brandName: typeof t.brandName === 'string' ? t.brandName.trim().slice(0, 40) : '',
+      customCssVars,
+    },
+    features: {
+      openui: f.openui === undefined ? true : Boolean(f.openui),
+      sidebarBrowser: f.sidebarBrowser === undefined ? true : Boolean(f.sidebarBrowser),
+      userTheme: f.userTheme === undefined ? true : Boolean(f.userTheme),
+    },
+    slotPreferences: sp,
+    ...(updatedAt ? { updatedAt } : {}),
+  }
+}
+
+function mapUserClientPluginRow(row: Record<string, unknown>): UserClientPluginRecord {
+  return {
+    id: String(row.id),
+    ownerUserId: String(row.owner_user_id),
+    slug: String(row.slug),
+    name: String(row.name),
+    description: String(row.description ?? ''),
+    targetSlots: Array.isArray(row.target_slots) ? row.target_slots.map(String) : [],
+    sourceCode: String(row.source_code ?? ''),
+    compiledJs: String(row.compiled_js ?? ''),
+    compiledRev: String(row.compiled_rev ?? ''),
+    externalDeps: Array.isArray(row.external_deps) ? row.external_deps.map(String) : [],
+    injectServices: Array.isArray(row.inject_services) ? row.inject_services.map(String) : [],
+    isolationMode: normalizeIsolationMode(row.isolation_mode),
+    config:
+      row.config_json && typeof row.config_json === 'object' && !Array.isArray(row.config_json)
+        ? (row.config_json as Record<string, unknown>)
+        : {},
+    enabled: Boolean(row.enabled),
+    visibility: row.visibility === 'published' ? 'published' : 'private',
+    createdAt: new Date(row.created_at as string | Date).toISOString(),
+    updatedAt: new Date(row.updated_at as string | Date).toISOString(),
+  }
 }

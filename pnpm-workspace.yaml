@@ -1,8 +1,11 @@
 packages:
   - 'packages/*'
+  - 'plugins/host/*'
+  - 'plugins/features/*'
 
 allowBuilds:
   '@deepseek-ai/dsh-subprocess-local': true
+  '@openuidev/lang-core': false
   esbuild: true
   koffi: true
   node-pty: true

@@ -329,7 +329,162 @@ async function main(): Promise<void> {
     assert.ok(!aliceIds.has('@deepseek-ai/dsh-client-ui-plugin-manager'), 'Non-admin __DSH_BOOT__ must not contain Plugin Manager')
     assert.ok(!aliceBatchIds.has('@deepseek-ai/dsh-cordis-client-runner'), 'Non-admin batches must stay consistent with entries')
     assert.ok(aliceIds.has('@deepseek-ai/dsh-client-ui-conversation'), 'Non-admin __DSH_BOOT__ must keep Conversation UI')
-    console.log(`[E2E] UI Role Gate verified: Admin=${adminIds.size} client plugins -> User=${aliceIds.size} client plugins (stripped ${adminIds.size - aliceIds.size} admin-only plugins)`)
+    assert.ok(aliceIds.has('@deepseek-ai/dsh-client-ui-sidebar-browser'), 'Default user __DSH_BOOT__ must include official sidebar iframe browser')
+    assert.ok(aliceIds.has('@dsh-server/feature-openui'), 'Default user __DSH_BOOT__ must include OpenUI client plugin')
+    assert.ok(aliceIds.has('@dsh-server/feature-user-theme'), 'Default user __DSH_BOOT__ must include User Theme client plugin')
+    console.log(`[E2E] UI Role Gate + Feature Boot verified: Admin=${adminIds.size} client plugins -> User=${aliceIds.size} client plugins`)
+
+    // 10c2. Verify Phases 1-4 live on DSH 0.4.0-rc.2:
+    // Two simultaneous users (Alice & Bob) with completely different themes, feature flags, and compiled frontend Cordis plugins!
+    const rRegBob = await fetch(`${BASE}/api/dsh-server/auth/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        inviteCode,
+        username: 'bob',
+        displayName: 'Bob Customizer',
+        password: 'bob-password-123',
+      }),
+    })
+    assert.equal(rRegBob.status, 201)
+    const bobCookie = extractCookie(rRegBob)
+    const bobId = ((await rRegBob.json()) as { capabilities: { user: { id: string } } }).capabilities.user.id
+
+    // Verify /studio HTML & starter templates API
+    const rStudio = await fetch(`${BASE}/studio`, { headers: { cookie: aliceCookie } })
+    assert.equal(rStudio.status, 200)
+    assert.ok((await rStudio.text()).includes('工作台定制与个人前端插件'))
+
+    const rTpls = await fetch(`${BASE}/api/dsh-server/frontend/templates`, { headers: { cookie: aliceCookie } })
+    assert.equal(rTpls.status, 200)
+    const tplsJson = (await rTpls.json()) as {
+      templates: Array<{ slug: string; name: string; targetSlots: string[]; defaultConfig: Record<string, unknown>; sourceCode: string }>
+    }
+    assert.ok(tplsJson.templates.length >= 3)
+    const tplLeftCard = tplsJson.templates.find((t) => t.slug === 'left-sidebar-card')!
+    const tplHero = tplsJson.templates.find((t) => t.slug === 'custom-hero-banner')!
+
+    // Compiler security check: forbidden `node:fs` import MUST be rejected with HTTP 400
+    const rBadPlugin = await fetch(`${BASE}/api/dsh-server/frontend/plugins`, {
+      method: 'POST',
+      headers: { cookie: aliceCookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        slug: 'evil-node-fs',
+        name: 'Evil Node FS',
+        sourceCode: `import fs from 'node:fs'\nexport function apply() { console.log(fs) }`,
+      }),
+    })
+    assert.equal(rBadPlugin.status, 400)
+
+    // Alice configures custom theme + installs `left-sidebar-card` (keeps OpenUI ON & sidebarBrowser ON)
+    const rAliceProf = await fetch(`${BASE}/api/dsh-server/frontend/profile`, {
+      method: 'PUT',
+      headers: { cookie: aliceCookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        theme: { brandName: 'Alice Space', accentColor: '#ec4899' },
+        features: { openui: true, sidebarBrowser: true, userTheme: true },
+      }),
+    })
+    assert.equal(rAliceProf.status, 200)
+
+    const rAlicePlug = await fetch(`${BASE}/api/dsh-server/frontend/plugins`, {
+      method: 'POST',
+      headers: { cookie: aliceCookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        slug: tplLeftCard.slug,
+        name: tplLeftCard.name,
+        targetSlots: tplLeftCard.targetSlots,
+        config: { title: 'Alice Quick Card' },
+        sourceCode: tplLeftCard.sourceCode,
+        enabled: true,
+      }),
+    })
+    assert.equal(rAlicePlug.status, 201)
+    const alicePluginId = ((await rAlicePlug.json()) as { plugin: { id: string } }).plugin.id
+
+    // Bob disables OpenUI & sidebarBrowser and installs `custom-hero-banner`
+    const rBobProf = await fetch(`${BASE}/api/dsh-server/frontend/profile`, {
+      method: 'PUT',
+      headers: { cookie: bobCookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        theme: { brandName: 'Bob Minimal' },
+        features: { openui: false, sidebarBrowser: false, userTheme: true },
+      }),
+    })
+    assert.equal(rBobProf.status, 200)
+
+    const rBobPlug = await fetch(`${BASE}/api/dsh-server/frontend/plugins`, {
+      method: 'POST',
+      headers: { cookie: bobCookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        slug: tplHero.slug,
+        name: tplHero.name,
+        targetSlots: tplHero.targetSlots,
+        config: { greeting: 'Welcome Bob' },
+        sourceCode: tplHero.sourceCode,
+        enabled: true,
+      }),
+    })
+    assert.equal(rBobPlug.status, 201)
+
+    // Fetch live DSH index.html for Alice, Bob, and Alice Safe Mode concurrently!
+    const [rAliceCustom, rBobCustom, rAliceSafe] = await Promise.all([
+      fetch(`${BASE}/`, { headers: { cookie: aliceCookie, accept: 'text/html' } }),
+      fetch(`${BASE}/`, { headers: { cookie: bobCookie, accept: 'text/html' } }),
+      fetch(`${BASE}/?safe_mode=1`, { headers: { cookie: aliceCookie, accept: 'text/html' } }),
+    ])
+    const aliceBoot2 = parseBoot(await rAliceCustom.text())
+    const bobBoot2 = parseBoot(await rBobCustom.text())
+    const aliceSafeBoot = parseBoot(await rAliceSafe.text())
+
+    const aliceIds2 = new Set(aliceBoot2.entries.map((e) => e.id))
+    const bobIds2 = new Set(bobBoot2.entries.map((e) => e.id))
+    const aliceSafeIds = new Set(aliceSafeBoot.entries.map((e) => e.id))
+
+    const aliceBootPluginId = `user-plugin/${aliceId}/left-sidebar-card`
+    const bobBootPluginId = `user-plugin/${bobId}/custom-hero-banner`
+
+    // Alice has her plugin + OpenUI + sidebarBrowser, NOT Bob's plugin
+    assert.ok(aliceIds2.has(aliceBootPluginId), 'Alice must receive her own compiled frontend plugin')
+    assert.ok(!aliceIds2.has(bobBootPluginId), 'Alice must NOT receive Bob frontend plugin')
+    assert.ok(aliceIds2.has('@dsh-server/feature-openui'), 'Alice must have OpenUI enabled')
+    assert.ok(aliceIds2.has('@deepseek-ai/dsh-client-ui-sidebar-browser'), 'Alice must have sidebar browser enabled')
+    const aliceThemeEntry = aliceBoot2.entries.find((e) => e.id === '@dsh-server/feature-user-theme') as
+      | { config?: { brandName?: string } }
+      | undefined
+    assert.equal(aliceThemeEntry?.config?.brandName, 'Alice Space')
+
+    // Bob has his plugin, NO OpenUI, NO sidebarBrowser, NO Alice plugin
+    assert.ok(bobIds2.has(bobBootPluginId), 'Bob must receive his own compiled frontend plugin')
+    assert.ok(!bobIds2.has(aliceBootPluginId), 'Bob must NOT receive Alice frontend plugin')
+    assert.ok(!bobIds2.has('@dsh-server/feature-openui'), 'Bob disabled OpenUI')
+    assert.ok(!bobIds2.has('@deepseek-ai/dsh-client-ui-sidebar-browser'), 'Bob disabled sidebar browser')
+
+    // Safe mode skips Alice's user plugin + theme + OpenUI
+    assert.ok(!aliceSafeIds.has(aliceBootPluginId), 'Safe mode must skip user frontend plugins')
+    assert.ok(!aliceSafeIds.has('@dsh-server/feature-user-theme'), 'Safe mode must skip user theme plugin')
+    assert.ok(!aliceSafeIds.has('@dsh-server/feature-openui'), 'Safe mode must skip OpenUI overlay')
+
+    // Cross-user bundle endpoint protection: Alice 200, Bob 403, unauthenticated 401!
+    const rAliceBundle = await fetch(`${BASE}/api/dsh-server/u-plugins/${encodeURIComponent(alicePluginId)}/client.js`, {
+      headers: { cookie: aliceCookie },
+    })
+    assert.equal(rAliceBundle.status, 200)
+    assert.ok((await rAliceBundle.text()).includes('window.__ModuleLoader__.load'))
+
+    const rBobSteal = await fetch(`${BASE}/api/dsh-server/u-plugins/${encodeURIComponent(alicePluginId)}/client.js`, {
+      headers: { cookie: bobCookie },
+    })
+    assert.equal(rBobSteal.status, 403, 'Bob MUST be denied fetching Alice private frontend plugin bundle')
+
+    const rOpenUiBundle = await fetch(`${BASE}/api/dsh-server/features/openui/client.js`, {
+      headers: { cookie: aliceCookie },
+    })
+    assert.equal(rOpenUiBundle.status, 200)
+    assert.ok((await rOpenUiBundle.text()).includes('@dsh-server/feature-openui'))
+    assert.equal((await fetch(`${BASE}/api/dsh-server/features/openui/client.js`)).status, 401)
+    console.log('[E2E] Per-User Boot Composer, Multi-User Frontend Plugins, Cross-User 403 Isolation, OpenUI & Safe Mode PASSED!')
+
 
     // 10d. Verify P1-7 User Self-Service `/account`, usage breakdown & password change (revokes other device)
     const rAcctPage = await fetch(`${BASE}/account`, { headers: { cookie: aliceCookie } })

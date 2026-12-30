@@ -16,6 +16,7 @@ RUN corepack enable && corepack prepare pnpm@12.21.0 --activate
 WORKDIR /app
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
 COPY packages/ ./packages/
+COPY plugins/ ./plugins/
 COPY profiles/ ./profiles/
 COPY sql/ ./sql/
 

@@ -1,0 +1,16 @@
+{
+  "name": "@dsh-server/feature-user-theme",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "exports": {
+    ".": "./dist/index.js",
+    "./client": "./dist/client.js"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs"
+  },
+  "dependencies": {
+    "@dsh-server/plugin-compiler": "workspace:*"
+  }
+}

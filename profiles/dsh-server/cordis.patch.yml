@@ -47,6 +47,10 @@
 - id: authentication-token
   disabled: true
 
+# ── 1b. Enable right-sidebar sandboxed iframe browser (per-user toggleable via Boot Composer) ──
+- id: ui-sidebar-browser
+  disabled: false
+
 # ── 2. Replace local JSONL persistence & write-only fs-sandbox ───────────────
 
 - id: session-persistence-jsonl
@@ -130,3 +134,7 @@
 
     - id: dsh-server-permission-guard
       name: '../../packages/server-plugin/dist/permission-guard-plugin.js'
+
+    - id: dsh-server-feature-openui
+      name: '../../plugins/features/openui/dist/index.js'
+

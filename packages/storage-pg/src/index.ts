@@ -10,13 +10,25 @@ export {
 } from './key-vault.js'
 export type { LlmProviderId } from './key-vault.js'
 export { generateInviteCode, generateToken, hashPassword, sha256Hex, verifyPassword } from './password.js'
-export { DEFAULT_QUOTAS, DshServerStore, sanitizeUsername } from './repositories.js'
+export {
+  DEFAULT_QUOTAS,
+  DEFAULT_USER_FRONTEND_PROFILE,
+  DshServerStore,
+  normalizeUserFrontendProfile,
+  sanitizePluginSlug,
+  sanitizeUsername,
+} from './repositories.js'
 export type {
+  ClientPluginIsolationMode,
   DefaultQuotaConfig,
   InviteRecord,
   ProviderKeyRecord,
   ResolvedProviderKey,
   ResourceKind,
+  UserClientPluginRecord,
+  UserFrontendFeatureFlags,
+  UserFrontendProfile,
+  UserFrontendThemeConfig,
   UserQuota,
   UserRecord,
   UserRole,

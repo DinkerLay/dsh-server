@@ -1,0 +1,27 @@
+{
+  "name": "@dsh-server/feature-openui",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./client": "./dist/client.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/build-client.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@deepseek-ai/cordis": "~4.3.0",
+    "@dsh-server/plugin-compiler": "workspace:*",
+    "@openuidev/react-lang": "^1.4.3",
+    "zod": "^3.25.0"
+  },
+  "peerDependencies": {
+    "react": "*"
+  }
+}

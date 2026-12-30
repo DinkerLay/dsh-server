@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+import fs from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import path from 'node:path'
@@ -5,6 +7,11 @@ import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import type { IndexInjection, WebRoute, WebServer } from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-client-connection'
+import {
+  compileClientPluginSource,
+  PluginCompileError,
+  USER_PLUGIN_TEMPLATES,
+} from '@dsh-server/plugin-compiler'
 import { QuotaConcurrencyManager, SandboxExecutionQueue } from '@dsh-server/quota'
 import {
   assertPathInsideRoot,
@@ -14,9 +21,14 @@ import {
 } from '@dsh-server/sandbox'
 import {
   createPgPool,
+  DEFAULT_USER_FRONTEND_PROFILE,
   DshServerStore,
   runMigrations,
+  sanitizePluginSlug,
   SUPPORTED_LLM_PROVIDERS,
+  type ClientPluginIsolationMode,
+  type UserClientPluginRecord,
+  type UserFrontendProfile,
   type UserRole,
   type VerifiedAuthSession,
 } from '@dsh-server/storage-pg'
@@ -48,7 +60,11 @@ import {
 import { installSsrfGuard } from './ssrf-guard.js'
 import { installStreamIsolationGuard } from './stream-guard.js'
 import { calculateDirectorySizeBytes } from './strict-fs-plugin.js'
-import { applyUiRoleGate } from './ui-role-gate.js'
+import {
+  buildUserClientPluginBootId,
+  composeUserBootInjections,
+  type FeatureClientBundleDescriptor,
+} from './ui-role-gate.js'
 import { runWithUserContext, unwrapCordisService } from './user-context.js'
 import {
   renderAdminPage,
@@ -58,6 +74,7 @@ import {
   renderUserAccountPage,
   renderUserKeysPage,
   renderUserOverlayScript,
+  renderUserStudioPage,
 } from './web-ui.js'
 
 export const name = 'dsh-server'
@@ -234,8 +251,81 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
   // Peer cache: maps live session token -> { peer, auth }
   const peerByToken = new Map<string, { peer: PeerScopeLike; auth: VerifiedAuthSession }>()
   const authByPeerId = new Map<string, VerifiedAuthSession>()
+  // Per-request `?safe_mode=1` rescue context (AsyncLocalStorage eliminates races across concurrent tabs)
+  const requestBootContextStorage = new AsyncLocalStorage<{ safeMode: boolean }>()
+  const safeModeByPeerId = new Map<string, boolean>()
+  // Short-lived per-user frontend profile + compiled plugins cache (preloaded during async `webserver/request`
+  // so synchronous `collectIndexInjections(peer)` can compose per-user `__DSH_BOOT__` with zero latency)
+  const FRONTEND_CACHE_TTL_MS = 15_000
+  const frontendStateByUserId = new Map<
+    string,
+    { profile: UserFrontendProfile; enabledPlugins: UserClientPluginRecord[]; fetchedAt: number }
+  >()
   // Track live WebSocket TCP sockets per user so Admin "Kick" / "Delete" closes streams immediately
   const socketsByUserId = new Map<string, Set<Duplex>>()
+
+  const invalidateUserFrontendCache = (userId: string): void => {
+    frontendStateByUserId.delete(userId)
+  }
+
+  const preloadUserFrontendState = async (
+    userId: string,
+    force = false,
+  ): Promise<{ profile: UserFrontendProfile; enabledPlugins: UserClientPluginRecord[] }> => {
+    const cached = frontendStateByUserId.get(userId)
+    if (!force && cached && Date.now() - cached.fetchedAt < FRONTEND_CACHE_TTL_MS) {
+      return cached
+    }
+    const [profile, enabledPlugins] = await Promise.all([
+      store.getUserFrontendProfile(userId),
+      store.listEnabledUserClientPlugins(userId),
+    ])
+    const entry = { profile, enabledPlugins, fetchedAt: Date.now() }
+    frontendStateByUserId.set(userId, entry)
+    return entry
+  }
+
+  // Load built first-party client feature bundles (`plugins/features/{user-theme,openui}/dist/`)
+  const featuresRoot = path.resolve(__dirname, '../../../plugins/features')
+  const featureBundles = new Map<
+    'user-theme' | 'openui',
+    { code: string; descriptor: FeatureClientBundleDescriptor }
+  >()
+  const loadFeatureBundle = async (featureKey: 'user-theme' | 'openui'): Promise<void> => {
+    try {
+      const dir = path.join(featuresRoot, featureKey, 'dist')
+      const [code, manifestRaw] = await Promise.all([
+        fs.readFile(path.join(dir, 'client.js'), 'utf8'),
+        fs.readFile(path.join(dir, 'manifest.json'), 'utf8'),
+      ])
+      const manifest = JSON.parse(manifestRaw) as {
+        id: string
+        rev: string
+        externalDeps?: string[]
+        injectServices?: string[]
+      }
+      if (manifest.id && manifest.rev && code) {
+        featureBundles.set(featureKey, {
+          code,
+          descriptor: {
+            id: manifest.id,
+            featureKey,
+            url: `/api/dsh-server/features/${featureKey}/client.js?rev=${encodeURIComponent(manifest.rev)}`,
+            rev: manifest.rev,
+            externalDeps: Array.isArray(manifest.externalDeps) ? manifest.externalDeps : [],
+            injectServices: Array.isArray(manifest.injectServices) ? manifest.injectServices : ['slots'],
+          },
+        })
+      }
+    } catch {
+      // Feature bundle not built yet — gracefully degrade without crashing startup
+    }
+  }
+  await Promise.all([loadFeatureBundle('user-theme'), loadFeatureBundle('openui')])
+  const featuresCatalog = {
+    userTheme: featureBundles.get('user-theme')?.descriptor,
+    openui: featureBundles.get('openui')?.descriptor,
+  }
 
   const closeUserSockets = (userId: string): number => {
     const set = socketsByUserId.get(userId)
@@ -266,6 +356,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
     if (!entry) return
     peerByToken.delete(token)
     authByPeerId.delete(entry.peer.id)
+    safeModeByPeerId.delete(entry.peer.id)
     void entry.peer.dispose().catch(() => {})
   }
 
@@ -980,6 +1071,355 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
     },
   })
 
+  // ── Per-User Frontend Studio, Profiles & Client Cordis Plugins ──────────────
+
+  const MAX_USER_PLUGINS_PER_ACCOUNT = 25
+
+  const toPublicUserPlugin = (p: UserClientPluginRecord) => ({
+    id: p.id,
+    ownerUserId: p.ownerUserId,
+    slug: p.slug,
+    name: p.name,
+    description: p.description,
+    targetSlots: p.targetSlots,
+    sourceCode: p.sourceCode,
+    compiledRev: p.compiledRev,
+    compiledBytes: Buffer.byteLength(p.compiledJs, 'utf8'),
+    externalDeps: p.externalDeps,
+    injectServices: p.injectServices,
+    isolationMode: p.isolationMode,
+    config: p.config,
+    enabled: p.enabled,
+    visibility: p.visibility,
+    createdAt: p.createdAt,
+    updatedAt: p.updatedAt,
+  })
+
+  addRoute({
+    kind: 'exact',
+    path: '/studio',
+    auth: 'anonymous',
+    async handler(req, res) {
+      const resolved = await resolveRequestAuth(req)
+      if (!resolved) {
+        sendRedirect(res, '/login')
+        return
+      }
+      sendHtml(res, 200, renderUserStudioPage())
+    },
+  })
+
+  addRoute({
+    kind: 'exact',
+    path: '/api/dsh-server/frontend/templates',
+    auth: 'anonymous',
+    async handler(req, res) {
+      const resolved = await resolveRequestAuth(req)
+      if (!resolved) {
+        sendJson(res, 401, { error: 'Unauthorized' })
+        return
+      }
+      sendJson(res, 200, { templates: USER_PLUGIN_TEMPLATES })
+    },
+  })
+
+  addRoute({
+    kind: 'exact',
+    path: '/api/dsh-server/frontend/profile',
+    auth: 'anonymous',
+    async handler(req, res) {
+      const resolved = await resolveRequestAuth(req)
+      if (!resolved) {
+        sendJson(res, 401, { error: 'Unauthorized' })
+        return
+      }
+      const { user } = resolved.auth
+      const method = req.method ?? 'GET'
+      try {
+        if (method === 'GET') {
+          const profile = await store.getUserFrontendProfile(user.id)
+          sendJson(res, 200, { profile })
+          return
+        }
+        if (method === 'PUT' || method === 'PATCH') {
+          const body = await readJsonBody<Record<string, unknown>>(req)
+          const profile = await store.upsertUserFrontendProfile(user.id, body)
+          invalidateUserFrontendCache(user.id)
+          await store.recordAudit({
+            actorUserId: user.id,
+            action: 'frontend_profile.update',
+            targetType: 'user',
+            targetId: user.id,
+            details: { features: profile.features, brandName: profile.theme.brandName },
+          })
+          sendJson(res, 200, { profile })
+          return
+        }
+        sendJson(res, 405, { error: 'Method not allowed' })
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) })
+      }
+    },
+  })
+
+  addRoute({
+    kind: 'prefix',
+    path: '/api/dsh-server/frontend/plugins',
+    auth: 'anonymous',
+    async handler(req, res) {
+      const resolved = await resolveRequestAuth(req)
+      if (!resolved) {
+        sendJson(res, 401, { error: 'Unauthorized' })
+        return
+      }
+      const { user } = resolved.auth
+      const url = new URL(req.url ?? '/', 'http://localhost')
+      const sub = url.pathname.replace(/^\/api\/dsh-server\/frontend\/plugins\/?/, '')
+      const method = req.method ?? 'GET'
+
+      try {
+        if (sub === '' && method === 'GET') {
+          const list = await store.listUserClientPlugins(user.id)
+          sendJson(res, 200, { plugins: list.map(toPublicUserPlugin) })
+          return
+        }
+
+        if (sub === '' && method === 'POST') {
+          if (user.role !== 'admin') {
+            const existingList = await store.listUserClientPlugins(user.id)
+            if (existingList.length >= MAX_USER_PLUGINS_PER_ACCOUNT) {
+              sendJson(res, 400, { error: `每个用户最多创建 ${MAX_USER_PLUGINS_PER_ACCOUNT} 个前端插件` })
+              return
+            }
+          }
+          const body = await readJsonBody<{
+            slug?: string
+            name?: string
+            description?: string
+            targetSlots?: string[]
+            sourceCode?: string
+            isolationMode?: ClientPluginIsolationMode
+            config?: Record<string, unknown>
+            enabled?: boolean
+          }>(req)
+          const slug = sanitizePluginSlug(String(body.slug ?? ''))
+          const pluginBootId = buildUserClientPluginBootId(user.id, slug)
+          const compiled = await compileClientPluginSource({
+            pluginId: pluginBootId,
+            sourceCode: String(body.sourceCode ?? ''),
+            loader: 'tsx',
+          })
+          const created = await store.createUserClientPlugin({
+            ownerUserId: user.id,
+            slug,
+            name: String(body.name ?? slug),
+            description: body.description,
+            targetSlots: Array.isArray(body.targetSlots) ? body.targetSlots.map(String) : [],
+            sourceCode: String(body.sourceCode ?? ''),
+            compiledJs: compiled.compiledJs,
+            compiledRev: compiled.rev,
+            externalDeps: compiled.externalDeps,
+            injectServices: compiled.injectServices,
+            isolationMode: body.isolationMode,
+            config:
+              body.config && typeof body.config === 'object' && !Array.isArray(body.config)
+                ? body.config
+                : {},
+            enabled: body.enabled ?? true,
+          })
+          invalidateUserFrontendCache(user.id)
+          await store.recordAudit({
+            actorUserId: user.id,
+            action: 'frontend_plugin.create',
+            targetType: 'user_client_plugin',
+            targetId: created.id,
+            details: { slug: created.slug, rev: created.compiledRev, bytes: compiled.bytes },
+          })
+          sendJson(res, 201, { plugin: toPublicUserPlugin(created), compiledBytes: compiled.bytes })
+          return
+        }
+
+        const pluginId = decodeURIComponent(sub)
+        if (pluginId && !pluginId.includes('/')) {
+          if (method === 'PATCH') {
+            const existing = await store.getUserClientPluginById(pluginId)
+            if (!existing) {
+              sendJson(res, 404, { error: 'Plugin not found' })
+              return
+            }
+            if (existing.ownerUserId !== user.id && user.role !== 'admin') {
+              sendJson(res, 403, { error: 'Access denied: cannot modify another user\'s frontend plugin' })
+              return
+            }
+            const body = await readJsonBody<{
+              name?: string
+              description?: string
+              targetSlots?: string[]
+              sourceCode?: string
+              isolationMode?: ClientPluginIsolationMode
+              config?: Record<string, unknown>
+              enabled?: boolean
+              visibility?: 'private' | 'published'
+            }>(req)
+
+            let compiledFields:
+              | {
+                  sourceCode: string
+                  compiledJs: string
+                  compiledRev: string
+                  externalDeps: string[]
+                  injectServices: string[]
+                }
+              | undefined
+            let compiledBytes = Buffer.byteLength(existing.compiledJs, 'utf8')
+
+            if (body.sourceCode !== undefined) {
+              const pluginBootId = buildUserClientPluginBootId(existing.ownerUserId, existing.slug)
+              const compiled = await compileClientPluginSource({
+                pluginId: pluginBootId,
+                sourceCode: String(body.sourceCode),
+                loader: 'tsx',
+              })
+              compiledFields = {
+                sourceCode: String(body.sourceCode),
+                compiledJs: compiled.compiledJs,
+                compiledRev: compiled.rev,
+                externalDeps: compiled.externalDeps,
+                injectServices: compiled.injectServices,
+              }
+              compiledBytes = compiled.bytes
+            }
+
+            const updated = await store.updateUserClientPlugin(pluginId, user.id, user.role === 'admin', {
+              ...(body.name !== undefined ? { name: String(body.name) } : {}),
+              ...(body.description !== undefined ? { description: String(body.description) } : {}),
+              ...(Array.isArray(body.targetSlots) ? { targetSlots: body.targetSlots.map(String) } : {}),
+              ...(body.isolationMode !== undefined ? { isolationMode: body.isolationMode } : {}),
+              ...(body.config !== undefined && typeof body.config === 'object' && !Array.isArray(body.config)
+                ? { config: body.config }
+                : {}),
+              ...(body.enabled !== undefined ? { enabled: Boolean(body.enabled) } : {}),
+              ...(body.visibility !== undefined ? { visibility: body.visibility } : {}),
+              ...(compiledFields ?? {}),
+            })
+            if (!updated) {
+              sendJson(res, 404, { error: 'Plugin not found' })
+              return
+            }
+            invalidateUserFrontendCache(existing.ownerUserId)
+            await store.recordAudit({
+              actorUserId: user.id,
+              action: 'frontend_plugin.update',
+              targetType: 'user_client_plugin',
+              targetId: updated.id,
+              details: { slug: updated.slug, rev: updated.compiledRev, enabled: updated.enabled },
+            })
+            sendJson(res, 200, { plugin: toPublicUserPlugin(updated), compiledBytes })
+            return
+          }
+
+          if (method === 'DELETE') {
+            const existing = await store.getUserClientPluginById(pluginId)
+            const ok = await store.deleteUserClientPlugin(pluginId, user.id, user.role === 'admin')
+            if (!ok) {
+              sendJson(res, 404, { error: 'Plugin not found' })
+              return
+            }
+            if (existing) invalidateUserFrontendCache(existing.ownerUserId)
+            await store.recordAudit({
+              actorUserId: user.id,
+              action: 'frontend_plugin.delete',
+              targetType: 'user_client_plugin',
+              targetId: pluginId,
+            })
+            sendJson(res, 200, { ok: true })
+            return
+          }
+        }
+
+        sendJson(res, 404, { error: 'Unknown frontend plugins endpoint' })
+      } catch (err) {
+        if (err instanceof PluginCompileError) {
+          sendJson(res, 400, { error: err.message, code: err.code })
+          return
+        }
+        const msg = err instanceof Error ? err.message : String(err)
+        if (msg.includes('duplicate key')) {
+          sendJson(res, 409, { error: '插件标识 (slug) 已存在，请更换或直接编辑已有插件' })
+          return
+        }
+        const status = msg.includes('Access denied') || msg.includes('Only administrators') ? 403 : 400
+        sendJson(res, status, { error: msg })
+      }
+    },
+  })
+
+  addRoute({
+    kind: 'prefix',
+    path: '/api/dsh-server/u-plugins',
+    auth: 'anonymous',
+    async handler(req, res) {
+      const resolved = await resolveRequestAuth(req)
+      if (!resolved) {
+        sendJson(res, 401, { error: 'Unauthorized' })
+        return
+      }
+      const { user } = resolved.auth
+      const url = new URL(req.url ?? '/', 'http://localhost')
+      const match = /^\/api\/dsh-server\/u-plugins\/([^/]+)\/client\.js$/.exec(url.pathname)
+      if (!match) {
+        sendJson(res, 404, { error: 'Not found' })
+        return
+      }
+      const pluginId = decodeURIComponent(match[1]!)
+      const plugin = await store.getUserClientPluginById(pluginId)
+      if (!plugin) {
+        sendJson(res, 404, { error: 'Plugin not found' })
+        return
+      }
+      if (plugin.ownerUserId !== user.id && plugin.visibility !== 'published' && user.role !== 'admin') {
+        sendJson(res, 403, { error: 'Forbidden: plugin is private to another user' })
+        return
+      }
+      res.writeHead(200, {
+        'content-type': 'application/javascript; charset=utf-8',
+        'x-content-type-options': 'nosniff',
+        'cache-control': 'private, max-age=31536000, immutable',
+      })
+      res.end(plugin.compiledJs)
+    },
+  })
+
+  addRoute({
+    kind: 'prefix',
+    path: '/api/dsh-server/features',
+    auth: 'anonymous',
+    async handler(req, res) {
+      const resolved = await resolveRequestAuth(req)
+      if (!resolved) {
+        sendJson(res, 401, { error: 'Unauthorized' })
+        return
+      }
+      const url = new URL(req.url ?? '/', 'http://localhost')
+      const match = /^\/api\/dsh-server\/features\/(user-theme|openui)\/client\.js$/.exec(url.pathname)
+      if (!match) {
+        sendJson(res, 404, { error: 'Feature bundle not found' })
+        return
+      }
+      const bundle = featureBundles.get(match[1] as 'user-theme' | 'openui')
+      if (!bundle) {
+        sendJson(res, 404, { error: 'Feature bundle not built' })
+        return
+      }
+      res.writeHead(200, {
+        'content-type': 'application/javascript; charset=utf-8',
+        'x-content-type-options': 'nosniff',
+        'cache-control': 'private, max-age=3600',
+      })
+      res.end(bundle.code)
+    },
+  })
+
   // ── Admin Console & Admin REST APIs ─────────────────────────────────────────
 
   const requireAdmin = async (
@@ -1421,7 +1861,8 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
       pathname.startsWith('/api/dsh-server/') ||
       pathname === '/admin' ||
       pathname === '/keys' ||
-      pathname === '/account'
+      pathname === '/account' ||
+      pathname === '/studio'
     ) {
       await next()
       return
@@ -1430,6 +1871,16 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
     // Hydrate auth & Peer cache for every authenticated request
     const resolved = await resolveRequestAuth(req)
     if (resolved) {
+      const accept = readHeader(req.headers, 'accept') ?? ''
+      if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/' || accept.includes('text/html'))) {
+        const safeFlag = url.searchParams.get('safe_mode')
+        const safeMode = safeFlag === '1' || safeFlag === 'true'
+        const peer = lookupCachedPeer(req.headers, req.url)
+        if (peer) safeModeByPeerId.set(peer.id, safeMode)
+        await preloadUserFrontendState(resolved.auth.user.id)
+        await requestBootContextStorage.run({ safeMode }, () => next())
+        return
+      }
       await next()
       return
     }
@@ -1451,15 +1902,19 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
     await next()
   })
 
-  // ── 2. Index Inject (`webserver/index-inject` + post-collect UI Role Gate) ──
-  // Injects user capabilities, early cookie-blocked iframe fallback shim, and Admin/Account/Keys overlay.
+  // ── 2. Index Inject (`webserver/index-inject` + Per-User Boot Composer) ─────
+  // Injects user capabilities, early cookie-blocked iframe fallback shim, and Admin/Studio/Account/Keys overlay.
   on.call(ctx, 'webserver/index-inject', (table: IndexInjection[], peer: PeerScopeLike) => {
     const auth = authByPeerId.get(peer.id)
     if (!auth) return
+    const safeMode = requestBootContextStorage.getStore()?.safeMode ?? Boolean(safeModeByPeerId.get(peer.id))
     table.push({
       kind: 'global',
       name: '__DSH_SERVER__',
-      value: deriveUserCapabilities(auth.user, auth.quota),
+      value: {
+        ...deriveUserCapabilities(auth.user, auth.quota),
+        safeMode,
+      },
     })
     table.push({
       kind: 'script',
@@ -1473,7 +1928,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
     })
   })
 
-  // Wrap canonical underlying `webServer.collectIndexInjections` so `applyUiRoleGate` ALWAYS runs
+  // Wrap canonical underlying `webServer.collectIndexInjections` so `composeUserBootInjections` ALWAYS runs
   // AFTER `@deepseek-ai/dsh-client-modules` pushes `__DSH_BOOT__` regardless of activation order.
   const wsWithCollect = unwrapCordisService(webServer) as unknown as {
     collectIndexInjections?: (peer: PeerScopeLike) => IndexInjection[]
@@ -1484,7 +1939,19 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
       const table = origCollect(peer)
       const auth = authByPeerId.get(peer.id)
       if (auth) {
-        applyUiRoleGate(table, auth.user.role)
+        const state = frontendStateByUserId.get(auth.user.id) ?? {
+          profile: DEFAULT_USER_FRONTEND_PROFILE,
+          enabledPlugins: [],
+        }
+        const safeMode =
+          requestBootContextStorage.getStore()?.safeMode ?? Boolean(safeModeByPeerId.get(peer.id))
+        composeUserBootInjections(table, {
+          role: auth.user.role,
+          profile: state.profile,
+          userPlugins: state.enabledPlugins,
+          featuresCatalog,
+          safeMode,
+        })
       }
       return table
     }
@@ -1815,9 +2282,19 @@ export {
   renderUserAccountPage,
   renderUserKeysPage,
   renderUserOverlayScript,
+  renderUserStudioPage,
 } from './web-ui.js'
 export { assertPublicFetchUrl, isPrivateOrReservedIp, SsrfBlockedError, installSsrfGuard } from './ssrf-guard.js'
-export { applyUiRoleGate, ADMIN_ONLY_CLIENT_PLUGINS } from './ui-role-gate.js'
+export {
+  applyUiRoleGate,
+  ADMIN_ONLY_CLIENT_PLUGINS,
+  SIDEBAR_BROWSER_CLIENT_PLUGIN_ID,
+  buildUserClientPluginBootId,
+  composeUserBootInjections,
+  type FeatureClientBundleDescriptor,
+  type UserBootComposeOptions,
+  type UserBootComposeResult,
+} from './ui-role-gate.js'
 export { filterStreamFrameForUser, installStreamIsolationGuard } from './stream-guard.js'
 export {
   installLlmByokBridge,

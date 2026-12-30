@@ -21,6 +21,9 @@
   "dependencies": {
     "@deepseek-ai/dsh": "0.4.0-rc.2",
     "@dsh-server/cli": "workspace:*",
+    "@dsh-server/feature-openui": "workspace:*",
+    "@dsh-server/feature-user-theme": "workspace:*",
+    "@dsh-server/plugin-compiler": "workspace:*",
     "@dsh-server/quota": "workspace:*",
     "@dsh-server/sandbox": "workspace:*",
     "@dsh-server/server-plugin": "workspace:*",

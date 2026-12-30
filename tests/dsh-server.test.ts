@@ -2,6 +2,17 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import {
+  buildOpenUiSystemPrompt,
+  OPENUI_COMPONENT_NAMES,
+  sanitizeOpenUiUrl,
+  validateOpenUiProgram,
+} from '@dsh-server/feature-openui'
+import {
+  compileClientPluginSource,
+  PluginCompileError,
+  USER_PLUGIN_TEMPLATES,
+} from '@dsh-server/plugin-compiler'
 import { QuotaConcurrencyManager, SandboxExecutionQueue } from '@dsh-server/quota'
 import {
   assertPathInsideRoot,
@@ -12,16 +23,20 @@ import {
 import {
   applyUiRoleGate,
   assertPublicFetchUrl,
+  buildUserClientPluginBootId,
   calculateDirectorySizeBytes,
+  composeUserBootInjections,
   evaluateMethodPolicy,
   filterStreamFrameForUser,
   installLlmByokBridge,
   runWithUserContext,
+  SIDEBAR_BROWSER_CLIENT_PLUGIN_ID,
   SsrfBlockedError,
   StrictUserSandboxedFileSystem,
 } from '@dsh-server/server-plugin'
 import {
   createPgPool,
+  DEFAULT_USER_FRONTEND_PROFILE,
   DshServerStore,
   PgSessionLogStore,
   runMigrations,
@@ -760,5 +775,248 @@ describe('P1-5, P1-6, P1-7: Strict FS Disk Quota & ALS Binding, Sandbox Queue & 
     await expect(fs.access(path.dirname(eve.sandboxRoot))).rejects.toThrow()
   })
 })
+
+describe('Phases 1-4: Plugin Compiler, Per-User Frontend Profiles/Plugins, Boot Composer & OpenUI', () => {
+  it('compiles all starter TSX templates into DSH __ModuleLoader__ format and rejects forbidden Node/host imports', async () => {
+    expect(USER_PLUGIN_TEMPLATES.length).toBeGreaterThanOrEqual(3)
+    for (const tpl of USER_PLUGIN_TEMPLATES) {
+      const compiled = await compileClientPluginSource({
+        pluginId: `user-plugin/u_test/${tpl.slug}`,
+        sourceCode: tpl.sourceCode,
+      })
+      expect(compiled.compiledJs).toContain(`window.__ModuleLoader__.load({id:"user-plugin/u_test/${tpl.slug}"`)
+      expect(compiled.compiledJs).toContain('__unwrapCfg')
+      expect(compiled.rev).toMatch(/^[0-9a-f]{12}$/)
+      expect(compiled.injectServices).toContain('slots')
+    }
+
+    // Security check: Node built-ins, server packages, and arbitrary relative imports MUST fail compilation
+    await expect(
+      compileClientPluginSource({
+        pluginId: 'user-plugin/u_test/evil-fs',
+        sourceCode: `import fs from 'node:fs'\nexport function apply() { console.log(fs) }`,
+      }),
+    ).rejects.toThrow(PluginCompileError)
+
+    await expect(
+      compileClientPluginSource({
+        pluginId: 'user-plugin/u_test/evil-db',
+        sourceCode: `import { DshServerStore } from '@dsh-server/storage-pg'\nexport function apply() { console.log(DshServerStore) }`,
+      }),
+    ).rejects.toThrow(PluginCompileError)
+  })
+
+  it('persists per-user frontend profiles (with CSS/URL sanitization) and enforces strict cross-user plugin ownership', async () => {
+    const bob = (await store.findUserByUsername('bob'))!
+    const carol = (await store.findUserByUsername('carol'))!
+
+    // Default profile when none saved yet
+    const defProf = await store.getUserFrontendProfile(bob.id)
+    expect(defProf.features.openui).toBe(true)
+    expect(defProf.features.sidebarBrowser).toBe(true)
+
+    // Upsert Bob's profile including malicious CSS/URL payloads that must be sanitized away
+    const updatedBob = await store.upsertUserFrontendProfile(bob.id, {
+      theme: {
+        accentColor: '#ec4899',
+        backgroundImage: 'javascript:alert(1)',
+        brandName: 'Bob Studio',
+        customCssVars: {
+          '--ok-var': '12px',
+          '--evil-var': 'red; } body { display:none',
+          'not-a-css-var': '10px',
+        },
+      },
+      features: { openui: true, sidebarBrowser: false, userTheme: true },
+    })
+    expect(updatedBob.theme.accentColor).toBe('#ec4899')
+    expect(updatedBob.theme.backgroundImage).toBe('')
+    expect(updatedBob.theme.brandName).toBe('Bob Studio')
+    expect(updatedBob.theme.customCssVars).toEqual({ '--ok-var': '12px' })
+    expect(updatedBob.features.sidebarBrowser).toBe(false)
+
+    // Compile & persist private frontend plugins for Bob and Carol
+    const tpl0 = USER_PLUGIN_TEMPLATES[0]!
+    const tpl2 = USER_PLUGIN_TEMPLATES[2]!
+    const bobCompiled = await compileClientPluginSource({
+      pluginId: buildUserClientPluginBootId(bob.id, tpl0.slug),
+      sourceCode: tpl0.sourceCode,
+    })
+    const bobPlugin = await store.createUserClientPlugin({
+      ownerUserId: bob.id,
+      slug: tpl0.slug,
+      name: tpl0.name,
+      targetSlots: tpl0.targetSlots,
+      sourceCode: tpl0.sourceCode,
+      compiledJs: bobCompiled.compiledJs,
+      compiledRev: bobCompiled.rev,
+      externalDeps: bobCompiled.externalDeps,
+      injectServices: bobCompiled.injectServices,
+      config: { title: 'Bob Card' },
+      enabled: true,
+    })
+
+    const carolCompiled = await compileClientPluginSource({
+      pluginId: buildUserClientPluginBootId(carol.id, tpl2.slug),
+      sourceCode: tpl2.sourceCode,
+    })
+    const carolPlugin = await store.createUserClientPlugin({
+      ownerUserId: carol.id,
+      slug: tpl2.slug,
+      name: tpl2.name,
+      targetSlots: tpl2.targetSlots,
+      sourceCode: tpl2.sourceCode,
+      compiledJs: carolCompiled.compiledJs,
+      compiledRev: carolCompiled.rev,
+      externalDeps: carolCompiled.externalDeps,
+      injectServices: carolCompiled.injectServices,
+      isolationMode: 'script',
+      config: { greeting: 'Hi Carol' },
+      enabled: true,
+    })
+
+    // Strict cross-user isolation & non-admin publish restriction
+    await expect(store.updateUserClientPlugin(bobPlugin.id, carol.id, false, { name: 'Hacked' })).rejects.toThrow(/Access denied/)
+    await expect(store.deleteUserClientPlugin(bobPlugin.id, carol.id, false)).rejects.toThrow(/Access denied/)
+    await expect(store.updateUserClientPlugin(bobPlugin.id, bob.id, false, { visibility: 'published' })).rejects.toThrow(/Only administrators/)
+
+    // Each user only sees their own enabled plugins
+    const bobEnabled = await store.listEnabledUserClientPlugins(bob.id)
+    const carolEnabled = await store.listEnabledUserClientPlugins(carol.id)
+    expect(bobEnabled.map((p) => p.id)).toEqual([bobPlugin.id])
+    expect(carolEnabled.map((p) => p.id)).toEqual([carolPlugin.id])
+  })
+
+  it('composes per-user __DSH_BOOT__ manifests simultaneously with distinct features, plugins, isolation, and safeMode', async () => {
+    const bob = (await store.findUserByUsername('bob'))!
+    const carol = (await store.findUserByUsername('carol'))!
+    const bobProfile = await store.getUserFrontendProfile(bob.id)
+    const bobPlugins = await store.listEnabledUserClientPlugins(bob.id)
+    const carolPlugins = await store.listEnabledUserClientPlugins(carol.id)
+
+    const baseGraph = {
+      rev: 'base-rev-1',
+      entries: [
+        { id: '@deepseek-ai/dsh-client-ui-slots', url: '/slots.js?rev=1', rev: '1' },
+        { id: '@deepseek-ai/dsh-client-ui-conversation', url: '/conv.js?rev=1', rev: '1' },
+        { id: SIDEBAR_BROWSER_CLIENT_PLUGIN_ID, url: '/browser.js?rev=1', rev: '1' },
+        { id: '@deepseek-ai/dsh-cordis-client-runner', url: '/cordis.js?rev=1', rev: '1' },
+      ],
+      batches: [
+        {
+          phase: 'application',
+          url: '/app-batch.js?rev=1',
+          rev: '1',
+          entries: [
+            '@deepseek-ai/dsh-client-ui-slots',
+            '@deepseek-ai/dsh-client-ui-conversation',
+            SIDEBAR_BROWSER_CLIENT_PLUGIN_ID,
+            '@deepseek-ai/dsh-cordis-client-runner',
+          ],
+        },
+      ],
+    }
+
+    const featuresCatalog = {
+      userTheme: {
+        id: '@dsh-server/feature-user-theme',
+        featureKey: 'user-theme' as const,
+        url: '/api/dsh-server/features/user-theme/client.js?rev=t1',
+        rev: 't1',
+        externalDeps: ['react', 'react/jsx-runtime'],
+        injectServices: ['slots'],
+      },
+      openui: {
+        id: '@dsh-server/feature-openui',
+        featureKey: 'openui' as const,
+        url: '/api/dsh-server/features/openui/client.js?rev=o1',
+        rev: 'o1',
+        externalDeps: ['react', 'react/jsx-runtime'],
+        injectServices: ['slots'],
+      },
+    }
+
+    // Bob: sidebarBrowser=false, openui=true, userTheme=true, non-isolated user plugin
+    const bobTable: any[] = [{ kind: 'global', name: '__DSH_BOOT__', value: baseGraph }]
+    const bobRes = composeUserBootInjections(bobTable, {
+      role: 'user',
+      profile: bobProfile,
+      userPlugins: bobPlugins,
+      featuresCatalog,
+    })
+    const bobBoot = bobTable.find((r) => r.kind === 'global' && r.name === '__DSH_BOOT__').value
+    const bobIds = new Set(bobBoot.entries.map((e: any) => e.id))
+    expect(bobRes.removed).toContain('@deepseek-ai/dsh-cordis-client-runner')
+    expect(bobRes.removed).toContain(SIDEBAR_BROWSER_CLIENT_PLUGIN_ID)
+    expect(bobIds.has('@dsh-server/feature-user-theme')).toBe(true)
+    expect(bobIds.has('@dsh-server/feature-openui')).toBe(true)
+    expect(bobIds.has(buildUserClientPluginBootId(bob.id, 'left-sidebar-card'))).toBe(true)
+    expect(bobIds.has(buildUserClientPluginBootId(carol.id, 'custom-hero-banner'))).toBe(false)
+    // Non-script-isolated user plugin MUST have a batch entry
+    expect(bobBoot.batches.some((b: any) => b.entries.includes(buildUserClientPluginBootId(bob.id, 'left-sidebar-card')))).toBe(true)
+
+    // Carol: openui=false, sidebarBrowser=true, script-isolated user plugin (MUST NOT appear in batches per protocol.ts!)
+    const carolTable: any[] = [{ kind: 'global', name: '__DSH_BOOT__', value: baseGraph }]
+    composeUserBootInjections(carolTable, {
+      role: 'user',
+      profile: {
+        ...DEFAULT_USER_FRONTEND_PROFILE,
+        features: { openui: false, sidebarBrowser: true, userTheme: false },
+      },
+      userPlugins: carolPlugins,
+      featuresCatalog,
+    })
+    const carolBoot = carolTable.find((r) => r.kind === 'global' && r.name === '__DSH_BOOT__').value
+    const carolIds = new Set(carolBoot.entries.map((e: any) => e.id))
+    const carolPluginId = buildUserClientPluginBootId(carol.id, 'custom-hero-banner')
+    expect(carolIds.has(SIDEBAR_BROWSER_CLIENT_PLUGIN_ID)).toBe(true)
+    expect(carolIds.has('@dsh-server/feature-openui')).toBe(false)
+    expect(carolIds.has(carolPluginId)).toBe(true)
+    expect(carolBoot.batches.some((b: any) => b.entries.includes(carolPluginId))).toBe(false)
+
+    // Safe mode: skips ALL user plugins and feature overlays
+    const safeTable: any[] = [{ kind: 'global', name: '__DSH_BOOT__', value: baseGraph }]
+    const safeRes = composeUserBootInjections(safeTable, {
+      role: 'user',
+      profile: bobProfile,
+      userPlugins: bobPlugins,
+      featuresCatalog,
+      safeMode: true,
+    })
+    expect(safeRes.safeMode).toBe(true)
+    expect(safeRes.added).toHaveLength(0)
+    // Shared baseGraph remained 100% immutable!
+    expect(baseGraph.entries).toHaveLength(4)
+  })
+
+  it('generates OpenUI system prompt, validates OpenUI Lang programs, and sanitizes unsafe URLs', () => {
+    const prompt = buildOpenUiSystemPrompt()
+    expect(prompt).toContain('render_openui')
+    for (const comp of OPENUI_COMPONENT_NAMES) {
+      expect(prompt).toContain(comp)
+    }
+
+    const validProg = [
+      'root = Stack([hdr, grid, chart])',
+      'hdr = Text("Service Status", "h2")',
+      'grid = Grid([m1, m2], 2)',
+      'm1 = Metric("Uptime", "99.98%", "+0.02%", "up")',
+      'm2 = Metric("Errors", "0", "stable", "neutral")',
+      'chart = BarChart("Latency", [{label: "P50", value: 18}, {label: "P95", value: 42}], "ms")',
+    ].join('\n')
+    const res = validateOpenUiProgram(validProg)
+    expect(res.valid).toBe(true)
+    expect(res.rootType).toBe('Stack')
+    expect(res.errors).toHaveLength(0)
+
+    expect(validateOpenUiProgram('').valid).toBe(false)
+    expect(sanitizeOpenUiUrl('https://github.com/DinkerLay/dsh-server')).toBe('https://github.com/DinkerLay/dsh-server')
+    expect(sanitizeOpenUiUrl('mailto:dev@example.com')).toBe('mailto:dev@example.com')
+    expect(sanitizeOpenUiUrl('javascript:alert(1)')).toBeNull()
+    expect(sanitizeOpenUiUrl('data:text/html,<script>alert(1)</script>')).toBeNull()
+    expect(sanitizeOpenUiUrl('//evil.example/xss')).toBeNull()
+  })
+})
+
 
 
