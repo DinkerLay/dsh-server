@@ -629,6 +629,43 @@ export class SandboxExecutionQueue {
     })
   }
 
+  updateLimits(
+    patch: Partial<
+      Pick<SandboxQueueLimits, 'maxConcurrentGlobal' | 'maxConcurrentPerUser' | 'maxQueuedGlobal' | 'queueTimeoutMs'>
+    >,
+  ): SandboxQueueLimits {
+    if (
+      patch.maxConcurrentGlobal !== undefined &&
+      Number.isFinite(patch.maxConcurrentGlobal) &&
+      patch.maxConcurrentGlobal >= 1
+    ) {
+      this.limits.maxConcurrentGlobal = Math.floor(patch.maxConcurrentGlobal)
+    }
+    if (
+      patch.maxConcurrentPerUser !== undefined &&
+      Number.isFinite(patch.maxConcurrentPerUser) &&
+      patch.maxConcurrentPerUser >= 1
+    ) {
+      this.limits.maxConcurrentPerUser = Math.floor(patch.maxConcurrentPerUser)
+    }
+    if (
+      patch.maxQueuedGlobal !== undefined &&
+      Number.isFinite(patch.maxQueuedGlobal) &&
+      patch.maxQueuedGlobal >= 1
+    ) {
+      this.limits.maxQueuedGlobal = Math.floor(patch.maxQueuedGlobal)
+    }
+    if (
+      patch.queueTimeoutMs !== undefined &&
+      Number.isFinite(patch.queueTimeoutMs) &&
+      patch.queueTimeoutMs >= 1_000
+    ) {
+      this.limits.queueTimeoutMs = Math.floor(patch.queueTimeoutMs)
+    }
+    this.drain()
+    return { ...this.limits }
+  }
+
   getSnapshot(): {
     limits: SandboxQueueLimits
     running: number

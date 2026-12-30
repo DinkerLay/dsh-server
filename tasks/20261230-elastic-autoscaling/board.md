@@ -20,16 +20,15 @@
 
 ## 2. 等用户拍板
 
-- **[A5 跨层契约拍板]** 请确认 [`plan.md` 第二节](./plan.md) 中的 `Contract-Change:` 范围（`ClusterControlEvent` 新增 `set_sandbox_limits` / `set_worker_boot_limit` / `soft_rebalance_idle` 3 个事件，`SandboxExecutionQueue` 新增 `updateLimits()`）：
-  - 确认后即刻从 **Block 0（契约提交 + 改前必败测试）→ Block 1 → Block 2 → Block 3（独立 Review + LA 8C16G 实机 C5 自证伪 & 8 大基准集 200 tok/s 标准压测报告）** 单主线串行推进。
+- 无阻塞（用户已批准 A5 `Contract-Change:` 与 4 块 L3 计划，正在按单主线串行推进）。
 
 ---
 
 ## 3. 进行中
 
-- **当前状态**：8 大官方标准基准集（2,770 总题 / 960 `verified-native` / 1,819 `heavy-sandbox`）与 Mock LLM / 压测引擎接入正在完成本地实跑验收与提交；等待用户对第 2 节 `Contract-Change:` 拍板后立即启动弹性扩缩容 Block 0。
+- **当前状态**：Block 0（`Contract-Change:`）已完成改前必败/改后全绿双跑并独立提交；正在推进 **Block 1（数据面动态响应：Sandbox 动态槽位 & `queueWaitP95Ms` + Worker 温和重平衡/两段排水/动态冷启动并发 + Gateway 429/503 闸门 + Bench `auxiliaryAutomatic` 零外网泄流）**。
 - **负责会话**：主会话（单主线串行）
-- **阻塞依赖**：用户对第 2 节「等用户拍板」确认
+- **阻塞依赖**：无
 
 ---
 

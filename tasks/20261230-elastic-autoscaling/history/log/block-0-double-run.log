@@ -1,0 +1,70 @@
+=== BLOCK 0 PRE-CHANGE (BASELINE 275ee95) FAIL-FIRST RUN ===
+Wed Dec 30 05:34:09 PM UTC 2026
+275ee95
+npm notice run dsh-server-root@2.0.0 npx
+npm notice run 'vitest' run tests/elastic-contracts.test.ts
+
+ RUN  v3.2.7 /home/antigravity/DinkerLay/dsh-server
+
+ ❯ tests/elastic-contracts.test.ts (3 tests | 2 failed) 247ms
+   × Block 0 Contract-Change: SandboxExecutionQueue.updateLimits & ClusterControlEvent / pickLeastLoadedNode > immediately drains queued global and per-user waiters when SandboxExecutionQueue.updateLimits raises limits, and safely throttles new admits when lowered 21ms
+     → expected 'undefined' to be 'function' // Object.is equality
+   × Block 0 Contract-Change: SandboxExecutionQueue.updateLimits & ClusterControlEvent / pickLeastLoadedNode > pickLeastLoadedNode avoids high eventLoopP99Ms Workers and avoids queued/high-utilization Sandboxes 29ms
+     → expected 'worker-1' to be 'worker-2' // Object.is equality
+   ✓ Block 0 Contract-Change: SandboxExecutionQueue.updateLimits & ClusterControlEvent / pickLeastLoadedNode > publishes and delivers the 3 new ClusterControlEvent variants over real Redis Pub/Sub 195ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  tests/elastic-contracts.test.ts > Block 0 Contract-Change: SandboxExecutionQueue.updateLimits & ClusterControlEvent / pickLeastLoadedNode > immediately drains queued global and per-user waiters when SandboxExecutionQueue.updateLimits raises limits, and safely throttles new admits when lowered
+AssertionError: expected 'undefined' to be 'function' // Object.is equality
+
+Expected: [32m"[7mf[27mun[7mction[27m"[39m
+Received: [31m"un[7mdefined[27m"[39m
+
+ ❯ tests/elastic-contracts.test.ts:51:82
+     49| 
+     50|     // Verify public updateLimits contract exists
+     51|     expect(typeof (queue as unknown as { updateLimits?: unknown }).upd…
+       |                                                                                  ^
+     52| 
+     53|     const rel1 = await queue.acquire('user-a')
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯
+
+ FAIL  tests/elastic-contracts.test.ts > Block 0 Contract-Change: SandboxExecutionQueue.updateLimits & ClusterControlEvent / pickLeastLoadedNode > pickLeastLoadedNode avoids high eventLoopP99Ms Workers and avoids queued/high-utilization Sandboxes
+AssertionError: expected 'worker-1' to be 'worker-2' // Object.is equality
+
+Expected: [32m"worker-[7m2[27m"[39m
+Received: [31m"worker-[7m1[27m"[39m
+
+ ❯ tests/elastic-contracts.test.ts:163:32
+    161|       for (let i = 0; i < 20; i++) {
+    162|         const picked = bus.pickLeastLoadedNode(workers, undefined, `us…
+    163|         expect(picked?.nodeId).toBe('worker-2')
+       |                                ^
+    164|       }
+    165| 
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/2]⎯
+
+
+ Test Files  1 failed (1)
+      Tests  2 failed | 1 passed (3)
+   Start at  17:34:10
+   Duration  2.14s (transform 738ms, setup 0ms, collect 1.01s, tests 247ms, environment 0ms, prepare 286ms)
+
+
+=== BLOCK 0 POST-CHANGE PASS RUN ===
+Wed Dec 30 05:35:44 PM UTC 2026
+npm notice run dsh-server-root@2.0.0 npx
+npm notice run 'vitest' run tests/elastic-contracts.test.ts
+
+ RUN  v3.2.7 /home/antigravity/DinkerLay/dsh-server
+
+ ✓ tests/elastic-contracts.test.ts (3 tests) 282ms
+
+ Test Files  1 passed (1)
+      Tests  3 passed (3)
+   Start at  17:35:46
+   Duration  1.79s (transform 590ms, setup 0ms, collect 843ms, tests 282ms, environment 0ms, prepare 183ms)
+

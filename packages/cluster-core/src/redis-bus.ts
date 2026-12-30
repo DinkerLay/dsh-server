@@ -64,6 +64,28 @@ export type ClusterControlEvent =
   | { type: 'resume_node'; nodeId: string; ts: number }
   | { type: 'kill_sandbox'; execId: string; sandboxNodeId?: string; ts: number }
   | { type: 'revoke_token'; tokenHash?: string; userId?: string; ts: number }
+  | {
+      type: 'set_sandbox_limits'
+      sandboxNodeId?: string
+      maxConcurrentGlobal?: number
+      maxConcurrentPerUser?: number
+      reason?: string
+      ts: number
+    }
+  | {
+      type: 'set_worker_boot_limit'
+      nodeId?: string
+      maxConcurrentBoots: number
+      reason?: string
+      ts: number
+    }
+  | {
+      type: 'soft_rebalance_idle'
+      sourceNodeId: string
+      maxUsers: number
+      reason?: string
+      ts: number
+    }
 
 export type ClusterControlEventInput =
   | { type: 'kick_user'; userId: string; reason?: string }
@@ -72,6 +94,25 @@ export type ClusterControlEventInput =
   | { type: 'resume_node'; nodeId: string }
   | { type: 'kill_sandbox'; execId: string; sandboxNodeId?: string }
   | { type: 'revoke_token'; tokenHash?: string; userId?: string }
+  | {
+      type: 'set_sandbox_limits'
+      sandboxNodeId?: string
+      maxConcurrentGlobal?: number
+      maxConcurrentPerUser?: number
+      reason?: string
+    }
+  | {
+      type: 'set_worker_boot_limit'
+      nodeId?: string
+      maxConcurrentBoots: number
+      reason?: string
+    }
+  | {
+      type: 'soft_rebalance_idle'
+      sourceNodeId: string
+      maxUsers: number
+      reason?: string
+    }
 
 const CONTROL_CHANNEL = 'dsh:control:events'
 const NODES_INDEX_KEY = 'dsh:nodes:index'
@@ -218,11 +259,28 @@ export class RedisClusterBus {
     if (candidates.length === 0) return null
 
     const now = Date.now()
-    const scoreOf = (n: LiveNodeHeartbeat) =>
-      (n.activeUsers + this.countRecentAssignments(n.nodeId, now)) * 12 +
-      n.activeAgents * 25 +
-      n.activeSandboxes * 20 +
-      Math.floor(n.cpuPct / 15) * 5
+    const scoreOf = (n: LiveNodeHeartbeat): number => {
+      if (n.nodeRole === 'sandbox') {
+        const metaLimits = (n.metadata as { limits?: { maxConcurrentGlobal?: unknown } } | undefined)?.limits
+        const rawCap = typeof metaLimits?.maxConcurrentGlobal === 'number' ? metaLimits.maxConcurrentGlobal : 0
+        const maxSlots = rawCap >= 1 ? rawCap : Math.max(1, n.activeSandboxes + 4)
+        const utilPct = Math.round((n.activeSandboxes / maxSlots) * 100)
+        return (
+          n.sandboxQueued * 60 +
+          utilPct +
+          n.activeSandboxes * 6 +
+          Math.floor(n.cpuPct / 15) * 5
+        )
+      }
+      const elPenalty =
+        n.eventLoopP99Ms > 40 ? Math.floor((n.eventLoopP99Ms - 40) / 10) * 12 : 0
+      return (
+        (n.activeUsers + this.countRecentAssignments(n.nodeId, now)) * 12 +
+        n.activeAgents * 25 +
+        elPenalty +
+        Math.floor(n.cpuPct / 15) * 5
+      )
+    }
 
     let minScore = Infinity
     for (const c of candidates) {
