@@ -60,6 +60,18 @@ export interface GatewayServerOptions {
   fallbackWorkers?: string[]
   maxWsConnections?: number
   maxWsPerUser?: number
+  maxBodyBytes?: number
+}
+
+const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
+const SMALL_FAILOVER_BUFFER_BYTES = 1024 * 1024 // 1 MiB max buffer for pre-connect failover; larger bodies stream directly
+const PRE_CONNECT_ERROR_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH'])
+
+class PayloadTooLargeError extends Error {
+  readonly code = 'PAYLOAD_TOO_LARGE'
+  constructor(maxBytes: number) {
+    super(`Request body exceeds Gateway limit (${maxBytes} bytes)`)
+  }
 }
 
 /**
@@ -68,9 +80,9 @@ export interface GatewayServerOptions {
  * Responsibilities:
  * 1. Unified Cookie/Bearer authentication against PostgreSQL + HMAC internal trust headers
  * 2. Redis dynamic sticky routing (`userId -> Worker Node`) with atomic CAS failover
- * 3. Least-loaded scheduling for new users and static/public traffic
+ * 3. Bounded body limits (`413`), O(1)-RAM request streaming, and strictly safe retry policy
  * 4. Zero-overhead raw TCP Upgrade tunneling for `/api/remote.mux` WebSockets
- * 5. Global WS connection governance & instant cross-node kick/reroute via Redis Pub/Sub
+ * 5. Global WS connection governance & instant cross-node kick/reroute/revoke via Redis Pub/Sub
  */
 export async function startGatewayServer(opts: GatewayServerOptions) {
   // Fail fast in production if internal HMAC secret is unconfigured
@@ -82,6 +94,7 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
 
   const maxWsConnections = opts.maxWsConnections ?? Number(process.env.DSH_GLOBAL_MAX_WS_CONNECTIONS ?? 300)
   const maxWsPerUser = opts.maxWsPerUser ?? Number(process.env.DSH_MAX_WS_PER_USER ?? 10)
+  const maxBodyBytes = opts.maxBodyBytes ?? Number(process.env.DSH_GATEWAY_MAX_BODY_BYTES ?? 32 * 1024 * 1024)
   let nodeStatus: ClusterNodeStatus = 'online'
   let totalRequests = 0
   let totalFailovers = 0
@@ -156,14 +169,23 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
     return pickAnyHealthyWorker(excludeNodeId)
   }
 
+  type ProxyAttemptResult = {
+    ok: boolean
+    retryable?: boolean
+    preConnectError?: boolean
+    statusCode?: number
+    payloadTooLarge?: boolean
+  }
+
   const proxyHttpOnce = (
     req: IncomingMessage,
     res: ServerResponse,
     targetBase: string,
     extraHeaders: Record<string, string>,
-    bodyBuf: Buffer,
+    bodyBuf: Buffer | null,
     metaHeaders: Record<string, string>,
-  ): Promise<{ ok: boolean; networkError?: boolean; statusCode?: number }> => {
+    isIdempotent: boolean,
+  ): Promise<ProxyAttemptResult> => {
     return new Promise((resolve) => {
       const target = new URL(req.url ?? '/', targetBase)
       // CRITICAL: Strip ALL client-supplied `x-dsh-*` headers before attaching Gateway-signed headers!
@@ -171,10 +193,21 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
         ...stripClientInternalHeaders(req.headers),
         ...extraHeaders,
       }
-      // Preserve external Host header so DSH's trustedHosts validation sees the public domain
       if (req.headers.host) headers['x-forwarded-host'] = req.headers.host
       if (!headers['x-forwarded-proto']) headers['x-forwarded-proto'] = 'https'
-      if (bodyBuf.length > 0) headers['content-length'] = String(bodyBuf.length)
+      if (bodyBuf !== null) {
+        delete headers['transfer-encoding']
+        if (bodyBuf.length > 0) headers['content-length'] = String(bodyBuf.length)
+      }
+
+      let settled = false
+      let socketConnected = false
+      let overflowed = false
+      const finish = (result: ProxyAttemptResult) => {
+        if (settled) return
+        settled = true
+        resolve(result)
+      }
 
       const proxyReq = http.request(
         {
@@ -187,39 +220,117 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
         },
         (proxyRes) => {
           const status = proxyRes.statusCode ?? 502
-          if (status === 502 || status === 503) {
+          // ONLY idempotent methods may transparently retry on upstream 502/503; mutating requests NEVER replay!
+          if (isIdempotent && (status === 502 || status === 503)) {
             proxyRes.resume()
-            resolve({ ok: false, networkError: true, statusCode: status })
+            finish({ ok: false, retryable: true, statusCode: status })
             return
           }
           const outHeaders: http.OutgoingHttpHeaders = { ...proxyRes.headers, ...metaHeaders }
           res.writeHead(status, proxyRes.statusMessage, outHeaders)
           proxyRes.pipe(res)
-          proxyRes.once('end', () => resolve({ ok: true, statusCode: status }))
+          proxyRes.once('end', () => finish({ ok: status < 500, statusCode: status }))
+          proxyRes.once('error', (err) => {
+            logWarn('gateway', `Upstream response stream error (${targetBase}${target.pathname})`, err)
+            if (!res.writableEnded) res.end()
+            finish({ ok: false, statusCode: status })
+          })
         },
       )
+
+      proxyReq.on('socket', (sock) => {
+        if (!sock.connecting) {
+          socketConnected = true
+        } else {
+          sock.once('connect', () => {
+            socketConnected = true
+          })
+        }
+      })
 
       proxyReq.on('timeout', () => {
         proxyReq.destroy(new Error('Upstream worker timeout'))
       })
       proxyReq.on('error', (err) => {
-        logWarn('gateway', `Upstream HTTP proxy error (${targetBase}${target.pathname})`, err)
-        resolve({ ok: false, networkError: true })
+        if (overflowed) {
+          finish({ ok: false, payloadTooLarge: true })
+          return
+        }
+        const code = (err as NodeJS.ErrnoException).code ?? ''
+        const preConnectError = !socketConnected && PRE_CONNECT_ERROR_CODES.has(code)
+        logWarn('gateway', `Upstream HTTP proxy error (${targetBase}${target.pathname}, preConnect=${preConnectError})`, err)
+        finish({ ok: false, retryable: isIdempotent || preConnectError, preConnectError })
       })
 
-      if (bodyBuf.length > 0) proxyReq.write(bodyBuf)
-      proxyReq.end()
+      if (bodyBuf !== null) {
+        if (bodyBuf.length > 0) proxyReq.write(bodyBuf)
+        proxyReq.end()
+      } else {
+        // Direct O(1)-RAM streaming for large / chunked bodies with live byte-limit guard
+        let received = 0
+        req.on('data', (chunk: Buffer) => {
+          received += chunk.length
+          if (received > maxBodyBytes) {
+            overflowed = true
+            proxyReq.destroy(new PayloadTooLargeError(maxBodyBytes))
+            if (!res.headersSent) {
+              sendJson(res, 413, { error: `Request body exceeds Gateway limit (${maxBodyBytes} bytes)` })
+            }
+            req.resume()
+            finish({ ok: false, payloadTooLarge: true })
+            return
+          }
+          if (!proxyReq.write(chunk)) {
+            req.pause()
+            proxyReq.once('drain', () => req.resume())
+          }
+        })
+        req.on('end', () => {
+          if (!overflowed) proxyReq.end()
+        })
+        req.on('error', (err) => {
+          proxyReq.destroy(err)
+          finish({ ok: false })
+        })
+      }
     })
   }
 
-  const readRequestBody = (req: IncomingMessage): Promise<Buffer> => {
-    if (req.method === 'GET' || req.method === 'HEAD') return Promise.resolve(Buffer.alloc(0))
+  const readBoundedBody = (req: IncomingMessage, limitBytes: number): Promise<Buffer> => {
     return new Promise((resolve, reject) => {
       const chunks: Buffer[] = []
-      req.on('data', (c: Buffer) => chunks.push(c))
+      let total = 0
+      req.on('data', (c: Buffer) => {
+        total += c.length
+        if (total > limitBytes) {
+          req.resume()
+          reject(new PayloadTooLargeError(limitBytes))
+          return
+        }
+        chunks.push(c)
+      })
       req.on('end', () => resolve(Buffer.concat(chunks)))
       req.on('error', reject)
     })
+  }
+
+  const prepareRequestBody = async (req: IncomingMessage, isIdempotent: boolean): Promise<Buffer | null> => {
+    if (isIdempotent) return Buffer.alloc(0)
+    const rawLen = req.headers['content-length']
+    if (rawLen !== undefined) {
+      const parsedLen = Number(rawLen)
+      if (Number.isFinite(parsedLen) && parsedLen > maxBodyBytes) {
+        req.resume()
+        throw new PayloadTooLargeError(maxBodyBytes)
+      }
+      // Small fixed-size mutating requests (<= 1 MiB) are buffered ONLY to enable safe pre-connect failover
+      // if the sticky Worker container refuses TCP (ECONNREFUSED) before any bytes are sent.
+      if (Number.isFinite(parsedLen) && parsedLen <= Math.min(SMALL_FAILOVER_BUFFER_BYTES, maxBodyBytes)) {
+        return readBoundedBody(req, Math.min(SMALL_FAILOVER_BUFFER_BYTES, maxBodyBytes))
+      }
+    }
+    // Large uploads & chunked streams stream directly (`null` signals streaming mode, zero full-body buffering)
+    return null
   }
 
   const proxyUpgradeOnce = (
@@ -290,6 +401,8 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
       try {
         const url = new URL(req.url ?? '/', 'http://localhost')
         const pathname = url.pathname
+        const method = (req.method ?? 'GET').toUpperCase()
+        const isIdempotent = IDEMPOTENT_METHODS.has(method)
 
         if (pathname === '/health' || pathname === '/api/dsh-server/health') {
           const workers = await bus.listLiveNodes('worker')
@@ -334,11 +447,17 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
 
         // Optional direct pass-through to Control Plane if `/ops` or `/api/ops` hits Gateway
         if (opts.controlPlaneUrl && (pathname === '/ops' || pathname.startsWith('/ops/') || pathname.startsWith('/api/ops/'))) {
-          const bodyBuf = await readRequestBody(req)
-          const r = await proxyHttpOnce(req, res, opts.controlPlaneUrl, {}, bodyBuf, {
-            'x-dsh-gateway-node': opts.nodeId,
-          })
-          if (!r.ok && !res.headersSent) {
+          const bodyBuf = await prepareRequestBody(req, isIdempotent)
+          const r = await proxyHttpOnce(
+            req,
+            res,
+            opts.controlPlaneUrl,
+            {},
+            bodyBuf,
+            { 'x-dsh-gateway-node': opts.nodeId },
+            isIdempotent,
+          )
+          if (!r.ok && !r.payloadTooLarge && !res.headersSent) {
             sendJson(res, 503, { error: 'Control Plane unavailable' })
           }
           return
@@ -374,30 +493,54 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
             })
           : {}
 
-        const bodyBuf = await readRequestBody(req)
+        const bodyBuf = await prepareRequestBody(req, isIdempotent)
         let target = await resolveWorkerForRequest(user)
         if (!target) {
           sendJson(res, 503, { error: '当前没有可用的 Worker 节点，请在 /ops 控制面板检查集群状态' })
           return
         }
 
-        let attempt = await proxyHttpOnce(req, res, target.endpointUrl, extraHeaders, bodyBuf, {
-          'x-dsh-gateway-node': opts.nodeId,
-          'x-dsh-routed-worker': target.nodeId,
-          ...(target.failoverFrom ? { 'x-dsh-failover-from': target.failoverFrom } : {}),
-        })
+        let attempt = await proxyHttpOnce(
+          req,
+          res,
+          target.endpointUrl,
+          extraHeaders,
+          bodyBuf,
+          {
+            'x-dsh-gateway-node': opts.nodeId,
+            'x-dsh-routed-worker': target.nodeId,
+            ...(target.failoverFrom ? { 'x-dsh-failover-from': target.failoverFrom } : {}),
+          },
+          isIdempotent,
+        )
 
-        // Automatic live failover: if the sticky Worker died mid-flight, CAS-switch to another healthy Worker!
-        if (!attempt.ok && attempt.networkError && !res.headersSent) {
+        // Safe failover retry:
+        // - Idempotent (GET/HEAD/OPTIONS): retry once on network error or upstream 502/503
+        // - Non-idempotent (POST/PUT/PATCH/DELETE): ONLY retry if body was buffered AND failed strictly pre-connect (zero bytes sent!)
+        const canRetry =
+          !attempt.ok &&
+          !attempt.payloadTooLarge &&
+          !res.headersSent &&
+          (isIdempotent ? Boolean(attempt.retryable) : bodyBuf !== null && Boolean(attempt.preConnectError))
+
+        if (canRetry) {
           const failedId = target.nodeId
           const retryTarget = await resolveWorkerForRequest(user, failedId)
           if (retryTarget && retryTarget.nodeId !== failedId) {
             totalFailovers++
-            attempt = await proxyHttpOnce(req, res, retryTarget.endpointUrl, extraHeaders, bodyBuf, {
-              'x-dsh-gateway-node': opts.nodeId,
-              'x-dsh-routed-worker': retryTarget.nodeId,
-              'x-dsh-failover-from': failedId,
-            })
+            attempt = await proxyHttpOnce(
+              req,
+              res,
+              retryTarget.endpointUrl,
+              extraHeaders,
+              bodyBuf,
+              {
+                'x-dsh-gateway-node': opts.nodeId,
+                'x-dsh-routed-worker': retryTarget.nodeId,
+                'x-dsh-failover-from': failedId,
+              },
+              isIdempotent,
+            )
           }
         }
 
@@ -410,10 +553,14 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
           }
         }
 
-        if (!attempt.ok && !res.headersSent) {
+        if (!attempt.ok && !attempt.payloadTooLarge && !res.headersSent) {
           sendJson(res, 502, { error: 'Worker 节点暂时不可达，正在自动切换健康节点，请重试' })
         }
       } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          if (!res.headersSent) sendJson(res, 413, { error: err.message })
+          return
+        }
         logWarn('gateway', 'Unhandled HTTP request error', err)
         if (!res.headersSent) {
           sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) })

@@ -8,6 +8,7 @@ import {
   buildServiceAuthHeaders,
   ClusterNodeReporter,
   getInternalSecret,
+  logWarn,
   RedisClusterBus,
   type LiveNodeHeartbeat,
 } from '@dsh-server/cluster-core'
@@ -411,7 +412,7 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
               void fetch(`${node.endpointUrl}/internal/${action}`, {
                 method: 'POST',
                 headers: buildServiceAuthHeaders(),
-              }).catch(() => {})
+              }).catch((err) => logWarn('control-plane', `Direct /internal/${action} to ${targetNodeId} failed`, err))
             }
             await store.recordAudit({
               actorUserId: admin.user.id,
@@ -559,7 +560,7 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
                 await fetch(`${sNode.endpointUrl}/internal/sandboxes/${encodeURIComponent(execId)}/kill`, {
                   method: 'POST',
                   headers: buildServiceAuthHeaders(),
-                }).catch(() => {})
+                }).catch((err) => logWarn('control-plane', `Direct sandbox kill HTTP call to ${body.sandboxNodeId} failed`, err))
               }
             }
             await store.recordAudit({

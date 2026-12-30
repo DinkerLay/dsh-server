@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url'
 import {
   ClusterNodeReporter,
   getInternalSecret,
+  logWarn,
   RedisClusterBus,
   verifyServiceAuthHeaders,
   type LiveSandboxExecRecord,
@@ -73,12 +74,14 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
 
   const recordRecent = (rec: LiveSandboxExecRecord) => {
     recent.unshift({ ...rec })
-    if (recent.length > 100) recent.length = 100
+    if (recent.length > 200) recent.length = 200
   }
 
   const syncExecToRedis = (rec: LiveSandboxExecRecord, ttlSec = 180) => {
     if (!bus) return
-    void bus.upsertSandboxExec(rec, ttlSec).catch(() => {})
+    void bus
+      .upsertSandboxExec(rec, ttlSec)
+      .catch((err) => logWarn('sandbox-runner', `upsertSandboxExec failed for ${rec.execId}`, err))
   }
 
   const drainQueue = () => {
@@ -306,7 +309,8 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
 
       // Ensure per-user workspace directory exists and strictly jail cwd inside it
       await fs.mkdir(expectedUserWs, { recursive: true, mode: 0o750 })
-      const requestedCwd = path.resolve(spec.cwd || expectedUserWs)
+      const headerCwd = typeof req.headers['x-dsh-sandbox-cwd'] === 'string' ? req.headers['x-dsh-sandbox-cwd'].trim() : ''
+      const requestedCwd = path.resolve(headerCwd || spec.cwd || expectedUserWs)
       const safeCwd =
         requestedCwd === expectedUserWs || requestedCwd.startsWith(`${expectedUserWs}${path.sep}`)
           ? requestedCwd

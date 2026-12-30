@@ -10,6 +10,7 @@ import {
   type NodeTier,
   type TenancyMode,
 } from '@dsh-server/storage-pg'
+import { logWarn } from './logger.js'
 import type { LiveNodeHeartbeat, RedisClusterBus } from './redis-bus.js'
 
 interface CpuTicks {
@@ -148,13 +149,15 @@ export class ClusterNodeReporter {
 
     const hbMs = this.opts.heartbeatIntervalMs ?? 5_000
     this.hbTimer = setInterval(() => {
-      void this.pushHeartbeat().catch(() => {})
+      void this.pushHeartbeat().catch((err) => logWarn('telemetry', `pushHeartbeat failed on ${this.opts.nodeId}`, err))
     }, hbMs)
     this.hbTimer.unref()
 
     const metMs = this.opts.metricsIntervalMs ?? 30_000
     this.metricsTimer = setInterval(() => {
-      void this.sampleAndPersistMetrics().catch(() => {})
+      void this.sampleAndPersistMetrics().catch((err) =>
+        logWarn('telemetry', `sampleAndPersistMetrics failed on ${this.opts.nodeId}`, err),
+      )
     }, metMs)
     this.metricsTimer.unref()
   }
@@ -167,10 +170,14 @@ export class ClusterNodeReporter {
     this.hist.disable()
 
     if (this.opts.bus) {
-      await this.opts.bus.removeNode(this.opts.nodeId).catch(() => {})
+      await this.opts.bus
+        .removeNode(this.opts.nodeId)
+        .catch((err) => logWarn('telemetry', `removeNode failed on stop for ${this.opts.nodeId}`, err))
     }
     if (this.clusterRepo) {
-      await this.clusterRepo.setNodeStatus(this.opts.nodeId, 'offline').catch(() => {})
+      await this.clusterRepo
+        .setNodeStatus(this.opts.nodeId, 'offline')
+        .catch((err) => logWarn('telemetry', `setNodeStatus(offline) failed on stop for ${this.opts.nodeId}`, err))
     }
   }
 

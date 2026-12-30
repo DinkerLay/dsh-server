@@ -584,12 +584,13 @@ export class UserHostManager {
       // 4. Seam 3: Tenant-bound PostgreSQL / S3 Attachments (`attachments-pg` replacing `attachment-local`)
       new TenantPgAttachmentStore(hostCtx, this.opts.attachmentRepo, user.id)
 
-      // 5. Seam 4: Tenant-bound Remote Sandbox Pool driver (`ctx.sandbox` -> `sandbox-runner` container)
+      // 5. Seam 4: Tenant-bound Remote Sandbox Pool driver (`ctx.sandbox` -> dynamic Redis `sandbox-1..N` + native C proxy)
       new TenantRemoteSandboxProvider(hostCtx, {
         userId: user.id,
         username: user.username,
         workspaceRoot,
         allowNetwork: quota.allowSandboxNetwork,
+        bus: this.opts.bus,
         sandboxPoolUrl: this.opts.sandboxPoolUrl,
       })
 

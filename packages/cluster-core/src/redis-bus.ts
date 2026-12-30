@@ -1,5 +1,6 @@
 import { Redis } from 'ioredis'
 import type { ClusterNodeRole, ClusterNodeStatus, NodeTier, TenancyMode } from '@dsh-server/storage-pg'
+import { logWarn } from './logger.js'
 
 export interface LiveNodeHeartbeat {
   nodeId: string
@@ -394,22 +395,26 @@ export class RedisClusterBus {
         enableReadyCheck: true,
         retryStrategy: (times) => Math.min(times * 200, 3000),
       })
-      this.sub.on('error', () => {})
+      this.sub.on('error', (err) => {
+        if (!this.closed) logWarn('redis-bus', 'Pub/Sub connection error', err)
+      })
       this.sub.on('message', (_ch, msg) => {
         try {
           const parsed = JSON.parse(msg) as ClusterControlEvent
           for (const h of this.handlers) {
             try {
               h(parsed)
-            } catch {
-              // isolate subscriber errors
+            } catch (err) {
+              logWarn('redis-bus', `Control event handler threw for type=${parsed.type}`, err)
             }
           }
-        } catch {
-          // ignore malformed event
+        } catch (err) {
+          logWarn('redis-bus', 'Received malformed control event payload', err)
         }
       })
-      void this.sub.subscribe(CONTROL_CHANNEL)
+      void this.sub.subscribe(CONTROL_CHANNEL).catch((err) => {
+        if (!this.closed) logWarn('redis-bus', `Failed subscribing to ${CONTROL_CHANNEL}`, err)
+      })
     }
     return () => {
       this.handlers.delete(handler)
