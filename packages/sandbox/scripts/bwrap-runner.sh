@@ -135,6 +135,7 @@ run_bwrap() {
   M1="/tmp"
   M2=""
   M3=""
+  M4=""
   if [ -d "$DSH_HOME_CANON" ] && [ "$DSH_HOME_CANON" != "/tmp" ]; then
     M2="$DSH_HOME_CANON"
   fi
@@ -152,6 +153,35 @@ run_bwrap() {
     _tmp="$M2"
     M2="$M3"
     M3="$_tmp"
+  fi
+
+  # Mask server application directory (e.g. /app in Docker or DSH_SERVER_APP_DIR) so user sandboxes
+  # cannot inspect server source code, configs, or /app/node_modules — unless DSH_HOME/USERS_ROOT lives inside it.
+  APP_CANDIDATE="${DSH_SERVER_APP_DIR:-}"
+  if [ -z "$APP_CANDIDATE" ] && [ -d "/app" ]; then
+    APP_CANDIDATE="/app"
+  fi
+  if [ -n "$APP_CANDIDATE" ] && [ -d "$APP_CANDIDATE" ]; then
+    APP_CANON="$(realpath -m -- "$APP_CANDIDATE")"
+    case "$APP_CANON" in
+      /|/usr|/usr/*|/bin|/lib|/lib64|/etc|/opt|/tmp|/var)
+        ;;
+      *)
+        case "$USERS_ROOT" in
+          "$APP_CANON"|"$APP_CANON"/*) ;;
+          *)
+            case "$DSH_HOME_CANON" in
+              "$APP_CANON"|"$APP_CANON"/*) ;;
+              *)
+                if [ "$APP_CANON" != "$M2" ] && [ "$APP_CANON" != "$M3" ]; then
+                  M4="$APP_CANON"
+                fi
+                ;;
+            esac
+            ;;
+        esac
+        ;;
+    esac
   fi
 
   # Prepend prlimit if available
@@ -184,6 +214,7 @@ run_bwrap() {
   fi
 
   # Mask sensitive host directories (deepest prepended first -> shallowest ends up first!)
+  if [ -n "$M4" ]; then set -- --tmpfs "$M4" "$@"; fi
   if [ -n "$M3" ]; then set -- --tmpfs "$M3" "$@"; fi
   if [ -n "$M2" ]; then set -- --tmpfs "$M2" "$@"; fi
   set -- --tmpfs "$M1" "$@"

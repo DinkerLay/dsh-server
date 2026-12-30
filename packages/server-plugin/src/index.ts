@@ -60,6 +60,7 @@ import {
 } from './rbac.js'
 import { installSsrfGuard } from './ssrf-guard.js'
 import { installStreamIsolationGuard } from './stream-guard.js'
+import { parseMetricsRange, ServerMetricsCollector } from './system-metrics.js'
 import { calculateDirectorySizeBytes } from './strict-fs-plugin.js'
 import {
   buildUserClientPluginBootId,
@@ -576,11 +577,22 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
 
   // Install P0 runtime guards on official DSH 0.4.0 seams:
   // 1) Runtime BYOK API key injection + real token accounting (`ctx.credentials` + `llm/stream`)
-  // 2) Dispatch-seam WebSocket stream & `$events` per-user isolation (`typertGateway`)
+  // 2) Dispatch-seam WebSocket stream & `$events` per-user isolation + live WS session tracking (`typertGateway`)
   // 3) Dual-layer `web_fetch` SSRF protection (`tools/pre-execute` + `ctx.web.fetch`)
   installLlmByokBridge(ctx, store, quota)
-  installStreamIsolationGuard(ctx, store, authByPeerId)
+  installStreamIsolationGuard(ctx, store, authByPeerId, quota)
   installSsrfGuard(ctx)
+
+  const metricsCollector = new ServerMetricsCollector(pool, quota, sandboxQueue, {
+    dshHome,
+    usersRoot,
+    sampleIntervalMs: Number(process.env.DSH_METRICS_SAMPLE_MS ?? 30_000),
+    retentionDays: Number(process.env.DSH_METRICS_RETENTION_DAYS ?? 7),
+  })
+  metricsCollector.start()
+
+  // Deduplicate high-frequency identical `rbac.denied` audit writes (max 1 per user+endpoint per 60s)
+  const recentDeniedAudit = new Map<string, number>()
 
   const evictTokenPeer = (token: string): void => {
     const entry = peerByToken.get(token)
@@ -1789,6 +1801,19 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
           return
         }
 
+        if (sub === 'metrics' && method === 'GET') {
+          const range = parseMetricsRange(url.searchParams.get('range'))
+          const report = await metricsCollector.getReport(range)
+          sendJson(res, 200, report)
+          return
+        }
+
+        if (sub === 'metrics/sample' && method === 'POST') {
+          const point = await metricsCollector.sampleAndPersist()
+          sendJson(res, 200, { ok: true, sample: point })
+          return
+        }
+
         const termMatch = /^sessions\/([^/]+)\/terminate$/.exec(sub)
         if (termMatch && method === 'POST') {
           const sessionId = decodeURIComponent(termMatch[1]!)
@@ -2362,13 +2387,23 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
     const endpoint = normalizeEndpointMethod(pathname)
 
     const denyBridge = (reason: string, rpcId?: unknown, status = 403): void => {
-      void store.recordAudit({
-        actorUserId: user.id,
-        action: 'rbac.denied',
-        targetType: 'rpc',
-        targetId: endpoint,
-        details: { reason },
-      })
+      const dedupKey = `${user.id}:${endpoint}`
+      const nowMs = Date.now()
+      const lastLogged = recentDeniedAudit.get(dedupKey) ?? 0
+      if (nowMs - lastLogged >= 60_000) {
+        recentDeniedAudit.set(dedupKey, nowMs)
+        if (recentDeniedAudit.size > 1024) {
+          const oldest = recentDeniedAudit.keys().next().value
+          if (oldest) recentDeniedAudit.delete(oldest)
+        }
+        void store.recordAudit({
+          actorUserId: user.id,
+          action: 'rbac.denied',
+          targetType: 'rpc',
+          targetId: endpoint,
+          details: { reason },
+        })
+      }
       if (quietDenials && rpcId !== undefined) {
         sendJson(res, 200, {
           type: 'server-response',
@@ -2724,6 +2759,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
   })
 
   ctx.effect(() => () => {
+    metricsCollector.stop()
     clearAllPeers()
     void pool.end()
   })
@@ -2752,6 +2788,14 @@ export {
   type UserBootComposeResult,
 } from './ui-role-gate.js'
 export { filterStreamFrameForUser, installStreamIsolationGuard } from './stream-guard.js'
+export {
+  ServerMetricsCollector,
+  parseMetricsRange,
+  type MetricsTimeRange,
+  type ServerMetricsPoint,
+  type ServerMetricsReport,
+  type TelemetryAlert,
+} from './system-metrics.js'
 export {
   installLlmByokBridge,
   normalizeProviderFromHint,

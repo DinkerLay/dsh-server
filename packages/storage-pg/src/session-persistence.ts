@@ -165,10 +165,9 @@ export class PgSessionLogStore {
       this.pendingBuffers.set(sessionId, buf)
     }
     for (const ev of events) buf.push(ev)
-    // Auto-flush if buffer grows large to bound memory under stress
-    if (buf.length >= 64) {
-      await this.flushSession(sessionId)
-    }
+    // DSH's SessionHandle.append() contract requires durability per batch so container
+    // restarts never lose recent messages and RAM buffers never accumulate unboundedly.
+    await this.flushSession(sessionId)
   }
 
   async flushSession(sessionId: string): Promise<void> {
@@ -189,7 +188,8 @@ export class PgSessionLogStore {
         seqs.push(ev.seq)
         types.push(String(ev.type ?? 'unknown'))
         timestamps.push(typeof ev.timestamp === 'number' ? ev.timestamp : now)
-        payloads.push(JSON.stringify(ev))
+        // PostgreSQL jsonb rejects \u0000 NUL code points that can appear in raw tool output
+        payloads.push(JSON.stringify(ev).replace(/\\u0000/g, ''))
       }
       const lastSeq = batch[batch.length - 1]!.seq
       try {

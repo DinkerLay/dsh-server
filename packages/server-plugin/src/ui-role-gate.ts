@@ -23,6 +23,8 @@ export const ALWAYS_REMOVED_CLIENT_PLUGINS = new Set<string>([
   '@deepseek-ai/dsh-client-ui-settings-account',
   '@deepseek-ai/dsh-client-ui-account-notifications',
   '@deepseek-ai/dsh-client-ui-settings-models',
+  '@deepseek-ai/dsh-client-ui-creation-recommendations',
+  '@deepseek-ai/dsh-client-ui-plugin-recommendations',
 ])
 
 export const ADMIN_ONLY_CLIENT_PLUGINS = new Set<string>([

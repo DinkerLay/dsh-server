@@ -1,5 +1,6 @@
 import path from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
+import type { QuotaConcurrencyManager } from '@dsh-server/quota'
 import type { DshServerStore, VerifiedAuthSession } from '@dsh-server/storage-pg'
 import {
   evaluateMethodPolicy,
@@ -441,6 +442,7 @@ export function installStreamIsolationGuard(
   ctx: Context,
   store: DshServerStore,
   authByPeerId: ReadonlyMap<string, VerifiedAuthSession>,
+  quotaManager?: QuotaConcurrencyManager,
 ): void {
   const injectFn = (ctx as unknown as { inject?: (deps: string[], cb: (c: Context) => void) => void }).inject
   if (typeof injectFn !== 'function') return
@@ -546,15 +548,18 @@ export function installStreamIsolationGuard(
       }
     }
 
-    // Propagate user AsyncLocalStorage context into every RPC dispatch (including `$events/result`)
+    // Propagate user AsyncLocalStorage context into every RPC dispatch (including `$events/result`),
+    // enforce RBAC + ownership on WS RPCs, and track live active session slots in QuotaConcurrencyManager.
     if (origDispatchRpc) {
       gw.dispatchRpc = async (endpoint, payload, signal, peer) => {
         const auth = authByPeerId.get(peer.id)
         if (!auth) {
           return { ok: false, error: { code: 'unauthenticated', message: 'Authentication required', details: {} } }
         }
+        const normalized = normalizeEndpointMethod(endpoint)
+        const ids = extractResourceIds(payload)
+
         if (auth.user.role !== 'admin' && endpoint !== REMOTE_EVENT_RESULT_ENDPOINT) {
-          const normalized = normalizeEndpointMethod(endpoint)
           const policy = evaluateMethodPolicy(auth.user, auth.quota, normalized, payload)
           if (!policy.allowed) {
             return {
@@ -562,7 +567,47 @@ export function installStreamIsolationGuard(
               error: { code: 'forbidden', message: policy.reason ?? 'Forbidden', details: {} },
             }
           }
+          if (SESSION_SCOPED_METHODS.has(normalized)) {
+            for (const sid of ids.sessionIds) {
+              if (!(await store.isResourceOwner('session', sid, auth.user.id))) {
+                return {
+                  ok: false,
+                  error: { code: 'forbidden', message: `Session "${sid}" is owned by another user`, details: {} },
+                }
+              }
+            }
+          }
+          if (WORKSPACE_SCOPED_METHODS.has(normalized)) {
+            for (const wid of ids.workspaceIds) {
+              if (!(await store.isResourceOwner('workspace', wid, auth.user.id))) {
+                return {
+                  ok: false,
+                  error: { code: 'forbidden', message: `Workspace "${wid}" is owned by another user`, details: {} },
+                }
+              }
+            }
+          }
         }
+
+        if (quotaManager && normalized === 'session.prompt' && ids.sessionIds[0]) {
+          const admitted = await quotaManager.admitRootSession(auth.user, auth.quota, ids.sessionIds[0])
+          if (!admitted.allowed) {
+            return {
+              ok: false,
+              error: {
+                code: admitted.code ?? 'quota_exceeded',
+                message: admitted.message ?? 'Active session quota reached',
+                details: {},
+              },
+            }
+          }
+          void store.recordUsage({ userId: auth.user.id, sessionId: ids.sessionIds[0], action: 'prompt' })
+          quotaManager.bumpCachedUsage(auth.user.id, 1, 0)
+        }
+        if (quotaManager && normalized === 'session.cancel' && ids.sessionIds[0]) {
+          quotaManager.releaseRootSession(auth.user.id, ids.sessionIds[0])
+        }
+
         return runWithUserContext({ user: auth.user, quota: auth.quota }, () =>
           origDispatchRpc(endpoint, payload, signal, peer),
         )

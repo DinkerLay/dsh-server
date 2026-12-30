@@ -83,7 +83,7 @@
 - id: sandbox
   name: '@deepseek-ai/dsh-sandbox-local'
   config:
-    runnerCommand: !!js "process.env.DSH_SANDBOX_RUNNER ? (process.env.DSH_SANDBOX_RUNNER.endsWith('.js') ? ['/usr/bin/env', 'DSH_HOME=' + (process.env.DSH_HOME || ''), 'DSH_USERS_ROOT=' + (process.env.DSH_USERS_ROOT || ''), 'DSH_SANDBOX_ALLOW_NETWORK=' + (process.env.DSH_SANDBOX_ALLOW_NETWORK || 'false'), process.execPath, process.env.DSH_SANDBOX_RUNNER] : ['/usr/bin/env', 'DSH_HOME=' + (process.env.DSH_HOME || ''), 'DSH_USERS_ROOT=' + (process.env.DSH_USERS_ROOT || ''), 'DSH_SANDBOX_ALLOW_NETWORK=' + (process.env.DSH_SANDBOX_ALLOW_NETWORK || 'false'), process.env.DSH_SANDBOX_RUNNER]) : []"
+    runnerCommand: !!js "process.env.DSH_SANDBOX_RUNNER ? (process.env.DSH_SANDBOX_RUNNER.endsWith('.js') ? ['/usr/bin/env', 'DSH_HOME=' + (process.env.DSH_HOME || ''), 'DSH_USERS_ROOT=' + (process.env.DSH_USERS_ROOT || ''), 'DSH_SERVER_APP_DIR=' + (process.env.DSH_SERVER_APP_DIR || ''), 'DSH_SANDBOX_ALLOW_NETWORK=' + (process.env.DSH_SANDBOX_ALLOW_NETWORK || 'false'), process.execPath, process.env.DSH_SANDBOX_RUNNER] : ['/usr/bin/env', 'DSH_HOME=' + (process.env.DSH_HOME || ''), 'DSH_USERS_ROOT=' + (process.env.DSH_USERS_ROOT || ''), 'DSH_SERVER_APP_DIR=' + (process.env.DSH_SERVER_APP_DIR || ''), 'DSH_SANDBOX_ALLOW_NETWORK=' + (process.env.DSH_SANDBOX_ALLOW_NETWORK || 'false'), process.env.DSH_SANDBOX_RUNNER]) : []"
     runnerFailureSignatures:
       - 'bwrap: '
       - 'dsh-sandbox: '

@@ -141,6 +141,7 @@ export async function launchDshServer(options: LaunchOptions = {}): Promise<Chil
     DATABASE_URL: databaseUrl,
     DSH_HOME: dshHome,
     DSH_USERS_ROOT: usersRoot,
+    DSH_SERVER_APP_DIR: repoRoot,
     DSH_SANDBOX_RUNNER: runnerPath,
     NODE_OPTIONS: process.env.NODE_OPTIONS || '--max-old-space-size=4096',
   }

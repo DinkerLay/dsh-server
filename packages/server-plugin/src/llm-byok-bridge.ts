@@ -261,6 +261,7 @@ interface CredentialServiceLike {
 
 interface LlmServiceLike {
   listProviders?: () => Array<{ id: string; name: string }>
+  listConfigurableProviders?: () => unknown[]
   listModels?: (providerId: string) => Promise<CatalogModelLike[]>
 }
 
@@ -497,6 +498,18 @@ export function installLlmByokBridge(
     if (!llm || typeof llm.listModels !== 'function') return
 
     const origListModels = llm.listModels.bind(llm)
+    const origListConfigurable = llm.listConfigurableProviders?.bind(llm)
+
+    if (origListConfigurable) {
+      llm.listConfigurableProviders = () => {
+        const reqCtx = getCurrentUserContext()
+        if (reqCtx && reqCtx.user.role !== 'admin') {
+          return []
+        }
+        return origListConfigurable()
+      }
+    }
+
     llm.listModels = async (providerId: string) => {
       const reqCtx = getCurrentUserContext()
       if (!reqCtx) return origListModels(providerId)
@@ -524,6 +537,7 @@ export function installLlmByokBridge(
 
     llmCtx.effect(() => () => {
       llm.listModels = origListModels
+      if (origListConfigurable) llm.listConfigurableProviders = origListConfigurable
     })
   }
 

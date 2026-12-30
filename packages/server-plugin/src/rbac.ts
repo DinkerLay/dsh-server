@@ -108,6 +108,7 @@ export const USER_ALLOWED_METHODS = new Set<string>([
   // Read-only catalogs & session helpers
   'models.catalog',
   'llm.listProviders',
+  'llm.listConfigurableProviders',
   'llm.discoverModels',
   'agentPresets.list',
   'agentPresets.read',

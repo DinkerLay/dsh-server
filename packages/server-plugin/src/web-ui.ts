@@ -431,6 +431,25 @@ export function renderAdminPage(): string {
     .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
     .form-grid label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px; }
     code { background: #0d1320; padding: 2px 6px; border-radius: 5px; font-size: 12px; border: 1px solid var(--border); }
+    .mon-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .mon-card { background: #0d1320; border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+    .mon-card .k { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
+    .mon-card .v { font-size: 22px; font-weight: 700; margin-top: 6px; }
+    .mon-card .s { font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.5; }
+    .bar-bg { height: 7px; border-radius: 999px; background: #162033; overflow: hidden; margin-top: 8px; }
+    .bar-fill { height: 100%; background: var(--primary); transition: width .25s ease; }
+    .bar-fill.warn { background: var(--warn); }
+    .bar-fill.danger { background: var(--danger); }
+    .chart-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 14px; margin-bottom: 18px; }
+    .chart-box { background: #0d1320; border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+    .chart-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+    .chart-head h3 { margin: 0; font-size: 14px; font-weight: 600; }
+    .chart-meta { font-size: 11.5px; color: var(--muted); display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .legend-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+    .alert-ok { background: rgba(34,197,94,.12); border: 1px solid rgba(34,197,94,.3); color: #86efac; padding: 10px 14px; border-radius: 10px; font-size: 13px; margin-bottom: 14px; }
+    .alert-warn { background: rgba(245,158,11,.14); border: 1px solid rgba(245,158,11,.35); color: #fde68a; padding: 10px 14px; border-radius: 10px; font-size: 13px; margin-bottom: 10px; }
+    .alert-crit { background: rgba(239,68,68,.16); border: 1px solid rgba(239,68,68,.4); color: #fca5a5; padding: 10px 14px; border-radius: 10px; font-size: 13px; margin-bottom: 10px; }
+    .range-btn.active { background: var(--primary); color: #fff; border-color: var(--primary); }
   </style>
 </head>
 <body>
@@ -451,6 +470,7 @@ export function renderAdminPage(): string {
 
     <div class="tabs">
       <button class="tab-btn active" data-tab="users">用户与配额</button>
+      <button class="tab-btn" data-tab="monitor">服务器监控</button>
       <button class="tab-btn" data-tab="live">实时活跃会话与沙箱</button>
       <button class="tab-btn" data-tab="keys">平台模型与密钥</button>
       <button class="tab-btn" data-tab="invites">邀请码管理</button>
@@ -477,6 +497,63 @@ export function renderAdminPage(): string {
             </tr>
           </thead>
           <tbody id="tb-users"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card section hide" id="tab-monitor">
+      <div class="section-head">
+        <div>
+          <h2>服务器硬件与工程运行监控（仅管理员可见 · 7 天 PostgreSQL 时序留存）</h2>
+          <div id="mon-host-meta" style="font-size:12px;color:var(--muted);margin-top:4px">加载主机信息...</div>
+        </div>
+        <div class="inline-form">
+          <button class="btn btn-sm range-btn" data-range="1h">1 小时</button>
+          <button class="btn btn-sm range-btn active" data-range="6h">6 小时</button>
+          <button class="btn btn-sm range-btn" data-range="24h">24 小时</button>
+          <button class="btn btn-sm range-btn" data-range="7d">7 天</button>
+          <button class="btn btn-sm" id="btn-sample-now">立即采样</button>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);cursor:pointer">
+            <input type="checkbox" id="chk-mon-auto" checked /> 15s 自动刷新
+          </label>
+        </div>
+      </div>
+
+      <div id="mon-alerts"></div>
+      <div class="mon-grid" id="mon-kpis"></div>
+
+      <div class="chart-grid">
+        <div class="chart-box">
+          <div class="chart-head">
+            <h3>历史 CPU 利用率 (%) 与 1m 负载</h3>
+            <div class="chart-meta" id="chart-cpu-meta"></div>
+          </div>
+          <div id="chart-cpu"></div>
+        </div>
+
+        <div class="chart-box">
+          <div class="chart-head">
+            <h3>历史内存占用（整机 % 与 Node.js RSS MB）</h3>
+            <div class="chart-meta" id="chart-mem-meta"></div>
+          </div>
+          <div id="chart-mem"></div>
+        </div>
+
+        <div class="chart-box">
+          <div class="chart-head">
+            <h3>Event Loop 延迟 p99 (ms) 与活跃并发（Agent / WS）</h3>
+            <div class="chart-meta" id="chart-loop-meta"></div>
+          </div>
+          <div id="chart-loop"></div>
+        </div>
+      </div>
+
+      <div style="overflow-x:auto">
+        <table>
+          <thead>
+            <tr><th>PostgreSQL / 工程状态项</th><th>当前数值</th><th>说明</th></tr>
+          </thead>
+          <tbody id="tb-mon-tables"></tbody>
         </table>
       </div>
     </section>
@@ -606,12 +683,18 @@ export function renderAdminPage(): string {
   </div>
 
   <script>
-    const tabs = ['users', 'live', 'keys', 'invites', 'limits', 'audit'];
+    const tabs = ['users', 'monitor', 'live', 'keys', 'invites', 'limits', 'audit'];
+    let activeTab = 'users';
+    let monitorRange = '6h';
     document.querySelectorAll('.tab-btn').forEach(btn => {
       btn.onclick = () => {
         const target = btn.dataset.tab;
+        activeTab = target;
         document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b === btn));
         tabs.forEach(t => document.getElementById('tab-' + t).classList.toggle('hide', t !== target));
+        if (target === 'monitor') {
+          loadMonitor().catch(err => console.error('loadMonitor failed', err));
+        }
       };
     });
 
@@ -954,7 +1037,230 @@ export function renderAdminPage(): string {
       await refreshAll();
     };
 
-    document.getElementById('btn-refresh').onclick = () => refreshAll();
+    function fmtUptime(sec) {
+      sec = Math.max(0, Math.floor(Number(sec || 0)));
+      const d = Math.floor(sec / 86400);
+      const h = Math.floor((sec % 86400) / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      return (d > 0 ? d + '天 ' : '') + h + '小时 ' + m + '分';
+    }
+
+    function fmtAxisTime(iso, range) {
+      const dt = new Date(iso);
+      const hh = String(dt.getHours()).padStart(2, '0');
+      const mm = String(dt.getMinutes()).padStart(2, '0');
+      if (range === '7d') {
+        return String(dt.getMonth() + 1).padStart(2, '0') + '-' + String(dt.getDate()).padStart(2, '0') + ' ' + hh + ':' + mm;
+      }
+      return hh + ':' + mm;
+    }
+
+    function barClass(pct) {
+      if (pct >= 85) return 'bar-fill danger';
+      if (pct >= 70) return 'bar-fill warn';
+      return 'bar-fill';
+    }
+
+    function renderSvgChart(containerId, points, seriesList, opts) {
+      const el = document.getElementById(containerId);
+      if (!el) return;
+      if (!points || points.length === 0) {
+        el.innerHTML = '<div style="color:var(--muted);font-size:12px;padding:30px 0;text-align:center">暂无历史采样点</div>';
+        return;
+      }
+      const W = 520;
+      const H = 175;
+      const padL = 42;
+      const padR = 12;
+      const padT = 12;
+      const padB = 26;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+      const unit = (opts && opts.unit) || '';
+      const fixedMax = opts && opts.maxY ? opts.maxY : null;
+      let maxVal = fixedMax || 1;
+      if (!fixedMax) {
+        for (const s of seriesList) {
+          for (const p of points) {
+            const v = Number(s.get(p) || 0);
+            if (v > maxVal) maxVal = v;
+          }
+        }
+        maxVal = maxVal <= 1 ? 1 : Math.ceil(maxVal * 1.15);
+      }
+
+      const xOf = (idx) => points.length <= 1 ? padL + plotW / 2 : padL + (idx / (points.length - 1)) * plotW;
+      const yOf = (val) => {
+        const clamped = Math.max(0, Math.min(maxVal, Number(val || 0)));
+        return padT + plotH - (clamped / maxVal) * plotH;
+      };
+
+      const gridLines = [0, 0.25, 0.5, 0.75, 1].map(frac => {
+        const y = (padT + plotH * (1 - frac)).toFixed(1);
+        const label = Math.round(maxVal * frac * 10) / 10;
+        return '<line x1="' + padL + '" y1="' + y + '" x2="' + (W - padR) + '" y2="' + y + '" stroke="rgba(148,163,184,.14)" stroke-dasharray="3,3" />' +
+          '<text x="' + (padL - 6) + '" y="' + (Number(y) + 3.5).toFixed(1) + '" text-anchor="end" fill="#64748b" font-size="10">' + label + unit + '</text>';
+      }).join('');
+
+      const xTicks = [];
+      if (points.length === 1) {
+        xTicks.push({ idx: 0, x: padL + plotW / 2 });
+      } else {
+        const tickIdx = [0, Math.floor((points.length - 1) / 2), points.length - 1];
+        for (const i of tickIdx) xTicks.push({ idx: i, x: xOf(i) });
+      }
+      const xAxisHtml = xTicks.map(t =>
+        '<text x="' + t.x.toFixed(1) + '" y="' + (H - 6) + '" text-anchor="' + (t.idx === 0 ? 'start' : t.idx === points.length - 1 ? 'end' : 'middle') + '" fill="#64748b" font-size="10">' + esc(fmtAxisTime(points[t.idx].sampledAt, monitorRange)) + '</text>'
+      ).join('');
+
+      const seriesSvg = seriesList.map((s, si) => {
+        const coords = points.map((p, idx) => [xOf(idx), yOf(s.get(p))]);
+        if (coords.length === 1) {
+          const c = coords[0];
+          return '<circle cx="' + c[0].toFixed(1) + '" cy="' + c[1].toFixed(1) + '" r="4" fill="' + s.color + '" />';
+        }
+        const pathD = coords.map((c, idx) => (idx === 0 ? 'M' : 'L') + c[0].toFixed(1) + ',' + c[1].toFixed(1)).join(' ');
+        const areaD = pathD + ' L' + coords[coords.length - 1][0].toFixed(1) + ',' + (padT + plotH).toFixed(1) + ' L' + coords[0][0].toFixed(1) + ',' + (padT + plotH).toFixed(1) + ' Z';
+        const last = coords[coords.length - 1];
+        const fill = si === 0 ? '<path d="' + areaD + '" fill="' + s.color + '" fill-opacity="0.14" />' : '';
+        return fill +
+          '<path d="' + pathD + '" fill="none" stroke="' + s.color + '" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />' +
+          '<circle cx="' + last[0].toFixed(1) + '" cy="' + last[1].toFixed(1) + '" r="3.2" fill="' + s.color + '" />';
+      }).join('');
+
+      el.innerHTML = '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;display:block">' +
+        gridLines + seriesSvg + xAxisHtml + '</svg>';
+    }
+
+    async function loadMonitor() {
+      const m = await api('/api/dsh-server/admin/metrics?range=' + encodeURIComponent(monitorRange));
+      const h = m.host;
+      const c = m.current;
+      const s = m.summary;
+      const tb = m.tables;
+
+      document.getElementById('mon-host-meta').innerHTML =
+        '主机 <code>' + esc(h.hostname) + '</code> · ' + esc(h.cpuCores) + ' vCPU (' + esc(h.cpuModel) + ') · ' +
+        esc(h.platform) + ' · Node <code>' + esc(h.nodeVersion) + '</code> · 系统运行 ' + esc(fmtUptime(h.hostUptimeSec)) +
+        ' · 进程运行 ' + esc(fmtUptime(h.processUptimeSec)) + ' · 样本数 <code>' + s.sampleCount + '</code>';
+
+      const alerts = m.alerts || [];
+      document.getElementById('mon-alerts').innerHTML = alerts.length === 0
+        ? '<div class="alert-ok">✓ 硬件与工程状态健康：CPU、内存、磁盘、Event Loop 延迟与审计写入速率均处于安全水位。</div>'
+        : alerts.map(a =>
+            '<div class="' + (a.severity === 'critical' ? 'alert-crit' : 'alert-warn') + '"><b>' +
+              (a.severity === 'critical' ? '🚨 ' : '⚠ ') + esc(a.title) + '</b> — ' + esc(a.detail) +
+            '</div>'
+          ).join('');
+
+      document.getElementById('mon-kpis').innerHTML = [
+        {
+          k: 'CPU 利用率 (' + h.cpuCores + ' vCPU)',
+          tag: '均 ' + s.cpuAvg + '% · 峰 ' + s.cpuPeak + '%',
+          v: c.hostCpuPct + '%',
+          pct: c.hostCpuPct,
+          s: 'Load Avg (1/5/15m): <code>' + c.load1m + ' / ' + c.load5m + ' / ' + c.load15m + '</code>',
+        },
+        {
+          k: '整机内存 & Node 进程',
+          tag: '峰 ' + s.memPeakPct + '% · RSS峰 ' + s.rssPeakMb + 'MB',
+          v: c.memPct + '%',
+          pct: c.memPct,
+          s: '整机 ' + c.memUsedMb + ' / ' + c.memTotalMb + ' MB（可用 ' + c.memAvailableMb + ' MB）<br/>Node RSS <code>' + c.nodeRssMb + ' MB</code> · Heap <code>' + c.nodeHeapUsedMb + '/' + c.nodeHeapTotalMb + ' MB</code>' + (c.swapUsedMb > 0 ? ' · Swap ' + c.swapUsedMb + ' MB' : ''),
+        },
+        {
+          k: '磁盘空间 (' + esc(h.dshHome) + ')',
+          tag: '剩 ' + c.diskAvailGb + ' GB',
+          v: c.diskPct + '%',
+          pct: c.diskPct,
+          s: '已用 <code>' + c.diskUsedGb + ' GB</code> / 总容量 <code>' + c.diskTotalGb + ' GB</code>',
+        },
+        {
+          k: 'Event Loop & PostgreSQL',
+          tag: 'Loop峰 ' + s.loopP99PeakMs + 'ms',
+          v: 'p99 ' + c.eventLoopP99Ms + 'ms',
+          pct: Math.min(100, (c.eventLoopP99Ms / 200) * 100),
+          s: 'Event Loop p50 <code>' + c.eventLoopP50Ms + 'ms</code> · PG 连接 <code>' + c.pgActiveConns + '/' + c.pgTotalConns + '</code> · DB <code>' + c.pgDbSizeMb + ' MB</code>',
+        },
+      ].map(card =>
+        '<div class="mon-card">' +
+          '<div class="k"><span>' + card.k + '</span><span style="font-size:11px">' + esc(card.tag) + '</span></div>' +
+          '<div class="v">' + esc(card.v) + '</div>' +
+          '<div class="bar-bg"><div class="' + barClass(card.pct) + '" style="width:' + Math.min(100, Math.max(0, card.pct)) + '%"></div></div>' +
+          '<div class="s">' + card.s + '</div>' +
+        '</div>'
+      ).join('');
+
+      const hist = m.history || [];
+      document.getElementById('chart-cpu-meta').innerHTML =
+        '<span><span class="legend-dot" style="background:#4f8cff"></span>CPU % (峰 ' + s.cpuPeak + '%)</span>' +
+        '<span><span class="legend-dot" style="background:#f59e0b"></span>Load 1m × ' + Math.round(100 / Math.max(1, h.cpuCores)) + '%</span>';
+      renderSvgChart('chart-cpu', hist, [
+        { color: '#4f8cff', get: p => p.hostCpuPct },
+        { color: '#f59e0b', get: p => Math.min(100, (p.load1m / Math.max(1, h.cpuCores)) * 100) },
+      ], { maxY: 100, unit: '%' });
+
+      document.getElementById('chart-mem-meta').innerHTML =
+        '<span><span class="legend-dot" style="background:#22c55e"></span>整机内存 % (峰 ' + s.memPeakPct + '%)</span>' +
+        '<span><span class="legend-dot" style="background:#a78bfa"></span>Node RSS / 整机 % (峰 ' + s.rssPeakMb + 'MB)</span>';
+      renderSvgChart('chart-mem', hist, [
+        { color: '#22c55e', get: p => p.memPct },
+        { color: '#a78bfa', get: p => p.memTotalMb > 0 ? Math.min(100, (p.nodeRssMb / p.memTotalMb) * 100) : 0 },
+      ], { maxY: 100, unit: '%' });
+
+      document.getElementById('chart-loop-meta').innerHTML =
+        '<span><span class="legend-dot" style="background:#f97316"></span>Event Loop p99 ms (峰 ' + s.loopP99PeakMs + 'ms)</span>' +
+        '<span><span class="legend-dot" style="background:#38bdf8"></span>活跃 WS (峰 ' + s.wsPeak + ')</span>' +
+        '<span><span class="legend-dot" style="background:#ec4899"></span>活跃 Agent (峰 ' + s.agentsPeak + ')</span>';
+      renderSvgChart('chart-loop', hist, [
+        { color: '#f97316', get: p => p.eventLoopP99Ms },
+        { color: '#38bdf8', get: p => p.activeWs },
+        { color: '#ec4899', get: p => p.activeAgents },
+      ], { unit: '' });
+
+      document.getElementById('tb-mon-tables').innerHTML = [
+        ['PostgreSQL 数据库体积', c.pgDbSizeMb + ' MB', '活跃查询连接 ' + c.pgActiveConns + ' / 总连接 ' + c.pgTotalConns],
+        ['会话持久化 (session_meta / session_events)', tb.sessions + ' 会话 · ' + tb.sessionEvents + ' 事件', '每批事件实时落盘，容器重启零丢数据'],
+        ['用户与模型密钥 (users / provider_keys)', tb.users + ' 用户 · ' + tb.providerKeys + ' 密钥', 'AES-256-GCM 独立加密存储'],
+        ['用量计费流水 (usage_logs)', tb.usageLogs + ' 条', 'LLM 流式回调实时写入真实 Token 消耗'],
+        ['审计日志 (audit_logs)', tb.auditLogs + ' 条（近 5 分钟 ' + tb.auditLast5m + ' 条）', '已开启同类拒绝 60s 频控去重，防止轮询写爆磁盘'],
+        ['监控时序留存 (server_metrics_samples)', tb.metricsSamples + ' 采样点', '每 30 秒采样一次，自动保留 7 天滚动清理'],
+      ].map(r => '<tr><td><b>' + esc(r[0]) + '</b></td><td><code>' + esc(r[1]) + '</code></td><td style="color:var(--muted)">' + esc(r[2]) + '</td></tr>').join('');
+    }
+
+    document.querySelectorAll('.range-btn').forEach(btn => {
+      btn.onclick = () => {
+        monitorRange = btn.dataset.range || '6h';
+        document.querySelectorAll('.range-btn').forEach(b => b.classList.toggle('active', b === btn));
+        loadMonitor().catch(err => alert('加载监控数据失败：' + err.message));
+      };
+    });
+
+    document.getElementById('btn-sample-now').onclick = async () => {
+      const btn = document.getElementById('btn-sample-now');
+      btn.disabled = true;
+      btn.textContent = '采样中...';
+      try {
+        await api('/api/dsh-server/admin/metrics/sample', { method: 'POST' });
+        await loadMonitor();
+      } catch (err) {
+        alert('采样失败：' + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '立即采样';
+      }
+    };
+
+    setInterval(() => {
+      if (activeTab === 'monitor' && document.getElementById('chk-mon-auto').checked) {
+        loadMonitor().catch(() => {});
+      }
+    }, 15000);
+
+    document.getElementById('btn-refresh').onclick = () => {
+      refreshAll();
+      if (activeTab === 'monitor') loadMonitor().catch(() => {});
+    };
     refreshAll().catch(err => alert('加载管理后台失败：' + err.message));
   </script>
 </body>

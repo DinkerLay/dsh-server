@@ -30,6 +30,7 @@ import {
   filterStreamFrameForUser,
   installLlmByokBridge,
   runWithUserContext,
+  ServerMetricsCollector,
   SIDEBAR_BROWSER_CLIENT_PLUGIN_ID,
   SsrfBlockedError,
   StrictUserSandboxedFileSystem,
@@ -1349,7 +1350,48 @@ describe('Unified Multi-Tenant Isolation (WorkspaceFeed 0.4.0, Models/BYOK, UI S
     // Cleanup platform key
     await store.deleteProviderKey(platKey.id, admin.id, true)
   })
+
+  it('persists session_events durably on appendEvents (stripping NUL bytes) and collects PostgreSQL server telemetry', async () => {
+    const bob = (await store.findUserByUsername('bob'))!
+
+    // 1. Verify llm.listConfigurableProviders is permitted in RBAC (hooked to [] for non-admins to prevent 500ms retry storm)
+    expect(evaluateMethodPolicy(bob, bob.quota, 'llm.listConfigurableProviders').allowed).toBe(true)
+
+    // 2. Durable appendEvents without explicit flush() MUST immediately write to PostgreSQL session_events & sanitize \u0000
+    const pgLog = new PgSessionLogStore(pool)
+    await pgLog.createSession({ id: 'pg_durable_1', version: 4, createdAt: Date.now() })
+    await pgLog.appendEvents('pg_durable_1', [
+      { seq: 0, type: 'user/message', timestamp: Date.now(), text: 'hello\u0000world' },
+      { seq: 1, type: 'assistant/message', timestamp: Date.now(), text: 'durable ok' },
+    ])
+    const { rows } = await pool.query('SELECT COUNT(*)::int AS cnt FROM session_events WHERE session_id = $1', [
+      'pg_durable_1',
+    ])
+    expect(rows[0].cnt).toBe(2)
+    await pgLog.releaseWriter('pg_durable_1')
+
+    // 3. ServerMetricsCollector samples real Linux/Node/PG metrics into server_metrics_samples and generates report
+    const qm = new QuotaConcurrencyManager(store)
+    const sq = new SandboxExecutionQueue()
+    const collector = new ServerMetricsCollector(pool, qm, sq, { dshHome, usersRoot })
+    try {
+      const sample = await collector.sampleAndPersist()
+      expect(sample.memTotalMb).toBeGreaterThan(0)
+      expect(sample.nodeRssMb).toBeGreaterThan(0)
+      expect(sample.diskTotalGb).toBeGreaterThan(0)
+
+      const report = await collector.getReport('6h')
+      expect(report.host.cpuCores).toBeGreaterThanOrEqual(1)
+      expect(report.tables.sessionEvents).toBeGreaterThanOrEqual(2)
+      expect(report.tables.metricsSamples).toBeGreaterThanOrEqual(1)
+      expect(report.history.length).toBeGreaterThanOrEqual(1)
+      expect(report.summary.sampleCount).toBeGreaterThanOrEqual(1)
+    } finally {
+      collector.stop()
+    }
+  })
 })
+
 
 
 
