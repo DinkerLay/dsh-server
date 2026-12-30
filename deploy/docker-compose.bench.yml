@@ -20,8 +20,8 @@ services:
       MOCK_LLM_HOST: 0.0.0.0
       MOCK_LLM_PORT: 4900
       MOCK_LLM_MODEL: ${DSH_MOCK_LLM_MODEL:-tbench-replay-v1}
-      MOCK_LLM_TTFT_MS: ${MOCK_LLM_TTFT_MS:-180}
-      MOCK_LLM_TOK_PER_SEC: ${MOCK_LLM_TOK_PER_SEC:-140}
+      MOCK_LLM_TTFT_MS: ${MOCK_LLM_TTFT_MS:-320}
+      MOCK_LLM_TOK_PER_SEC: ${MOCK_LLM_TOK_PER_SEC:-200}
       NODE_OPTIONS: "--max-old-space-size=256"
     volumes:
       - ../benchmarks:/app/benchmarks:ro

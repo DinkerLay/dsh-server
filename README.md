@@ -199,22 +199,25 @@ pnpm run build && pnpm run typecheck && pnpm test
 - `owner_fence` 完整状态机（同机同步/并发双开拦截、静态 `nodeId` 崩溃重启 0ms 自愈、旧 fence 写/续租淘汰、死节点 CAS 抢占）；
 - Sandbox Runner 并发上限、排队断连防僵尸 `bwrap`、Base64 UTF-8 CWD 与 NUL 参数拦截。
 
-### 零 LLM 消耗多用户真实任务压测（Terminal-Bench 2.0 Mock LLM Overlay）
+### 零 LLM 消耗多用户多 Session 真实场景仿真（Terminal-Bench 2.0 全量 89 题 + 200 tok/s Mock LLM）
 
-仓库提供按需启用的 [`deploy/docker-compose.bench.yml`](deploy/docker-compose.bench.yml) 覆盖层与基于 `harbor-framework/terminal-bench-2` 真实编码/终端轨迹的端到端压测套件（`benchmarks/mock-llm-server.ts`、`benchmarks/tbench-trajectories.ts`、`benchmarks/cluster-e2e-load.ts`），**生产默认完全不开启**：
+仓库提供按需启用的 [`deploy/docker-compose.bench.yml`](deploy/docker-compose.bench.yml) 覆盖层与官方 [`harbor-framework/terminal-bench-2`](https://github.com/harbor-framework/terminal-bench-2) **全量 89 道官方题目**同步及真实用户并发仿真套件（`benchmarks/sync-terminal-bench.ts`、`benchmarks/datasets/terminal-bench-2.json`、`benchmarks/mock-llm-server.ts`、`benchmarks/cluster-e2e-load.ts`），**生产默认完全不开启**：
 
 ```bash
-# 1. 按需挂载独立 mock-llm 容器（openai-compatible / tbench-replay-v1，零真实 Token 消耗）
+# 0.（可选）从官方 GitHub 仓库直接同步最新全量 Terminal-Bench 2.0 题库（89 题，16 个分类）
+pnpm run bench:sync-dataset
+
+# 1. 按需挂载独立 mock-llm 容器（openai-compatible / tbench-replay-v1，单调时钟精确限速 200 tokens/s，流式输出 reasoning_content + content + tool_calls）
 docker compose -p deploy -f deploy/docker-compose.yml -f deploy/docker-compose.bench.yml --profile tls --env-file deploy/.env up -d
 
-# 2. 执行无损全链路阶梯压测（真实登录 + WS /api/remote.mux + 沙盒执行 git/python3/grep + 黄金输出断言 + 节点 Drain 故障转移）
+# 2. 运行真实多用户多 Session 随机并发仿真（10 用户 × 每用户 3 并发 Session = 30 活跃 Session，错峰到达，从 89 题库随机不重复抽题）
 docker run --rm --network deploy_default -v $(pwd)/benchmarks:/app/benchmarks:ro dsh-server:v2 \
   ./node_modules/.bin/tsx benchmarks/cluster-e2e-load.ts \
   --url=http://gateway:3080 --ops-url=http://control-plane:3090 --mock-url=http://mock-llm:4900/v1 \
   --admin-user=admin --admin-pass=<admin密码> --user-prefix=user --user-pass=<测试密码> \
-  --stages=5,10,15,20 --failover --cleanup
+  --users=10 --sessions-per-user=3 --tasks-per-session=2 --user-stagger-ms=4000 --session-stagger-ms=1500 --cleanup
 
-# 3. 压测完成后切回纯净生产 8 容器（自动关闭 mock-llm 与私网 LLM 端点开关）
+# 3. 仿真完成后切回纯净生产 8 容器（自动关闭 mock-llm、恢复原用户配额与私网 SSRF 保护）
 docker compose -p deploy -f deploy/docker-compose.yml --profile tls --env-file deploy/.env up -d --remove-orphans
 ```
 

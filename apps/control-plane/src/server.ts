@@ -644,8 +644,24 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
                 role?: 'admin' | 'user'
                 status?: 'active' | 'disabled'
                 password?: string
+                quota?: {
+                  maxActiveSessions?: number
+                  maxSubagentsPerTree?: number
+                  maxTotalActiveAgents?: number
+                  dailyRequestLimit?: number
+                  dailyTokenLimit?: number
+                  workspaceQuotaMb?: number
+                  allowSandboxAuto?: boolean
+                  allowSandboxNetwork?: boolean
+                  allowByok?: boolean
+                  allowPlatformKeys?: boolean
+                }
               }>(req)
-              const updated = await store.updateUser(uid, body)
+              let updated = await store.updateUser(uid, body)
+              if (updated && body.quota && typeof body.quota === 'object') {
+                await store.updateQuota(uid, body.quota)
+                updated = (await store.findUserById(uid)) ?? updated
+              }
               if (updated && (body.status === 'disabled' || body.password !== undefined || body.role !== undefined)) {
                 const reason =
                   body.status === 'disabled'
