@@ -148,8 +148,9 @@ cp .env.example deploy/.env
 #   DSH_DOMAIN=your-domain.example.com
 #   DSH_SERVER_TRUSTED_HOSTS=your-domain.example.com,localhost,127.0.0.1
 
-# 2. 启动完整 8 容器集群（含 Caddy 自动 HTTPS；本地无域名可去掉 --profile tls）
-docker compose -p deploy -f deploy/docker-compose.yml --profile tls --env-file deploy/.env up -d --build
+# 2. 单次构建共享镜像 dsh-server:v2 并启动完整 8 容器集群（本地无域名可去掉 --profile tls）
+docker compose -p deploy -f deploy/docker-compose.yml --env-file deploy/.env build sandbox-1
+docker compose -p deploy -f deploy/docker-compose.yml --profile tls --env-file deploy/.env up -d --remove-orphans
 ```
 
 横向扩容方式（零改代码）：

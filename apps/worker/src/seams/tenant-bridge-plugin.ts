@@ -35,8 +35,23 @@ export interface TenantBridgeOptions {
   onTurnEnd: () => void
 }
 
+const BLOCKED_PRESET_PLUGIN_IDS = new Set([
+  'tool-plugin-manager',
+  'tool-plugin-market',
+  'tool-cordis',
+  'tool-schedule',
+])
+
+const BLOCKED_PRESET_PLUGIN_NAMES = new Set([
+  '@deepseek-ai/dsh-plugin-manager/tools',
+  '@deepseek-ai/dsh-plugin-market/tools',
+  '@deepseek-ai/dsh-tool-cordis',
+  '@deepseek-ai/dsh-tool-schedule',
+])
+
 const isBlockedPresetPlugin = (row: Record<string, unknown>): boolean =>
-  row.id === 'tool-plugin-manager' || row.name === '@deepseek-ai/dsh-plugin-manager/tools'
+  (typeof row.id === 'string' && BLOCKED_PRESET_PLUGIN_IDS.has(row.id)) ||
+  (typeof row.name === 'string' && BLOCKED_PRESET_PLUGIN_NAMES.has(row.name))
 
 const stripBlockedPresetRows = (rows: unknown): unknown => {
   if (!Array.isArray(rows)) return rows

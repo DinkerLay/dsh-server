@@ -1138,6 +1138,19 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
         expect(wsObj?.workspaceId).toBeTruthy()
         expect(wsObj?.path).toContain(alice.id)
 
+        // Real wire `session/create` with default `standard` agent preset (guards against disabled host-only deps like cordisInspect)
+        const wireCreate = await callDshRpc('http://127.0.0.1:3180', aliceCookie, 'session/create', {
+          request: {
+            workspaceId: wsObj!.workspaceId!,
+            agentPreset: 'standard',
+          },
+        })
+        expect(wireCreate.status).toBe(200)
+        expect(wireCreate.body.result?.ok, JSON.stringify(wireCreate.body)).toBe(true)
+        const wireSessId = (wireCreate.body.result?.value as { sessionId?: string; session?: { id?: string } })?.sessionId ??
+          (wireCreate.body.result?.value as { session?: { id?: string } })?.session?.id
+        expect(wireSessId).toBeTruthy()
+
         // Real Seam 1 (`session-persistence-pg`): create a session inside Alice's UserHost -> persisted in PG!
         type CreateSessionHeader = Parameters<TenantPgSessionPersistenceService['create']>[0]
         type AppendEventItem = Parameters<Awaited<ReturnType<TenantPgSessionPersistenceService['create']>>['append']>[0][number]
