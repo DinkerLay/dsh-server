@@ -15,12 +15,14 @@ import {
   verifyServiceAuthHeaders,
   type LiveSandboxExecRecord,
 } from '@dsh-server/cluster-core'
-import { isBwrapAvailable } from '@dsh-server/sandbox'
+import { SandboxExecutionQueue } from '@dsh-server/quota'
+import { assertPathInsideRoot, isBwrapAvailable } from '@dsh-server/sandbox'
 import { createPgPool, type ClusterNodeStatus } from '@dsh-server/storage-pg'
 import { encodeFrame, FrameDecoder, FrameType, type SandboxStreamSpec } from './protocol.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const DEFAULT_BWRAP_SCRIPT = path.resolve(__dirname, '../../../packages/sandbox/scripts/bwrap-runner.sh')
+const SAFE_USER_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/
 
 interface ActiveExecution {
   record: LiveSandboxExecRecord
@@ -64,13 +66,12 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
   let nodeStatus: ClusterNodeStatus = 'online'
   const active = new Map<string, ActiveExecution>()
   const recent: LiveSandboxExecRecord[] = []
-  const perUserRunning = new Map<string, number>()
-  const waitQueue: Array<{
-    userId: string
-    execId: string
-    resolve: () => void
-    reject: (err: Error) => void
-  }> = []
+  const execQueue = new SandboxExecutionQueue({
+    maxConcurrentGlobal,
+    maxConcurrentPerUser,
+    maxQueuedGlobal: maxQueued,
+    queueTimeoutMs: 30_000,
+  })
 
   const recordRecent = (rec: LiveSandboxExecRecord) => {
     recent.unshift({ ...rec })
@@ -82,47 +83,6 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
     void bus
       .upsertSandboxExec(rec, ttlSec)
       .catch((err) => logWarn('sandbox-runner', `upsertSandboxExec failed for ${rec.execId}`, err))
-  }
-
-  const drainQueue = () => {
-    for (let i = 0; i < waitQueue.length; ) {
-      if (active.size >= maxConcurrentGlobal) break
-      const item = waitQueue[i]!
-      const uRun = perUserRunning.get(item.userId) ?? 0
-      if (uRun >= maxConcurrentPerUser) {
-        i++
-        continue
-      }
-      waitQueue.splice(i, 1)
-      item.resolve()
-    }
-  }
-
-  const acquireSlot = async (userId: string, execId: string): Promise<void> => {
-    const uRun = perUserRunning.get(userId) ?? 0
-    if (active.size < maxConcurrentGlobal && uRun < maxConcurrentPerUser) return
-    if (waitQueue.length >= maxQueued) {
-      throw new Error(`Sandbox pool queue saturated (${waitQueue.length}/${maxQueued})`)
-    }
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const idx = waitQueue.findIndex((w) => w.execId === execId)
-        if (idx >= 0) waitQueue.splice(idx, 1)
-        reject(new Error('Sandbox execution queue timeout'))
-      }, 30_000)
-      waitQueue.push({
-        userId,
-        execId,
-        resolve: () => {
-          clearTimeout(timer)
-          resolve()
-        },
-        reject: (e) => {
-          clearTimeout(timer)
-          reject(e)
-        },
-      })
-    })
   }
 
   const safeWrite = (sock: Duplex, buf: Buffer): void => {
@@ -174,14 +134,15 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
     const url = new URL(req.url ?? '/', 'http://localhost')
 
     if (url.pathname === '/health' && req.method === 'GET') {
+      const qSnap = execQueue.getSnapshot()
       sendJson(res, 200, {
         ok: true,
         nodeId: opts.nodeId,
         nodeRole: 'sandbox',
         status: nodeStatus,
         bwrapAvailable: bwrapOk,
-        running: active.size,
-        queued: waitQueue.length,
+        running: qSnap.running,
+        queued: qSnap.queued,
         limits: { maxConcurrentGlobal, maxConcurrentPerUser, maxQueued },
         uptimeSec: Math.round(process.uptime()),
       })
@@ -194,12 +155,13 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
     }
 
     if (url.pathname === '/internal/sandboxes' && req.method === 'GET') {
+      const qSnap = execQueue.getSnapshot()
       sendJson(res, 200, {
         nodeId: opts.nodeId,
         status: nodeStatus,
         running: [...active.values()].map((a) => a.record),
         recent: recent.slice(0, 40),
-        queued: waitQueue.length,
+        queued: qSnap.queued,
       })
       return
     }
@@ -261,7 +223,12 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
       return
     }
 
-    if (!spec.userId || !Array.isArray(spec.argv) || spec.argv.length === 0) {
+    if (
+      typeof spec.userId !== 'string' ||
+      !SAFE_USER_ID_RE.test(spec.userId) ||
+      !Array.isArray(spec.argv) ||
+      spec.argv.length === 0
+    ) {
       socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
       return
     }
@@ -293,28 +260,117 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
     }
     syncExecToRedis(record, 180)
 
+    // Bind flowing data + end/close/error listeners BEFORE entering the concurrency queue!
+    // In Node.js, a paused socket never reads TCP FIN from the kernel, so flowing mode is
+    // required to detect disconnects while queued and prevent zombie `bwrap` executions.
+    const abortCtrl = new AbortController()
+    let clientClosed = socket.destroyed || socket.readableEnded
+    let spawnedChild: ChildProcess | null = null
+    let frameDispatcher: ((chunk: Buffer) => void) | null = null
+    const earlyChunks: Buffer[] = head.length > 0 ? [Buffer.from(head)] : []
+    let earlyBytes = head.length
+    const MAX_EARLY_BYTES = 1024 * 1024
+
+    const terminateChild = () => {
+      if (spawnedChild && spawnedChild.exitCode === null && spawnedChild.signalCode === null && spawnedChild.pid) {
+        try {
+          process.kill(-spawnedChild.pid, 'SIGTERM')
+        } catch {
+          try {
+            spawnedChild.kill('SIGTERM')
+          } catch {
+            // already exited
+          }
+        }
+      }
+    }
+    const onSocketClosed = () => {
+      if (clientClosed) return
+      clientClosed = true
+      abortCtrl.abort()
+      terminateChild()
+    }
+    socket.once('end', onSocketClosed)
+    socket.once('close', onSocketClosed)
+    socket.once('error', onSocketClosed)
+    socket.on('data', (chunk: Buffer) => {
+      if (frameDispatcher) {
+        frameDispatcher(chunk)
+      } else if (!clientClosed && earlyBytes + chunk.length <= MAX_EARLY_BYTES) {
+        earlyChunks.push(chunk)
+        earlyBytes += chunk.length
+      }
+    })
+    if (clientClosed) abortCtrl.abort()
+
     void (async () => {
+      let releaseSlot: (() => void) | null = null
       try {
-        await acquireSlot(spec.userId, execId)
+        releaseSlot = await execQueue.acquire(spec.userId, false, abortCtrl.signal)
       } catch (err) {
         record.status = 'failed'
         record.updatedAt = new Date().toISOString()
         syncExecToRedis(record, 60)
         recordRecent(record)
-        socket.write(encodeFrame(FrameType.ERROR, err instanceof Error ? err.message : String(err)))
-        socket.write(encodeFrame(FrameType.EXIT, JSON.stringify({ code: 126, signal: null })))
-        socket.end()
+        safeWrite(socket, encodeFrame(FrameType.ERROR, err instanceof Error ? err.message : String(err)))
+        safeWrite(socket, encodeFrame(FrameType.EXIT, JSON.stringify({ code: 126, signal: null })))
+        safeEnd(socket)
         return
       }
 
-      // Ensure per-user workspace directory exists and strictly jail cwd inside it
-      await fs.mkdir(expectedUserWs, { recursive: true, mode: 0o750 })
-      const headerCwd = typeof req.headers['x-dsh-sandbox-cwd'] === 'string' ? req.headers['x-dsh-sandbox-cwd'].trim() : ''
-      const requestedCwd = path.resolve(headerCwd || spec.cwd || expectedUserWs)
-      const safeCwd =
-        requestedCwd === expectedUserWs || requestedCwd.startsWith(`${expectedUserWs}${path.sep}`)
-          ? requestedCwd
-          : expectedUserWs
+      if (clientClosed || socket.destroyed || socket.readableEnded) {
+        releaseSlot()
+        record.status = 'failed'
+        record.updatedAt = new Date().toISOString()
+        syncExecToRedis(record, 60)
+        recordRecent(record)
+        return
+      }
+
+      // Ensure per-user workspace directory exists and strictly jail cwd (symlink-safe) inside it
+      try {
+        await fs.mkdir(expectedUserWs, { recursive: true, mode: 0o750 })
+      } catch (err) {
+        releaseSlot()
+        record.status = 'failed'
+        record.updatedAt = new Date().toISOString()
+        syncExecToRedis(record, 60)
+        recordRecent(record)
+        safeWrite(socket, encodeFrame(FrameType.ERROR, err instanceof Error ? err.message : String(err)))
+        safeWrite(socket, encodeFrame(FrameType.EXIT, JSON.stringify({ code: 126, signal: null })))
+        safeEnd(socket)
+        return
+      }
+
+      if (clientClosed || socket.destroyed || socket.readableEnded) {
+        releaseSlot()
+        record.status = 'failed'
+        record.updatedAt = new Date().toISOString()
+        syncExecToRedis(record, 60)
+        recordRecent(record)
+        return
+      }
+
+      let headerCwd = ''
+      const rawCwdB64 = req.headers['x-dsh-sandbox-cwd-b64']
+      if (typeof rawCwdB64 === 'string' && rawCwdB64.trim()) {
+        try {
+          headerCwd = Buffer.from(rawCwdB64.trim(), 'base64').toString('utf8')
+        } catch {
+          headerCwd = ''
+        }
+      } else if (typeof req.headers['x-dsh-sandbox-cwd'] === 'string') {
+        const candidate = req.headers['x-dsh-sandbox-cwd'].trim()
+        if (!/[\r\n\0]/.test(candidate)) headerCwd = candidate
+      }
+
+      let safeCwd = expectedUserWs
+      const candidateCwd = headerCwd || spec.cwd || expectedUserWs
+      try {
+        safeCwd = assertPathInsideRoot(candidateCwd, expectedUserWs)
+      } catch {
+        safeCwd = expectedUserWs
+      }
       record.cwd = safeCwd
 
       const bwrapArgs: string[] = []
@@ -338,6 +394,7 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
           DSH_SANDBOX_NODE_MAX_OLD_SPACE_MB: process.env.DSH_SANDBOX_NODE_MAX_OLD_SPACE_MB ?? '512',
         },
       })
+      spawnedChild = child
 
       record.pid = child.pid
       record.status = 'running'
@@ -345,8 +402,11 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
 
       const entry: ActiveExecution = { record, child, socket, killed: false }
       active.set(execId, entry)
-      perUserRunning.set(spec.userId, (perUserRunning.get(spec.userId) ?? 0) + 1)
       syncExecToRedis(record, 300)
+
+      if (clientClosed || socket.destroyed) {
+        terminateChild()
+      }
 
       // Keep Redis TTL alive for long-lived persistent bash shells
       const keepAlive = setInterval(() => {
@@ -372,41 +432,23 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
             try {
               child.kill(sig)
             } catch {
-              // ignore
+              // already exited
             }
           }
         }
       }
 
-      if (head.length > 0) {
-        try {
-          decoder.push(head, handleFrame)
-        } catch {
-          // ignore
-        }
-      }
-
-      socket.on('data', (chunk: Buffer) => {
+      frameDispatcher = (chunk: Buffer) => {
         try {
           decoder.push(chunk, handleFrame)
         } catch {
           killExecution(execId)
         }
-      })
-
-      socket.on('close', () => {
-        if (child.exitCode === null && child.signalCode === null && child.pid) {
-          try {
-            process.kill(-child.pid, 'SIGTERM')
-          } catch {
-            try {
-              child.kill('SIGTERM')
-            } catch {
-              // ignore
-            }
-          }
-        }
-      })
+      }
+      for (const buffered of earlyChunks) {
+        frameDispatcher(buffered)
+      }
+      earlyChunks.length = 0
 
       child.stdout?.on('data', (chunk: Buffer) => {
         safeWrite(socket, encodeFrame(FrameType.STDOUT, chunk))
@@ -418,9 +460,8 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
       const finish = (code: number | null, signal: NodeJS.Signals | null, errMsg?: string) => {
         clearInterval(keepAlive)
         if (!active.delete(execId)) return
-        const prev = perUserRunning.get(spec.userId) ?? 1
-        if (prev <= 1) perUserRunning.delete(spec.userId)
-        else perUserRunning.set(spec.userId, prev - 1)
+        releaseSlot?.()
+        releaseSlot = null
 
         record.exitCode = entry.killed ? 137 : code
         record.durationMs = Date.now() - new Date(record.startedAt).getTime()
@@ -436,7 +477,6 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
           safeWrite(socket, encodeFrame(FrameType.EXIT, JSON.stringify({ code: code ?? 1, signal })))
           safeEnd(socket)
         }
-        drainQueue()
       }
 
       child.on('error', (err) => finish(127, null, err.message))
@@ -454,16 +494,19 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
     bus,
     pool,
     getStatus: () => nodeStatus,
-    getLiveCounts: () => ({
-      activeSandboxes: active.size,
-      sandboxQueued: waitQueue.length,
-      activeUsers: perUserRunning.size,
-      metadata: {
-        bwrapAvailable: bwrapOk,
-        maxConcurrentGlobal,
-        maxConcurrentPerUser,
-      },
-    }),
+    getLiveCounts: () => {
+      const qSnap = execQueue.getSnapshot()
+      return {
+        activeSandboxes: qSnap.running,
+        sandboxQueued: qSnap.queued,
+        activeUsers: Object.keys(qSnap.perUserRunning).length,
+        metadata: {
+          bwrapAvailable: bwrapOk,
+          maxConcurrentGlobal,
+          maxConcurrentPerUser,
+        },
+      }
+    },
   })
 
   if (bus) {

@@ -555,7 +555,13 @@ export class SandboxExecutionQueue {
     }
   }
 
-  async acquire(userId: string, isAdmin = false): Promise<() => void> {
+  async acquire(userId: string, isAdmin = false, signal?: AbortSignal): Promise<() => void> {
+    if (signal?.aborted) {
+      throw Object.assign(new Error('Sandbox execution aborted before queue admission'), {
+        code: 'SANDBOX_QUEUE_ABORTED',
+        statusCode: 499,
+      })
+    }
     if (this.canStart(userId, isAdmin)) {
       return this.grantSlot(userId)
     }
@@ -566,14 +572,36 @@ export class SandboxExecutionQueue {
       )
     }
     return new Promise<() => void>((resolve, reject) => {
+      const cleanup = () => {
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort)
+        }
+      }
       const waiter: QueuedSandboxWaiter = {
         userId,
         isAdmin,
-        resolve,
-        reject,
+        resolve: (release) => {
+          cleanup()
+          if (signal?.aborted) {
+            release()
+            reject(
+              Object.assign(new Error('Sandbox execution aborted while queued'), {
+                code: 'SANDBOX_QUEUE_ABORTED',
+                statusCode: 499,
+              }),
+            )
+            return
+          }
+          resolve(release)
+        },
+        reject: (err) => {
+          cleanup()
+          reject(err)
+        },
         timer: setTimeout(() => {
           const idx = this.waiters.indexOf(waiter)
           if (idx !== -1) this.waiters.splice(idx, 1)
+          cleanup()
           reject(
             Object.assign(
               new Error(`Sandbox execution queued timeout after ${this.limits.queueTimeoutMs}ms`),
@@ -581,6 +609,21 @@ export class SandboxExecutionQueue {
             ),
           )
         }, this.limits.queueTimeoutMs),
+      }
+      const onAbort = () => {
+        const idx = this.waiters.indexOf(waiter)
+        if (idx !== -1) this.waiters.splice(idx, 1)
+        clearTimeout(waiter.timer)
+        cleanup()
+        reject(
+          Object.assign(new Error('Sandbox execution aborted while queued'), {
+            code: 'SANDBOX_QUEUE_ABORTED',
+            statusCode: 499,
+          }),
+        )
+      }
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true })
       }
       this.waiters.push(waiter)
     })

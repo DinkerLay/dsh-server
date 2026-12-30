@@ -41,24 +41,23 @@ function existsDir(p: string): boolean {
 }
 
 /**
- * Build hardened Linux Bubblewrap (`bwrap`) arguments that enforce BOTH write AND
- * read isolation for multi-user execution on a shared DSH host:
+ * Build hardened ALLOWLIST-ONLY Linux Bubblewrap (`bwrap`) arguments matching
+ * `packages/sandbox/scripts/bwrap-runner.sh`:
  *
- * 1. Read-only system root (`--ro-bind / /`) so standard compilers/interpreters work.
- * 2. Masks `dshHome`, `usersRoot`, and `/tmp` with empty `--tmpfs` mounts, so user code
- *    CANNOT read other users' files, DSH server data, SQLite/PG configs, or host `/tmp`.
+ * 1. Blank `--tmpfs /` root filesystem (default-deny: `/app`, `/root`, `/home`,
+ *    `/etc/shadow`, `$DSH_HOME`, and sibling users NEVER exist inside the sandbox).
+ * 2. Explicitly allowlists ONLY read-only OS runtime trees (`/usr`, `/bin`, `/sbin`,
+ *    `/lib`, `/lib64`, `/usr/local`, safe `/etc` TLS/DNS/linker files) plus `/dev`, `/proc`, `/tmp`.
  * 3. Bind-mounts ONLY this user's own workspace (`--bind` in workspace-write, `--ro-bind` in read-only).
- * 4. Clears ALL host environment variables (`--clearenv`) so `DATABASE_URL`, `DEEPSEEK_API_KEY`,
- *    and cookie secrets never enter user code.
- * 5. Isolates PID namespace (`--unshare-pid`), optionally network (`--unshare-net`), and
- *    applies `prlimit` CPU/nproc/fsize caps against DoS & fork bombs.
+ * 4. Clears ALL host environment variables (`--clearenv`) so secrets never enter user code.
+ * 5. Isolates PID namespace (`--unshare-pid`), optionally network (`--unshare-net`), drops ALL
+ *    Linux capabilities (`--cap-drop ALL`), and enforces `prlimit` CPU/nproc/fsize caps.
  */
 export function buildHardenedBwrapArgs(opts: HardenedBwrapOptions): string[] {
   if (opts.command.length === 0) {
     throw new Error('dsh-sandbox: empty command')
   }
   const canonUsersRoot = canonicalizeWithAncestors(opts.usersRoot)
-  const canonDshHome = canonicalizeWithAncestors(opts.dshHome)
   const canonWorkspace = assertPathInsideRoot(opts.userWorkspace, canonUsersRoot)
   const canonCwd = opts.cwd ? assertPathInsideRoot(opts.cwd, canonWorkspace) : canonWorkspace
 
@@ -67,7 +66,11 @@ export function buildHardenedBwrapArgs(opts: HardenedBwrapOptions): string[] {
   }
 
   const args: string[] = [
-    '--ro-bind', '/', '/',
+    '--tmpfs', '/',
+    '--tmpfs', '/tmp',
+    '--tmpfs', '/run',
+    '--dir', '/var',
+    '--tmpfs', '/var/tmp',
     '--dev', '/dev',
     '--unshare-pid',
     '--proc', '/proc',
@@ -80,25 +83,48 @@ export function buildHardenedBwrapArgs(opts: HardenedBwrapOptions): string[] {
     args.push('--unshare-net')
   }
 
-  // Mask sensitive host directories BEFORE mounting this user's single workspace.
-  // Order matters in bwrap: mount broader parent tmpfs first, then bind specific child dir!
-  const maskDirs = new Set<string>(['/tmp'])
-  if (existsDir(canonDshHome)) maskDirs.add(canonDshHome)
-  if (existsDir(canonUsersRoot)) maskDirs.add(canonUsersRoot)
-
-  // Sort masks shallowest-first so nested mounts (e.g. usersRoot inside dshHome) work cleanly
-  const sortedMasks = [...maskDirs].sort((a, b) => a.length - b.length)
-  for (const dir of sortedMasks) {
-    args.push('--tmpfs', dir)
+  // Allowlisted read-only OS runtime trees (preserving Debian/Ubuntu merged-usr symlinks)
+  args.push('--ro-bind', '/usr', '/usr')
+  if (existsDir('/usr/local')) args.push('--ro-bind', '/usr/local', '/usr/local')
+  for (const sysdir of ['/bin', '/sbin', '/lib', '/lib64']) {
+    try {
+      const st = fs.lstatSync(sysdir)
+      if (st.isSymbolicLink()) {
+        args.push('--symlink', fs.readlinkSync(sysdir), sysdir)
+      } else if (st.isDirectory()) {
+        args.push('--ro-bind', sysdir, sysdir)
+      }
+    } catch {
+      // optional on distro
+    }
   }
 
-  // Ensure parent dir of userWorkspace exists on the tmpfs overlay and mount ONLY this user's workspace
-  const userDir = path.dirname(canonWorkspace)
-  if (userDir !== canonUsersRoot) {
-    args.push('--dir', userDir)
+  // Minimal safe /etc runtime files ONLY (zero /etc/shadow or host secrets)
+  args.push('--dir', '/etc')
+  for (const etcEntry of [
+    '/etc/alternatives',
+    '/etc/ssl',
+    '/etc/ca-certificates',
+    '/etc/ld.so.cache',
+    '/etc/ld.so.conf',
+    '/etc/ld.so.conf.d',
+    '/etc/resolv.conf',
+    '/etc/hosts',
+    '/etc/nsswitch.conf',
+    '/etc/localtime',
+    '/etc/terminfo',
+    '/etc/mime.types',
+    '/etc/protocols',
+    '/etc/services',
+  ]) {
+    args.push('--ro-bind-try', etcEntry, etcEntry)
   }
-  args.push('--dir', canonWorkspace)
 
+  if (existsDir('/opt/nvm/versions/node/v24.24.0')) {
+    args.push('--ro-bind', '/opt/nvm/versions/node/v24.24.0', '/opt/nvm/versions/node/v24.24.0')
+  }
+
+  // Mount ONLY this user's own workspace (bwrap auto-creates empty parent dirs on tmpfs `/`)
   if (opts.mode === 'workspace-write') {
     args.push('--bind', canonWorkspace, canonWorkspace)
   } else {

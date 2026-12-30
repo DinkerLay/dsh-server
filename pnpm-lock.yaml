@@ -257,6 +257,9 @@ importers:
       '@dsh-server/cluster-core':
         specifier: workspace:*
         version: link:../../packages/cluster-core
+      '@dsh-server/quota':
+        specifier: workspace:*
+        version: link:../../packages/quota
       '@dsh-server/sandbox':
         specifier: workspace:*
         version: link:../../packages/sandbox

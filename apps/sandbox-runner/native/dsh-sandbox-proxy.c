@@ -160,6 +160,36 @@ static int ensure_capacity(unsigned char **buf, size_t *cap, size_t need) {
   return 0;
 }
 
+#include <sys/types.h>
+#include <fcntl.h>
+#include <errno.h>
+
+static int has_crlf_or_ctl(const char *s) {
+  if (!s) return 1;
+  for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    if (*p < 0x20 || *p == 0x7f) return 1;
+  }
+  return 0;
+}
+
+static size_t base64_encode(const unsigned char *in, size_t len, char *out) {
+  static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  size_t i = 0, j = 0;
+  while (i < len) {
+    size_t rem = len - i;
+    uint32_t a = in[i++];
+    uint32_t b = (rem > 1) ? in[i++] : 0;
+    uint32_t c = (rem > 2) ? in[i++] : 0;
+    uint32_t triple = (a << 16) | (b << 8) | c;
+    out[j++] = tbl[(triple >> 18) & 0x3f];
+    out[j++] = tbl[(triple >> 12) & 0x3f];
+    out[j++] = (rem < 2) ? '=' : tbl[(triple >> 6) & 0x3f];
+    out[j++] = (rem < 3) ? '=' : tbl[triple & 0x3f];
+  }
+  out[j] = '\0';
+  return j;
+}
+
 int main(int argc, char **argv) {
   const char *host = NULL;
   const char *port = NULL;
@@ -187,6 +217,21 @@ int main(int argc, char **argv) {
     fprintf(stderr, "dsh-sandbox-proxy: missing required arguments (--host --port --auth-ts --auth-sig --spec-b64)\n");
     return 126;
   }
+  if (has_crlf_or_ctl(host) || has_crlf_or_ctl(port) || has_crlf_or_ctl(auth_ts) ||
+      has_crlf_or_ctl(auth_sig) || has_crlf_or_ctl(spec_b64)) {
+    fprintf(stderr, "dsh-sandbox-proxy: invalid control characters in header arguments\n");
+    return 126;
+  }
+
+  /* Detect closed stdin (fd 0) BEFORE allocating pipe/socket so pipe() can NEVER reuse fd 0. */
+  int stdin_open = (fcntl(STDIN_FILENO, F_GETFD) != -1) ? 1 : 0;
+  if (!stdin_open) {
+    int null_fd = open("/dev/null", O_RDONLY);
+    if (null_fd >= 0 && null_fd != STDIN_FILENO) {
+      (void)dup2(null_fd, STDIN_FILENO);
+      close(null_fd);
+    }
+  }
 
   signal(SIGPIPE, SIG_IGN);
   if (pipe(g_sigpipe) == 0) {
@@ -206,10 +251,19 @@ int main(int argc, char **argv) {
   char cwd_buf[PATH_MAX];
   const char *cwd = getcwd(cwd_buf, sizeof(cwd_buf));
   if (!cwd) cwd = "";
+  size_t cwd_len = strlen(cwd);
+  size_t cwd_b64_cap = ((cwd_len + 2) / 3) * 4 + 4;
+  char *cwd_b64 = (char *)malloc(cwd_b64_cap);
+  if (!cwd_b64) {
+    close(sock);
+    return 126;
+  }
+  base64_encode((const unsigned char *)cwd, cwd_len, cwd_b64);
 
-  size_t req_cap = strlen(host) + strlen(port) + strlen(spec_b64) + strlen(cwd) + strlen(auth_ts) + strlen(auth_sig) + 512;
+  size_t req_cap = strlen(host) + strlen(port) + strlen(spec_b64) + strlen(cwd_b64) + strlen(auth_ts) + strlen(auth_sig) + 512;
   char *req_buf = (char *)malloc(req_cap);
   if (!req_buf) {
+    free(cwd_b64);
     close(sock);
     return 126;
   }
@@ -221,11 +275,12 @@ int main(int argc, char **argv) {
       "Connection: Upgrade\r\n"
       "Upgrade: dsh-sandbox\r\n"
       "X-Dsh-Sandbox-Spec: %s\r\n"
-      "X-Dsh-Sandbox-Cwd: %s\r\n"
+      "X-Dsh-Sandbox-Cwd-B64: %s\r\n"
       "X-Dsh-Service-Ts: %s\r\n"
       "X-Dsh-Service-Sig: %s\r\n"
       "\r\n",
-      host, port, spec_b64, cwd, auth_ts, auth_sig);
+      host, port, spec_b64, cwd_b64, auth_ts, auth_sig);
+  free(cwd_b64);
   if (req_len <= 0 || (size_t)req_len >= req_cap || write_all(sock, req_buf, (size_t)req_len) != 0) {
     fprintf(stderr, "dsh-sandbox-proxy: failed writing upgrade handshake\n");
     free(req_buf);
@@ -293,8 +348,10 @@ int main(int argc, char **argv) {
 
   int exit_code = 1;
   int got_exit = 0;
-  int stdin_open = 1;
   unsigned char io_chunk[16384];
+  if (!stdin_open) {
+    (void)send_frame(sock, FRAME_STDIN_EOF, NULL, 0);
+  }
 
   while (!got_exit) {
     /* First drain any complete frames already buffered */
@@ -374,13 +431,18 @@ int main(int argc, char **argv) {
       }
     }
 
-    if (idx_stdin >= 0 && (pfds[idx_stdin].revents & (POLLIN | POLLHUP | POLLERR))) {
-      ssize_t rn = read(STDIN_FILENO, io_chunk, sizeof(io_chunk));
-      if (rn > 0) {
-        if (send_frame(sock, FRAME_STDIN, io_chunk, (uint32_t)rn) != 0) break;
-      } else if (rn == 0 || (rn < 0 && errno != EINTR && errno != EAGAIN)) {
+    if (idx_stdin >= 0 && (pfds[idx_stdin].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+      if (pfds[idx_stdin].revents & POLLNVAL) {
         stdin_open = 0;
         (void)send_frame(sock, FRAME_STDIN_EOF, NULL, 0);
+      } else {
+        ssize_t rn = read(STDIN_FILENO, io_chunk, sizeof(io_chunk));
+        if (rn > 0) {
+          if (send_frame(sock, FRAME_STDIN, io_chunk, (uint32_t)rn) != 0) break;
+        } else if (rn == 0 || (rn < 0 && errno != EINTR && errno != EAGAIN)) {
+          stdin_open = 0;
+          (void)send_frame(sock, FRAME_STDIN_EOF, NULL, 0);
+        }
       }
     }
 

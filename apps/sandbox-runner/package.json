@@ -18,6 +18,7 @@
   },
   "dependencies": {
     "@dsh-server/cluster-core": "workspace:*",
+    "@dsh-server/quota": "workspace:*",
     "@dsh-server/sandbox": "workspace:*",
     "@dsh-server/storage-pg": "workspace:*"
   }

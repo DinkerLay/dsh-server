@@ -137,6 +137,7 @@ export async function runSandboxProxy(rawArgv: string[]): Promise<number> {
         connection: 'Upgrade',
         upgrade: 'dsh-sandbox',
         'x-dsh-sandbox-spec': specHeader,
+        'x-dsh-sandbox-cwd-b64': Buffer.from(cwd, 'utf8').toString('base64'),
         ...authHeaders,
       },
     })

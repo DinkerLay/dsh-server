@@ -2,23 +2,32 @@ import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import http from 'node:http'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
   buildInternalUserHeaders,
+  buildServiceAuthHeaders,
   getInternalSecret,
   RedisClusterBus,
 } from '@dsh-server/cluster-core'
 import {
   createPgPool,
   DshServerStore,
+  getMasterKeySecret,
   PgAttachmentRepository,
   PgSessionLogStore,
   PgStorageRepository,
   runMigrations,
+  type UserQuota,
 } from '@dsh-server/storage-pg'
-import { testProviderKeyConnectivity } from '@dsh-server/server-plugin'
+import {
+  assertPublicFetchUrl,
+  evaluateMethodPolicy,
+  isPrivateOrReservedIp,
+  testProviderKeyConnectivity,
+} from '@dsh-server/server-plugin'
 import { startSandboxRunnerServer } from '../apps/sandbox-runner/dist/index.js'
 import {
   CordisContext,
@@ -37,6 +46,7 @@ const TEST_DB = 'dsh_cluster_v2_test'
 const TEST_DB_URL = `postgres://dsh:dsh_dev_password@127.0.0.1:5432/${TEST_DB}`
 const REDIS_URL = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379'
 const MIGRATIONS_DIR = path.resolve(process.cwd(), 'sql/migrations')
+const NATIVE_PROXY_BIN = path.resolve(process.cwd(), 'apps/sandbox-runner/dist/dsh-sandbox-proxy')
 
 async function callDshRpc(
   baseUrl: string,
@@ -171,25 +181,56 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
     }
   }, 20_000)
 
-  it('closes BYOK SSRF bypass and enforces fail-fast internal secret validation in production', async () => {
+  it('closes BYOK/IPv6 SSRF bypasses, RBAC whitespace bypasses, and enforces fail-fast production secrets', async () => {
     const prevNodeEnv = process.env.NODE_ENV
     const prevInternal = process.env.DSH_INTERNAL_SECRET
     const prevEnc = process.env.DSH_SERVER_KEY_ENCRYPTION_SECRET
+    const prevCookie = process.env.DSH_SERVER_COOKIE_SECRET
     const prevAllowPriv = process.env.DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS
     try {
-      // 1. Production mode MUST fail fast when internal secret is unset or < 16 chars
+      // 1. Production mode MUST fail fast when internal secret OR key-vault master secret is unset or < 16 chars
       process.env.NODE_ENV = 'production'
       delete process.env.DSH_INTERNAL_SECRET
       delete process.env.DSH_SERVER_KEY_ENCRYPTION_SECRET
+      delete process.env.DSH_SERVER_COOKIE_SECRET
       expect(() => getInternalSecret()).toThrow(/DSH_INTERNAL_SECRET/)
+      expect(() => getMasterKeySecret()).toThrow(/DSH_SERVER_KEY_ENCRYPTION_SECRET/)
 
       process.env.DSH_INTERNAL_SECRET = 'short'
+      process.env.DSH_SERVER_KEY_ENCRYPTION_SECRET = 'short'
       expect(() => getInternalSecret()).toThrow(/at least 16/)
+      expect(() => getMasterKeySecret()).toThrow(/at least 16/)
 
       process.env.DSH_INTERNAL_SECRET = 'super-strong-prod-secret-32-chars'
+      process.env.DSH_SERVER_KEY_ENCRYPTION_SECRET = 'super-strong-vault-secret-32-chars'
       expect(getInternalSecret()).toBe('super-strong-prod-secret-32-chars')
+      expect(getMasterKeySecret()).toBe('super-strong-vault-secret-32-chars')
 
-      // 2. BYOK connectivity test MUST block loopback, metadata & RFC1918 SSRF targets
+      // 2. Canonical IPv6 SSRF protection MUST block non-compressed loopback, NAT64, 6to4, Teredo, IPv4-compat/mapped
+      for (const badIp of [
+        '0:0:0:0:0:0:0:1',
+        '::1',
+        '::127.0.0.1',
+        '::ffff:0:127.0.0.1',
+        '64:ff9b::169.254.169.254',
+        '2002:7f00:0001::',
+        '2001:0::1',
+      ]) {
+        expect(isPrivateOrReservedIp(badIp), `Expected ${badIp} to be blocked`).toBe(true)
+      }
+      expect(isPrivateOrReservedIp('2606:4700:4700::1111')).toBe(false)
+
+      for (const badIpv6Url of [
+        'http://[0:0:0:0:0:0:0:1]/',
+        'http://[64:ff9b::169.254.169.254]/latest/meta-data',
+        'http://[2002:7f00:0001::]/',
+        'http://[2001:0::1]/',
+        'http://[::127.0.0.1]/',
+      ]) {
+        await expect(assertPublicFetchUrl(badIpv6Url)).rejects.toThrow(/SSRF protection blocked/)
+      }
+
+      // 3. BYOK connectivity test MUST block loopback, metadata & RFC1918 SSRF targets
       delete process.env.DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS
       for (const badUrl of [
         'http://127.0.0.1:8080/v1',
@@ -204,6 +245,33 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
         expect(res.ok).toBe(false)
         expect(res.error?.toLowerCase()).toMatch(/ssrf|private|reserved|loopback|blocked|禁止|内网|保留|元数据|localhost/)
       }
+
+      // 4. RBAC `commands.execute` MUST block tab, multi-space, and split-arg escalation attempts
+      const stdUser = { id: 'u_rbac', role: 'user' as const }
+      const strictQuota: UserQuota = {
+        userId: 'u_rbac',
+        maxActiveSessions: 2,
+        maxSubagentsPerTree: 2,
+        maxTotalActiveAgents: 4,
+        dailyRequestLimit: 50,
+        dailyTokenLimit: 100_000,
+        workspaceQuotaMb: 512,
+        allowSandboxAuto: false,
+        allowSandboxNetwork: false,
+        allowByok: true,
+        allowPlatformKeys: true,
+        updatedAt: new Date().toISOString(),
+      }
+      for (const payload of [
+        { command: '/permission\tdanger-full-access' },
+        { command: '/permission\tauto' },
+        { command: '/permission   workspace-auto' },
+        { command: '/permission', args: 'danger-full-access' },
+        { command: '/permission', args: '  workspace-auto  ' },
+      ]) {
+        const decision = evaluateMethodPolicy(stdUser, strictQuota, 'commands/execute', payload)
+        expect(decision.allowed, `Expected denied for ${JSON.stringify(payload)}`).toBe(false)
+      }
     } finally {
       if (prevNodeEnv !== undefined) process.env.NODE_ENV = prevNodeEnv
       else delete process.env.NODE_ENV
@@ -211,12 +279,14 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
       else delete process.env.DSH_INTERNAL_SECRET
       if (prevEnc !== undefined) process.env.DSH_SERVER_KEY_ENCRYPTION_SECRET = prevEnc
       else delete process.env.DSH_SERVER_KEY_ENCRYPTION_SECRET
+      if (prevCookie !== undefined) process.env.DSH_SERVER_COOKIE_SECRET = prevCookie
+      else delete process.env.DSH_SERVER_COOKIE_SECRET
       if (prevAllowPriv !== undefined) process.env.DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS = prevAllowPriv
       else delete process.env.DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS
     }
   })
 
-  it('enforces closed-loop owner_fence state machine (local double-open, live-owner guard, dead-owner takeover, fence-checked renewLeases), PG FTS/CJK, storage-pg & attachments-pg', async () => {
+  it('enforces closed-loop owner_fence state machine (sync & concurrent double-open, live-owner CAS takeover guard, fence-checked renewLeases), PG FTS/CJK, storage-pg & attachments-pg', async () => {
     const pool = createPgPool({ connectionString: TEST_DB_URL, max: 8 })
     try {
       const userStore = new DshServerStore(pool, usersRoot)
@@ -236,26 +306,64 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
         { seq: 0, type: 'prompt', timestamp: Date.now(), text: '你好分布式集群架构测试' },
       ])
 
-      // 2. Same-worker double-open MUST fail with SESSION_ALREADY_OWNED
+      // 2. Same-worker synchronous double-open MUST fail with SESSION_ALREADY_OWNED
       await expect(storeW1.acquireFence('sess-fence-1')).rejects.toMatchObject({ code: 'SESSION_ALREADY_OWNED' })
+
+      // 2b. Same-worker CONCURRENT double-open race MUST allow exactly 1 winner and reject the loser!
+      const raceSession = await storeW1.createSession(
+        { id: 'sess-fence-race', version: 4, cwd: '/ws/alice', createdAt: Date.now() },
+        { userId: uAlice.id },
+      )
+      expect(raceSession.ownerFence).toBe(1)
+      await storeW1.releaseWriter('sess-fence-race')
+      const concurrentResults = await Promise.allSettled([
+        storeW1.acquireFence('sess-fence-race'),
+        storeW1.acquireFence('sess-fence-race'),
+      ])
+      expect(concurrentResults.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
+      expect(concurrentResults.filter((r) => r.status === 'rejected')).toHaveLength(1)
+      await storeW1.releaseWriter('sess-fence-race')
 
       // 3. Non-force acquire by Worker-2 while Worker-1 lease is active MUST fail!
       await expect(storeW2.acquireFence('sess-fence-1', { forceTakeover: false })).rejects.toMatchObject({
         code: 'SESSION_ALREADY_OWNED',
       })
 
-      // 4. TenantPgSessionPersistenceService.open('write') respects cluster liveness:
-      //    refuses takeover when Worker-1 is alive, succeeds when Worker-1 is dead!
+      // 4. TenantPgSessionPersistenceService.open('write') respects cluster liveness & atomic CAS:
+      //    (a) refuses takeover when Worker-1 is alive;
+      //    (b) refuses CAS takeover if Worker-3 legitimately took ownership while Worker-2 was probing dead Worker-1!
       const ctx2 = new CordisContext()
+      const ctx3 = new CordisContext()
       let worker1Alive = true
       const svcW2 = new TenantPgSessionPersistenceService(ctx2, pool, uAlice.id, 'worker-2', {
-        isNodeAlive: async (nid) => (nid === 'worker-1' ? worker1Alive : false),
+        isNodeAlive: async (nid) => (nid === 'worker-1' ? worker1Alive : nid === 'worker-3'),
       })
-      await expect(svcW2.open('sess-fence-1' as never, 'write')).rejects.toBeInstanceOf(SessionAlreadyOwnedError)
+      const sidFence1 = 'sess-fence-1' as Parameters<TenantPgSessionPersistenceService['open']>[0]
+      await expect(svcW2.open(sidFence1, 'write')).rejects.toBeInstanceOf(SessionAlreadyOwnedError)
 
+      // Simulate race: Worker-2 starts probing dead Worker-1, and BEFORE probe finishes, Worker-3 takes over!
+      const ctx2Racer = new CordisContext()
+      const ctx2Final = new CordisContext()
+      const svcW3 = new TenantPgSessionPersistenceService(ctx3, pool, uAlice.id, 'worker-3', {
+        isNodeAlive: async () => false,
+      })
+      const svcW2Racer = new TenantPgSessionPersistenceService(ctx2Racer, pool, uAlice.id, 'worker-2-racer', {
+        isNodeAlive: async () => {
+          // While racer probes dead worker-1, live worker-3 legitimately acquires fence=2!
+          await svcW3.open(sidFence1, 'write')
+          return false
+        },
+      })
+      await expect(svcW2Racer.open(sidFence1, 'write')).rejects.toBeInstanceOf(SessionAlreadyOwnedError)
+      expect(svcW3.logStore.getHeldFence('sess-fence-1')).toBe(2)
+
+      // Now Worker-3 crashes (alive=false) -> Worker-2 cleanly takes over via CAS (fence=3)
       worker1Alive = false
-      const takeoverHandle = await svcW2.open('sess-fence-1' as never, 'write')
-      expect(svcW2.logStore.getHeldFence('sess-fence-1')).toBe(2)
+      const svcW2Final = new TenantPgSessionPersistenceService(ctx2Final, pool, uAlice.id, 'worker-2', {
+        isNodeAlive: async () => false,
+      })
+      const takeoverHandle = await svcW2Final.open(sidFence1, 'write')
+      expect(svcW2Final.logStore.getHeldFence('sess-fence-1')).toBe(3)
 
       // 5. Zombie Worker-1 calls renewLeases() with stale fence=1 -> MUST renew 0 rows & evict local stale writer!
       const renewRes = await storeW1.renewLeases()
@@ -270,11 +378,16 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
         ]),
       ).rejects.toMatchObject({ code: 'SESSION_OWNERSHIP_LOST' })
 
-      // 7. Worker-2 writes cleanly with fence=2 and closes handle
+      // 7. Worker-2 writes cleanly with fence=3 and closes handle
       await takeoverHandle.append([
-        { seq: 1, type: 'response', timestamp: Date.now(), text: 'Worker-2 正常接管写入成功' } as never,
+        { seq: 1, type: 'response', timestamp: Date.now(), text: 'Worker-2 正常接管写入成功' } as unknown as Parameters<
+          typeof takeoverHandle.append
+        >[0][number],
       ])
       await takeoverHandle.close()
+      await ctx2Final.fiber.dispose()
+      await ctx2Racer.fiber.dispose()
+      await ctx3.fiber.dispose()
       await ctx2.fiber.dispose()
 
       // 8. PG CJK full-text search: Alice finds her session, Bob finds zero!
@@ -310,12 +423,34 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
     }
   })
 
-  it('enforces Gateway 413 body limit and NEVER replays non-idempotent POST on upstream 502 while retrying idempotent GET', async () => {
+  it('hardens Gateway against //host SSRF & TCP tunnel, malformed cookies, chunked 413, and post-connect ECONNRESET POST replay', async () => {
     let postHits = 0
+    let resetPostHits = 0
     let badWorkerGetHits = 0
     let goodWorkerGetHits = 0
+    let evilHttpHits = 0
+    let evilTcpHits = 0
+
+    const evilHttp = http.createServer((req, res) => {
+      evilHttpHits++
+      res.writeHead(200)
+      res.end('EVIL_HIT')
+    })
+    const evilTcp = net.createServer((sock) => {
+      evilTcpHits++
+      sock.end('EVIL_TCP')
+    })
 
     const badWorker = http.createServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/api/mock/reset') {
+        resetPostHits++
+        // Accept TCP connection, read body, then forcibly reset mid-flight (ECONNRESET)!
+        req.once('end', () => {
+          req.socket.destroy()
+        })
+        req.resume()
+        return
+      }
       req.resume()
       if (req.method === 'POST') {
         postHits++
@@ -331,6 +466,7 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
       req.resume()
       if (req.method === 'POST') {
         postHits++
+        if (req.url === '/api/mock/reset') resetPostHits++
       } else {
         goodWorkerGetHits++
       }
@@ -338,8 +474,12 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
       res.end(JSON.stringify({ ok: true, from: 'good-worker' }))
     })
 
+    await new Promise<void>((r) => evilHttp.listen(0, '127.0.0.1', () => r()))
+    await new Promise<void>((r) => evilTcp.listen(0, '127.0.0.1', () => r()))
     await new Promise<void>((r) => badWorker.listen(3291, '127.0.0.1', () => r()))
     await new Promise<void>((r) => goodWorker.listen(3292, '127.0.0.1', () => r()))
+    const evilHttpPort = (evilHttp.address() as net.AddressInfo).port
+    const evilTcpPort = (evilTcp.address() as net.AddressInfo).port
 
     const bus = new RedisClusterBus(REDIS_URL)
     let gw: Awaited<ReturnType<typeof startGatewayServer>> | undefined
@@ -367,7 +507,6 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
         startedAt: now,
         updatedAt: now,
       }
-      // Make badWorker least-loaded so Gateway picks it FIRST
       await bus.publishHeartbeat({ ...baseHb, nodeId: 'mock-bad-w1', endpointUrl: 'http://127.0.0.1:3291', activeUsers: 0 }, 60)
       await bus.publishHeartbeat({ ...baseHb, nodeId: 'mock-good-w2', endpointUrl: 'http://127.0.0.1:3292', activeUsers: 10 }, 60)
 
@@ -381,7 +520,39 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
         maxBodyBytes: 32 * 1024, // 32 KiB cap
       })
 
-      // 1. Oversized POST (> 32 KiB) MUST immediately fail with 413 Payload Too Large and 0 upstream hits
+      // 0a. P0-1: Protocol-relative `GET //evil-host/steal` MUST return 400 and NEVER touch evilHttp!
+      const rawSsrfResp = await new Promise<string>((resolve) => {
+        const s = net.connect({ host: '127.0.0.1', port: 3290 }, () => {
+          s.write(`GET //127.0.0.1:${evilHttpPort}/steal HTTP/1.1\r\nHost: 127.0.0.1:3290\r\nConnection: close\r\n\r\n`)
+        })
+        let buf = ''
+        s.on('data', (d) => (buf += d.toString('utf8')))
+        s.on('end', () => resolve(buf))
+      })
+      expect(rawSsrfResp).toMatch(/^HTTP\/1\.1 400 /)
+      expect(evilHttpHits).toBe(0)
+
+      // 0b. P0-1: Protocol-relative Upgrade `GET //evil-tcp/redis` MUST return 400 and NEVER open raw TCP tunnel!
+      const rawTunnelResp = await new Promise<string>((resolve) => {
+        const s = net.connect({ host: '127.0.0.1', port: 3290 }, () => {
+          s.write(
+            `GET //127.0.0.1:${evilTcpPort}/redis HTTP/1.1\r\nHost: 127.0.0.1:3290\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`,
+          )
+        })
+        let buf = ''
+        s.on('data', (d) => (buf += d.toString('utf8')))
+        s.on('end', () => resolve(buf))
+      })
+      expect(rawTunnelResp).toMatch(/^HTTP\/1\.1 400 /)
+      expect(evilTcpHits).toBe(0)
+
+      // 0c. Malformed percent-encoded cookie MUST NOT throw 500
+      const badCookieRes = await fetch('http://127.0.0.1:3290/api/dsh-server/health', {
+        headers: { cookie: 'dsh_session=%E0%A4%A' },
+      })
+      expect(badCookieRes.status).toBe(200)
+
+      // 1a. Oversized Content-Length POST (> 32 KiB) MUST immediately fail with 413 and 0 upstream hits
       const bigPayload = 'x'.repeat(64 * 1024)
       const res413 = await fetch('http://127.0.0.1:3290/api/mock/upload', {
         method: 'POST',
@@ -391,7 +562,29 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
       expect(res413.status).toBe(413)
       expect(postHits).toBe(0)
 
-      // 2. Non-idempotent POST hitting 502 on mock-bad-w1 MUST NOT replay onto mock-good-w2!
+      // 1b. Oversized chunked transfer-encoding POST (> 32 KiB) MUST return 413 without buffering OOM
+      const chunkedStatus = await new Promise<number>((resolve) => {
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port: 3290,
+            path: '/api/mock/chunked-upload',
+            method: 'POST',
+            headers: { 'transfer-encoding': 'chunked', 'content-type': 'application/octet-stream' },
+          },
+          (res) => {
+            res.resume()
+            resolve(res.statusCode ?? 0)
+          },
+        )
+        req.on('error', () => resolve(413))
+        req.write(Buffer.alloc(20 * 1024, 65))
+        req.write(Buffer.alloc(20 * 1024, 66))
+        req.end()
+      })
+      expect(chunkedStatus).toBe(413)
+
+      // 2a. Non-idempotent POST hitting 502 on mock-bad-w1 MUST NOT replay onto mock-good-w2!
       const resPost502 = await fetch('http://127.0.0.1:3290/api/mock/charge', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -399,6 +592,15 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
       })
       expect(resPost502.status).toBe(502)
       expect(postHits).toBe(1)
+
+      // 2b. Non-idempotent POST hitting post-connect ECONNRESET MUST NOT replay onto mock-good-w2!
+      const resPostReset = await fetch('http://127.0.0.1:3290/api/mock/reset', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ op: 'non-idempotent' }),
+      })
+      expect(resPostReset.status).toBe(502)
+      expect(resetPostHits).toBe(1)
 
       // 3. Idempotent GET hitting 502 on mock-bad-w1 MUST transparently fail over to mock-good-w2!
       const resGetOk = await fetch('http://127.0.0.1:3290/api/mock/read')
@@ -410,13 +612,167 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
       await bus.removeNode('mock-bad-w1').catch(() => {})
       await bus.removeNode('mock-good-w2').catch(() => {})
       await bus.close().catch(() => {})
+      evilHttp.close()
+      evilTcp.close()
       badWorker.close()
       goodWorker.close()
     }
   }, 30_000)
 
+  it('enforces Sandbox Runner atomic concurrency cap, queued-disconnect anti-zombie abort, and C proxy CRLF-safe Base64 CWD', async () => {
+    const sbx = await startSandboxRunnerServer({
+      nodeId: 'sandbox-sec-test',
+      host: '127.0.0.1',
+      port: 0,
+      advertiseUrl: 'http://127.0.0.1:4199',
+      dshHome: tmpRoot,
+      usersRoot,
+      maxConcurrentGlobal: 2,
+      maxConcurrentPerUser: 1,
+    })
+    const sbxPort = (sbx.server.address() as net.AddressInfo).port
+    const uid = 'u_sbx_sec_1'
+    const wsDir = path.join(usersRoot, uid, 'workspace')
+    await fs.mkdir(wsDir, { recursive: true })
+
+    const captureServer = net.createServer()
+    let capturedRawReq = ''
+    captureServer.on('connection', (sock) => {
+      sock.on('data', (d) => {
+        capturedRawReq += d.toString('utf8')
+        if (capturedRawReq.includes('\r\n\r\n')) {
+          sock.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+        }
+      })
+    })
+    await new Promise<void>((r) => captureServer.listen(0, '127.0.0.1', () => r()))
+    const capturePort = (captureServer.address() as net.AddressInfo).port
+
+    try {
+      // 1. P1-1a: Atomic concurrency cap (maxConcurrentPerUser=1, maxConcurrentGlobal=2) under 4 parallel executions
+      let peakActive = 0
+      const pollTimer = setInterval(() => {
+        const cur = sbx.getActiveCount()
+        if (cur > peakActive) peakActive = cur
+      }, 15)
+      try {
+        const auth = buildServiceAuthHeaders()
+        const specB64 = Buffer.from(
+          JSON.stringify({
+            userId: uid,
+            mode: 'workspace-write',
+            workspaceRoot: wsDir,
+            cwd: wsDir,
+            allowNetwork: false,
+            argv: ['sleep', '0.18'],
+          }),
+          'utf8',
+        ).toString('base64')
+        const runs = await Promise.all(
+          Array.from({ length: 4 }, () =>
+            runSpawnedCmd(
+              [
+                NATIVE_PROXY_BIN,
+                '--host',
+                '127.0.0.1',
+                '--port',
+                String(sbxPort),
+                '--auth-ts',
+                auth['x-dsh-service-ts']!,
+                '--auth-sig',
+                auth['x-dsh-service-sig']!,
+                '--spec-b64',
+                specB64,
+              ],
+              wsDir,
+            ),
+          ),
+        )
+        expect(runs.every((r) => r.code === 0)).toBe(true)
+        expect(peakActive).toBeLessThanOrEqual(1)
+      } finally {
+        clearInterval(pollTimer)
+      }
+
+      // 2. P1-1b: Disconnecting a queued sandbox client MUST abort the waiter and NEVER spawn a zombie bwrap!
+      const zombieMarker = path.join(wsDir, 'zombie_should_not_exist.txt')
+      const openRawSbx = (argv: string[]) => {
+        const auth = buildServiceAuthHeaders()
+        const specB64 = Buffer.from(
+          JSON.stringify({
+            userId: uid,
+            mode: 'workspace-write',
+            workspaceRoot: wsDir,
+            cwd: wsDir,
+            allowNetwork: false,
+            argv,
+          }),
+          'utf8',
+        ).toString('base64')
+        const sock = net.connect({ host: '127.0.0.1', port: sbxPort }, () => {
+          sock.write(
+            `GET /internal/sandbox/stream HTTP/1.1\r\n` +
+              `Host: 127.0.0.1:${sbxPort}\r\n` +
+              `Connection: Upgrade\r\n` +
+              `Upgrade: dsh-sandbox\r\n` +
+              `X-Dsh-Sandbox-Spec: ${specB64}\r\n` +
+              `X-Dsh-Sandbox-Cwd-B64: ${Buffer.from(wsDir, 'utf8').toString('base64')}\r\n` +
+              `X-Dsh-Service-Ts: ${auth['x-dsh-service-ts']}\r\n` +
+              `X-Dsh-Service-Sig: ${auth['x-dsh-service-sig']}\r\n\r\n`,
+          )
+        })
+        return sock
+      }
+      const s1 = openRawSbx(['sleep', '0.4'])
+      await new Promise((r) => setTimeout(r, 120))
+      const s2 = openRawSbx(['sh', '-c', `echo ZOMBIE > "${zombieMarker}"`])
+      await new Promise((r) => setTimeout(r, 60))
+      s2.destroy()
+      await new Promise((r) => setTimeout(r, 650))
+      s1.destroy()
+      const zombieExists = await fs
+        .access(zombieMarker)
+        .then(() => true)
+        .catch(() => false)
+      expect(zombieExists).toBe(false)
+
+      // 3. P1-2: Native C proxy MUST Base64-encode CWD (zero CRLF injection, exact byte-for-byte decode, zero NUL padding!)
+      const evilDir = path.join(wsDir, 'dir\r\nX-Injected-Header: PWNED')
+      await fs.mkdir(evilDir, { recursive: true })
+      const auth = buildServiceAuthHeaders()
+      const specB64 = Buffer.from(
+        JSON.stringify({ userId: uid, mode: 'read-only', workspaceRoot: wsDir, cwd: wsDir, argv: ['true'] }),
+        'utf8',
+      ).toString('base64')
+      await runSpawnedCmd(
+        [
+          NATIVE_PROXY_BIN,
+          '--host',
+          '127.0.0.1',
+          '--port',
+          String(capturePort),
+          '--auth-ts',
+          auth['x-dsh-service-ts']!,
+          '--auth-sig',
+          auth['x-dsh-service-sig']!,
+          '--spec-b64',
+          specB64,
+        ],
+        evilDir,
+      )
+      expect(capturedRawReq).not.toContain('\r\nX-Injected-Header:')
+      const b64Match = /X-Dsh-Sandbox-Cwd-B64:\s*([^\r\n]+)/i.exec(capturedRawReq)
+      expect(b64Match?.[1]).toBeTruthy()
+      const decodedCwd = Buffer.from(b64Match![1]!, 'base64').toString('utf8')
+      expect(decodedCwd).toBe(evilDir)
+    } finally {
+      captureServer.close()
+      await sbx.close().catch(() => {})
+    }
+  }, 30_000)
+
   it(
-    'runs complete end-to-end cluster: anti-spoofing, cross-Gateway logout/password, real WS /api/remote.mux, real DSH RPC + 4 Seams + native C proxy -> Redis Sandbox Pool + live failover continuation',
+    'runs complete end-to-end cluster: anti-spoofing, 2-Gateway Redis revocation, real WS /api/remote.mux RBAC, real DSH RPC + 4 Seams + native C proxy -> Redis Sandbox Pool + Control Plane live role/quota & failover',
     async () => {
       process.env.DSH_HOME = tmpRoot
       process.env.DSH_USERS_ROOT = usersRoot
@@ -427,6 +783,7 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
       let worker1: Awaited<ReturnType<typeof startWorkerServer>> | undefined
       let worker2: Awaited<ReturnType<typeof startWorkerServer>> | undefined
       let gateway: Awaited<ReturnType<typeof startGatewayServer>> | undefined
+      let gateway2: Awaited<ReturnType<typeof startGatewayServer>> | undefined
       let cp: Awaited<ReturnType<typeof startControlPlaneServer>> | undefined
       let worker1Closed = false
       let worker2Closed = false
@@ -478,11 +835,21 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
           trustedHosts: ['127.0.0.1', 'localhost'],
         })
 
+        // Boot TWO independent Gateways to prove real cross-Gateway Redis Pub/Sub `revoke_token`!
         gateway = await startGatewayServer({
           nodeId: 'gateway-test-1',
           host: '127.0.0.1',
           port: 3180,
           advertiseUrl: 'http://127.0.0.1:3180',
+          databaseUrl: TEST_DB_URL,
+          redisUrl: REDIS_URL,
+          controlPlaneUrl: 'http://127.0.0.1:3190',
+        })
+        gateway2 = await startGatewayServer({
+          nodeId: 'gateway-test-2',
+          host: '127.0.0.1',
+          port: 3189,
+          advertiseUrl: 'http://127.0.0.1:3189',
           databaseUrl: TEST_DB_URL,
           redisUrl: REDIS_URL,
           controlPlaneUrl: 'http://127.0.0.1:3190',
@@ -499,11 +866,17 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
           usersRoot,
         })
 
-        // Seed admin, alice, bob
+        // Seed admin, demotable admin2, alice, bob
         const admin = await cp.store.createUser({
           username: 'admin',
           password: 'password123',
           displayName: 'Cluster Admin',
+          role: 'admin',
+        })
+        const admin2 = await cp.store.createUser({
+          username: 'admin2',
+          password: 'password123',
+          displayName: 'Temp Admin',
           role: 'admin',
         })
         const alice = await cp.store.createUser({
@@ -520,6 +893,7 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
         })
 
         const adminSess = await cp.store.createAuthSession({ userId: admin.id, ttlSec: 3600 })
+        const admin2Sess = await cp.store.createAuthSession({ userId: admin2.id, ttlSec: 3600 })
         const aliceSess1 = await cp.store.createAuthSession({ userId: alice.id, ttlSec: 3600 })
         const aliceSess2 = await cp.store.createAuthSession({ userId: alice.id, ttlSec: 3600 })
         const bobSess = await cp.store.createAuthSession({ userId: bob.id, ttlSec: 3600 })
@@ -535,8 +909,18 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
         })
         expect(spoofRes.status).toBe(401)
 
-        // ── 2. CROSS-GATEWAY PASSWORD CHANGE & LOGOUT REVOCATION ─────────────────────────
-        // Password change on aliceSess1 MUST keep aliceSess1 alive while IMMEDIATELY revoking aliceSess2!
+        // ── 2. TRUE CROSS-2-GATEWAY PASSWORD CHANGE & LOGOUT REVOCATION (Redis Pub/Sub) ─
+        // Warm Gateway-2 authCache with aliceSess2 & bobSess BEFORE revoking on Gateway-1!
+        expect(
+          (await fetch('http://127.0.0.1:3189/api/dsh-server/auth/me', { headers: { cookie: `dsh_session=${aliceSess2.token}` } }))
+            .status,
+        ).toBe(200)
+        expect(
+          (await fetch('http://127.0.0.1:3189/api/dsh-server/auth/me', { headers: { cookie: `dsh_session=${bobSess.token}` } }))
+            .status,
+        ).toBe(200)
+
+        // Password change on aliceSess1 via Gateway-1 keeps aliceSess1 alive while revoking aliceSess2 on BOTH Gateways!
         const pwRes = await fetch('http://127.0.0.1:3180/api/dsh-server/account/password', {
           method: 'POST',
           headers: {
@@ -546,35 +930,49 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
           body: JSON.stringify({ currentPassword: 'password123', newPassword: 'newpassword456' }),
         })
         expect(pwRes.status).toBe(200)
-        // Wait briefly for Redis Pub/Sub revoke_token delivery
-        await new Promise((r) => setTimeout(r, 80))
+        await new Promise((r) => setTimeout(r, 120))
 
-        const aliceSess1AfterPw = await fetch('http://127.0.0.1:3180/api/dsh-server/auth/me', {
-          headers: { cookie: `dsh_session=${aliceSess1.token}` },
-        })
-        expect(aliceSess1AfterPw.status).toBe(200)
+        expect(
+          (await fetch('http://127.0.0.1:3180/api/dsh-server/auth/me', { headers: { cookie: `dsh_session=${aliceSess1.token}` } }))
+            .status,
+        ).toBe(200)
+        expect(
+          (await fetch('http://127.0.0.1:3189/api/dsh-server/auth/me', { headers: { cookie: `dsh_session=${aliceSess2.token}` } }))
+            .status,
+        ).toBe(401)
 
-        const aliceSess2AfterPw = await fetch('http://127.0.0.1:3180/api/dsh-server/auth/me', {
-          headers: { cookie: `dsh_session=${aliceSess2.token}` },
-        })
-        expect(aliceSess2AfterPw.status).toBe(401)
-
-        // Logout on bobSess via Gateway MUST revoke bobSess in PG AND Gateway authCache immediately!
-        const bobCheckBefore = await fetch('http://127.0.0.1:3180/api/dsh-server/auth/me', {
-          headers: { cookie: `dsh_session=${bobSess.token}` },
-        })
-        expect(bobCheckBefore.status).toBe(200)
-
+        // Logout on bobSess via Gateway-1 MUST evict bobSess on Gateway-2 via Redis Pub/Sub immediately!
         const bobLogoutRes = await fetch('http://127.0.0.1:3180/api/dsh-server/auth/logout', {
           method: 'POST',
           headers: { cookie: `dsh_session=${bobSess.token}` },
         })
         expect(bobLogoutRes.status).toBe(200)
+        await new Promise((r) => setTimeout(r, 120))
 
-        const bobCheckAfter = await fetch('http://127.0.0.1:3180/api/dsh-server/auth/me', {
-          headers: { cookie: `dsh_session=${bobSess.token}` },
+        expect(
+          (await fetch('http://127.0.0.1:3189/api/dsh-server/auth/me', { headers: { cookie: `dsh_session=${bobSess.token}` } }))
+            .status,
+        ).toBe(401)
+
+        // ── 2b. CONTROL PLANE PASSWORD RESET & ROLE DEMOTION LIVE ENFORCEMENT (P1-4) ────
+        const bobSessReset = await cp.store.createAuthSession({ userId: bob.id, ttlSec: 3600 })
+        // Warm Gateway-2 authCache with bobSessReset
+        expect(
+          (await fetch('http://127.0.0.1:3189/api/dsh-server/auth/me', { headers: { cookie: `dsh_session=${bobSessReset.token}` } }))
+            .status,
+        ).toBe(200)
+        // Admin resets Bob's password via Control Plane -> Gateway-2 MUST reject cached token immediately!
+        const cpResetRes = await fetch(`http://127.0.0.1:3190/api/ops/users/${bob.id}`, {
+          method: 'PATCH',
+          headers: { cookie: `dsh_session=${adminSess.token}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ password: 'admin-reset-password-999' }),
         })
-        expect(bobCheckAfter.status).toBe(401)
+        expect(cpResetRes.status).toBe(200)
+        await new Promise((r) => setTimeout(r, 120))
+        expect(
+          (await fetch('http://127.0.0.1:3189/api/dsh-server/auth/me', { headers: { cookie: `dsh_session=${bobSessReset.token}` } }))
+            .status,
+        ).toBe(401)
 
         // ── 3. BRANCH 2: GET / renders __DSH_BOOT__ with ZERO UserHost wakeups ───────────
         const idxRes = await fetch('http://127.0.0.1:3180/', {
@@ -589,7 +987,7 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
         expect(worker1.userHostManager.getStats().activeUsers).toBe(0)
         expect(worker2.userHostManager.getStats().activeUsers).toBe(0)
 
-        // ── 4. TRUE E2E WEBSOCKET `/api/remote.mux` THROUGH GATEWAY -> WORKER -> USERHOST ─
+        // ── 4. TRUE E2E WEBSOCKET `/api/remote.mux` + NEGATIVE WS RBAC (P0-2) ───────────
         const { ws: aliceWs1, firstItem: readyFrame } = await openMuxStreamAndAwaitItem(
           `ws://127.0.0.1:3180/api/remote.mux?dsh_session=${encodeURIComponent(aliceSess1.token)}`,
           { streamId: 'ev1', endpoint: '$events', payload: { args: {} } },
@@ -598,41 +996,69 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
         expect((readyFrame.value as { type?: string }).type).toBe('ready')
         aliceWs1.close()
 
+        // P0-2: Unauthorized WS stream endpoints MUST return FORBIDDEN via `openWireStream` RBAC guard!
+        for (const forbiddenStream of ['pluginManager/watch', 'connectorAccounts/watch', 'account/watch']) {
+          const { ws: deniedWs, firstItem: deniedFrame } = await openMuxStreamAndAwaitItem(
+            `ws://127.0.0.1:3180/api/remote.mux?dsh_session=${encodeURIComponent(aliceSess1.token)}`,
+            { streamId: 'deny-1', endpoint: forbiddenStream, payload: { args: {} } },
+          )
+          expect(deniedFrame.type).toBe('error')
+          expect((deniedFrame.error as { code?: string })?.code).toBe('FORBIDDEN')
+          deniedWs.close()
+        }
+
         // Confirm UserHost was lazily woken ONLY on Alice's sticky Worker
         const stickyWorker = aliceWorker1 === 'worker-test-1' ? worker1 : worker2
         const aliceHost = stickyWorker.userHostManager.getIfLoaded(alice.id)
         expect(aliceHost).toBeDefined()
 
-        // ── 5. SECURITY: UserHost env stripped of secrets & terminal-controller disabled ──
-        const hostEnv = (aliceHost!.ctx as unknown as { get?: (k: string) => unknown }).get?.(
-          DSH_LAUNCH_ENVIRONMENT_KEY,
-        ) as LaunchEnvironmentSnapshot | undefined
+        // ── 5. SECURITY: UserHost env stripped of secrets & dangerous plugins disabled ───
+        const ctxGet = (aliceHost!.ctx as { get?: (k: unknown) => unknown }).get?.bind(aliceHost!.ctx)
+        const hostEnv = ctxGet?.(DSH_LAUNCH_ENVIRONMENT_KEY) as LaunchEnvironmentSnapshot | undefined
         expect(hostEnv).toBeDefined()
         expect(hostEnv?.get('DATABASE_URL')).toBeUndefined()
         expect(hostEnv?.get('REDIS_URL')).toBeUndefined()
         expect(hostEnv?.get('DSH_INTERNAL_SECRET')).toBeUndefined()
         expect(hostEnv?.get('DSH_SERVER_KEY_ENCRYPTION_SECRET')).toBeUndefined()
         expect(hostEnv?.get('HOME')?.value).toContain(alice.id)
-        expect((aliceHost!.ctx as unknown as { get?: (k: string) => unknown }).get?.('terminalController')).toBeUndefined()
+        expect(ctxGet?.('terminalController')).toBeUndefined()
+        expect(ctxGet?.('deepseekAccount')).toBeUndefined()
+        expect(ctxGet?.('connectorAccounts')).toBeUndefined()
 
-        // ── 6. TRUE E2E DSH HTTP RPCs + DEFAULT-DENY RBAC + QUOTA THROUGH GATEWAY ────────
+        // ── 6. TRUE E2E DSH HTTP RPCs + DEFAULT-DENY RBAC + QUOTA + ROLE DEMOTION ───────
         const aliceCookie = `dsh_session=${aliceSess1.token}`
 
         // Default-Deny RBAC over REAL HTTP wire RPC: `permissionPresets/set` with `danger-full-access`
-        // MUST reach UserHost's `typertGateway` (HTTP 200 RPC envelope) and be rejected with FORBIDDEN code!
         const presetDenied = await callDshRpc('http://127.0.0.1:3180', aliceCookie, 'permissionPresets/set', {
-          sessionId: 'x',
-          preset: 'danger-full-access',
+          request: { sessionId: 'x', preset: 'danger-full-access' },
         })
         expect(presetDenied.status).toBe(200)
         expect(presetDenied.body.result?.ok).toBe(false)
         expect(presetDenied.body.result?.error?.code).toBe('FORBIDDEN')
         expect(presetDenied.body.result?.error?.message ?? '').toMatch(/danger-full-access|workspace-auto|prohibited/i)
 
+        // Warm admin2 UserHost demoted to `user` via Control Plane MUST IMMEDIATELY lose admin privilege!
+        const admin2Cookie = `dsh_session=${admin2Sess.token}`
+        const warmAdmin2 = await callDshRpc('http://127.0.0.1:3180', admin2Cookie, 'workspace/initializeDefault', {})
+        expect(warmAdmin2.status).toBe(200)
+        const demoteRes = await fetch(`http://127.0.0.1:3190/api/ops/users/${admin2.id}`, {
+          method: 'PATCH',
+          headers: { cookie: `dsh_session=${adminSess.token}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ role: 'user' }),
+        })
+        expect(demoteRes.status).toBe(200)
+        await new Promise((r) => setTimeout(r, 120))
+        const demotedAttempt = await callDshRpc('http://127.0.0.1:3180', admin2Cookie, 'permissionPresets/set', {
+          request: { sessionId: 'x', preset: 'danger-full-access' },
+        })
+        expect(demotedAttempt.status).toBe(200)
+        expect(demotedAttempt.body.result?.ok).toBe(false)
+        expect(demotedAttempt.body.result?.error?.code).toBe('FORBIDDEN')
+
         // Default-Deny RBAC inside UserHost `typertGateway.dispatchRpc` for unmounted/admin-only namespaces
-        const aliceGw = (aliceHost!.ctx as unknown as {
-          get?: (k: string) => { dispatchRpc?: (ep: string, input: unknown) => Promise<{ ok: boolean; error?: { code?: string; message?: string } }> }
-        }).get?.('typertGateway')
+        const aliceGw = ctxGet?.('typertGateway') as
+          | { dispatchRpc?: (ep: string, input: unknown) => Promise<{ ok: boolean; error?: { code?: string; message?: string } }> }
+          | undefined
         for (const forbiddenEp of ['dynamicCordisRunner/list', 'desktopFiles/list', 'cuaAccess/status', 'connectors/list']) {
           const deniedRes = await aliceGw!.dispatchRpc!(forbiddenEp, { args: {} })
           expect(deniedRes.ok).toBe(false)
@@ -654,14 +1080,18 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
         expect(wsObj?.path).toContain(alice.id)
 
         // Real Seam 1 (`session-persistence-pg`): create a session inside Alice's UserHost -> persisted in PG!
+        type CreateSessionHeader = Parameters<TenantPgSessionPersistenceService['create']>[0]
+        type AppendEventItem = Parameters<Awaited<ReturnType<TenantPgSessionPersistenceService['create']>>['append']>[0][number]
+        type OpenSessionId = Parameters<TenantPgSessionPersistenceService['open']>[0]
+
         const createdSession = await aliceHost!.persistence.create({
           id: 'sess-e2e-failover-1',
           version: 4,
           cwd: wsObj!.path!,
           createdAt: Date.now(),
-        } as never)
+        } as unknown as CreateSessionHeader)
         await createdSession.append([
-          { seq: 0, type: 'prompt', timestamp: Date.now(), text: 'hello before worker failover' } as never,
+          { seq: 0, type: 'prompt', timestamp: Date.now(), text: 'hello before worker failover' } as unknown as AppendEventItem,
         ])
         await createdSession.flush()
 
@@ -686,18 +1116,38 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
         expect(quotaDenied.body.result?.ok).toBe(false)
         expect(quotaDenied.body.result?.error?.code).toBe('DAILY_REQUEST_LIMIT_REACHED')
 
-        // ── 7. TRUE SEAM 4: UserHost `ctx.sandbox.confine()` -> Native C Proxy -> Redis Sandbox Pool ─
+        // ── 7. TRUE SEAM 4: UserHost `ctx.sandbox.confine()` + Live allowSandboxNetwork ─
         expect(isNativeSandboxProxyAvailable()).toBe(true)
-        const sandboxSvc = (aliceHost!.ctx as unknown as {
-          get?: (k: string) => { confine?: (argv: readonly string[], policy: Record<string, unknown>) => Promise<{ argv: string[] }> }
-        }).get?.('sandbox')
+        const sandboxSvc = ctxGet?.('sandbox') as
+          | { confine?: (argv: readonly string[], policy: Record<string, unknown>) => Promise<{ argv: string[] }> }
+          | undefined
         expect(sandboxSvc?.confine).toBeTypeOf('function')
 
+        // Verify live `allowSandboxNetwork` toggle reflects immediately on warm UserHost (P1-4c)!
         const aliceWs = path.join(usersRoot, alice.id, 'workspace')
+        const aliceWithNet = (await cp.store.updateQuota(alice.id, { allowSandboxNetwork: true }))!
+        await stickyWorker.userHostManager.acquire(alice, aliceWithNet)
+        const netOnConfined = await sandboxSvc!.confine!(['echo', 'net-on'], {
+          mode: 'workspace-write',
+          workspaceRoot: aliceWs,
+        })
+        const netOnSpecIdx = netOnConfined.argv.indexOf('--spec-b64') + 1
+        const netOnSpec = JSON.parse(Buffer.from(netOnConfined.argv[netOnSpecIdx]!, 'base64').toString('utf8')) as {
+          allowNetwork: boolean
+        }
+        expect(netOnSpec.allowNetwork).toBe(true)
+
+        const aliceNoNet = (await cp.store.updateQuota(alice.id, { allowSandboxNetwork: false }))!
+        await stickyWorker.userHostManager.acquire(alice, aliceNoNet)
         const confined = await sandboxSvc!.confine!(
           ['bash', '-c', 'echo NATIVE_C_E2E_OK && test ! -e /app && test ! -e /etc/shadow && pwd'],
           { mode: 'workspace-write', workspaceRoot: aliceWs, sessionId: 'sess-e2e-failover-1' },
         )
+        const netOffSpecIdx = confined.argv.indexOf('--spec-b64') + 1
+        const netOffSpec = JSON.parse(Buffer.from(confined.argv[netOffSpecIdx]!, 'base64').toString('utf8')) as {
+          allowNetwork: boolean
+        }
+        expect(netOffSpec.allowNetwork).toBe(false)
         // Confirm native C binary (NOT node proxy-client.js) was chosen AND dynamic Redis endpoint resolved!
         expect(confined.argv[0]).toMatch(/dsh-sandbox-proxy$/)
         const execOut = await runSpawnedCmd(confined.argv, aliceWs)
@@ -720,7 +1170,7 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
         }
         expect(clusterData.summary.sharedWorkers).toBeGreaterThanOrEqual(2)
         expect(clusterData.summary.sandboxNodes).toBeGreaterThanOrEqual(2)
-        expect(clusterData.summary.gateways).toBeGreaterThanOrEqual(1)
+        expect(clusterData.summary.gateways).toBeGreaterThanOrEqual(2)
 
         // Long-running native C proxy command killed cleanly via Control Plane API -> exit 137
         const sleepConfined = await sandboxSvc!.confine!(
@@ -795,10 +1245,10 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
         // Survivor UserHost opens Alice's session for write -> bumps owner_fence & appends continuation event!
         const survivorAliceHost = survivor.userHostManager.getIfLoaded(alice.id)
         expect(survivorAliceHost).toBeDefined()
-        const resumedHandle = await survivorAliceHost!.persistence.open('sess-e2e-failover-1' as never, 'write')
+        const resumedHandle = await survivorAliceHost!.persistence.open('sess-e2e-failover-1' as OpenSessionId, 'write')
         expect(survivorAliceHost!.persistence.logStore.getHeldFence('sess-e2e-failover-1')).toBeGreaterThanOrEqual(2)
         await resumedHandle.append([
-          { seq: 1, type: 'response', timestamp: Date.now(), text: 'continued seamlessly on survivor worker' } as never,
+          { seq: 1, type: 'response', timestamp: Date.now(), text: 'continued seamlessly on survivor worker' } as unknown as AppendEventItem,
         ])
         const allEvents = await resumedHandle.read(0)
         expect(allEvents.events).toHaveLength(2)
@@ -819,6 +1269,7 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
         if (!worker1Closed) await worker1?.close().catch(() => {})
         if (!worker2Closed) await worker2?.close().catch(() => {})
         await gateway?.close().catch(() => {})
+        await gateway2?.close().catch(() => {})
         await sandbox1?.close().catch(() => {})
         await sandbox2?.close().catch(() => {})
         await cp?.close().catch(() => {})
