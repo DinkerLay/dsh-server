@@ -2,14 +2,24 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { QuotaConcurrencyManager } from '@dsh-server/quota'
+import { QuotaConcurrencyManager, SandboxExecutionQueue } from '@dsh-server/quota'
 import {
   assertPathInsideRoot,
   isBwrapAvailable,
   runInUserSandbox,
   SandboxContainmentError,
 } from '@dsh-server/sandbox'
-import { evaluateMethodPolicy } from '@dsh-server/server-plugin'
+import {
+  applyUiRoleGate,
+  assertPublicFetchUrl,
+  calculateDirectorySizeBytes,
+  evaluateMethodPolicy,
+  filterStreamFrameForUser,
+  installLlmByokBridge,
+  runWithUserContext,
+  SsrfBlockedError,
+  StrictUserSandboxedFileSystem,
+} from '@dsh-server/server-plugin'
 import {
   createPgPool,
   DshServerStore,
@@ -432,4 +442,323 @@ describe('Encrypted Per-User BYOK & Platform LLM API Key Management (DeepSeek / 
     expect(await store.resolveEffectiveProviderKey(carol.id, 'anthropic')).toBeUndefined()
   })
 })
+
+describe('P0-1: Runtime BYOK LLM Injection, Real Token Accounting & Daily Token Budget Gate', () => {
+  it('injects per-user BYOK keys concurrently across users, logs real tokens to PG, and blocks when dailyTokenLimit exceeded', async () => {
+    const bob = (await store.findUserByUsername('bob'))!
+    const carol = (await store.findUserByUsername('carol'))!
+    await store.claimResource('session', 'sess_bob_llm', bob.id)
+    await store.claimResource('session', 'sess_carol_llm', carol.id)
+
+    const qm = new QuotaConcurrencyManager(store)
+
+    // Minimal mock Cordis context exposing `credentials` + `llm/stream` waterfall
+    const listeners = new Map<string, Array<(...args: any[]) => any>>()
+    const mockCreds = {
+      async resolve(ref: string) {
+        return { value: `HOST_FALLBACK_${ref}`, source: 'env' }
+      },
+      async describe() {
+        return { configured: false, writable: false }
+      },
+      async readRecord() {
+        return undefined
+      },
+      async describeRecord() {
+        return { configured: false, writable: false }
+      },
+    }
+    const mockCtx: any = {
+      get: (k: string) => (k === 'credentials' ? mockCreds : undefined),
+      inject: (_deps: string[], cb: (c: any) => void) => cb(mockCtx),
+      effect: () => () => {},
+      on: (event: string, fn: (...args: any[]) => any) => {
+        const arr = listeners.get(event) ?? []
+        arr.push(fn)
+        listeners.set(event, arr)
+        return () => {}
+      },
+    }
+
+    installLlmByokBridge(mockCtx, store, qm)
+    const llmHook = listeners.get('llm/stream')?.[0]
+    expect(llmHook).toBeDefined()
+
+    let upstreamCalls = 0
+    const runMockLlmCall = async (sessionId: string, provider: string, model: string) => {
+      const seenKeys: Record<string, unknown> = {}
+      const chunks: any[] = []
+      const stream = llmHook!(
+        { sessionId, provider, model },
+        () =>
+          (async function* () {
+            upstreamCalls += 1
+            // Simulate async yields inside adapter while resolving per-user credentials
+            await new Promise((r) => setTimeout(r, 10))
+            seenKeys.deepseek = (await mockCreds.resolve('DEEPSEEK_API_KEY'))?.value
+            await new Promise((r) => setTimeout(r, 10))
+            seenKeys.anthropic = (await mockCreds.readRecord('llm-pi-ai/anthropic'))?.key
+            seenKeys.gemini = (await mockCreds.readRecord('llm-pi-ai/gemini'))?.key
+            yield { type: 'text-delta', text: `hello-${sessionId}` }
+            yield {
+              type: 'usage',
+              usage: { inputTokens: 1200, cacheReadTokens: 300, outputTokens: 500 },
+            }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          })(),
+      )
+      for await (const ch of stream) chunks.push(ch)
+      return { seenKeys, chunks }
+    }
+
+    // Fire Bob and Carol concurrently -> zero cross-user key bleed!
+    const [bobRes, carolRes] = await Promise.all([
+      runMockLlmCall('sess_bob_llm', 'deepseek', 'deepseek-reasoner'),
+      runMockLlmCall('sess_carol_llm', 'gemini', 'gemini-2.5-pro'),
+    ])
+
+    expect(bobRes.seenKeys.deepseek).toBe('sk-bob-deepseek-abcdef9999')
+    expect(bobRes.seenKeys.anthropic).toBe('sk-ant-bob-claude-secret1234')
+    expect(carolRes.seenKeys.deepseek).toBe('sk-platform-deepseek-1234567890')
+    expect(carolRes.seenKeys.gemini).toBe('AIzaSyCarolGeminiKey998877')
+    expect(carolRes.seenKeys.anthropic).toBeUndefined()
+
+    // Wait briefly for fire-and-forget usage persistence
+    await new Promise((r) => setTimeout(r, 80))
+    const bobUsage = await store.getUserUsageSummary(bob.id, 7)
+    expect(bobUsage.today.promptTokens).toBe(1500)
+    expect(bobUsage.today.completionTokens).toBe(500)
+    expect(bobUsage.today.totalTokens).toBe(2000)
+
+    // Lower Carol's dailyTokenLimit below her already-consumed 2000 tokens -> next LLM call MUST be gated!
+    await store.updateQuota(carol.id, { dailyTokenLimit: 1000 })
+    const callsBefore = upstreamCalls
+    const gated = await runMockLlmCall('sess_carol_llm', 'gemini', 'gemini-2.5-pro')
+    expect(upstreamCalls).toBe(callsBefore)
+    expect(gated.chunks[0]?.type).toBe('finish')
+    expect(gated.chunks[0]?.reason?.failure?.code).toBe('RATE_LIMIT')
+  })
+})
+
+describe('P0-2, P0-3, P0-4: Stream Frame Isolation, Frontend UI Role Gate & SSRF Protection', () => {
+  it('filters multi-tenant WebSocket stream frames & $events waterfall prompts strictly to owning user', async () => {
+    const lookup = {
+      ownsSession: async (sid: string) => sid.startsWith('bob_'),
+      ownsWorkspace: async (wid: string) => wid.startsWith('ws_bob_'),
+    }
+
+    // workspace.follow: strips Carol's workspace and Carol's nested session
+    const wsRes = await filterStreamFrameForUser(
+      'workspace.follow',
+      {
+        workspaces: [
+          { id: 'ws_bob_1', sessions: ['bob_s1', 'carol_s1'] },
+          { id: 'ws_carol_1', sessions: ['carol_s2'] },
+        ],
+      },
+      lookup,
+    )
+    expect(wsRes.keep).toBe(true)
+    expect((wsRes.value as any).workspaces).toEqual([{ id: 'ws_bob_1', sessions: ['bob_s1'] }])
+
+    // sessionStatus.follow: strips Carol's statuses from map
+    const stRes = await filterStreamFrameForUser(
+      'sessionStatus.follow',
+      { statuses: { bob_s1: 'running', carol_s1: 'running' } },
+      lookup,
+    )
+    expect(stRes.keep).toBe(true)
+    expect((stRes.value as any).statuses).toEqual({ bob_s1: 'running' })
+
+    // $events.stream: ready frame kept; Bob's waterfall kept; Carol's waterfall dropped!
+    expect((await filterStreamFrameForUser('$events.stream', { type: 'ready' }, lookup)).keep).toBe(true)
+    expect(
+      (await filterStreamFrameForUser('$events.stream', { type: 'waterfall', agentId: 'bob_s1' }, lookup)).keep,
+    ).toBe(true)
+    expect(
+      (await filterStreamFrameForUser('$events.stream', { type: 'waterfall', agentId: 'carol_s1' }, lookup)).keep,
+    ).toBe(false)
+  })
+
+  it('strips admin-only client plugins from __DSH_BOOT__ for non-admins without mutating shared graph', () => {
+    const sharedGraph = {
+      entries: [
+        { id: '@deepseek-ai/dsh-client-ui-conversation' },
+        { id: '@deepseek-ai/dsh-cordis-client-runner' },
+        { id: '@deepseek-ai/dsh-client-ui-plugin-manager' },
+        { id: '@deepseek-ai/dsh-client-ui-settings-models' },
+      ],
+    }
+    const userTable: any[] = [{ kind: 'global', name: '__DSH_BOOT__', value: sharedGraph }]
+    const res = applyUiRoleGate(userTable, 'user')
+    expect(res.removed).toHaveLength(3)
+    expect(userTable[0].value.entries.map((e: any) => e.id)).toEqual(['@deepseek-ai/dsh-client-ui-conversation'])
+    // Shared graph MUST remain untouched for admins!
+    expect(sharedGraph.entries).toHaveLength(4)
+
+    const adminTable: any[] = [{ kind: 'global', name: '__DSH_BOOT__', value: sharedGraph }]
+    expect(applyUiRoleGate(adminTable, 'admin').removed).toHaveLength(0)
+    expect(adminTable[0].value.entries).toHaveLength(4)
+  })
+
+  it('blocks loopback, RFC1918, cloud metadata, IPv6-mapped loopback, non-HTTP schemes, and DNS rebinding in web_fetch', async () => {
+    const blockedUrls = [
+      'http://127.0.0.1:3080/api/dsh-server/health',
+      'http://localhost:5432/',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://metadata.google.internal/computeMetadata/v1/',
+      'http://10.0.0.1/internal',
+      'http://172.16.5.4/secret',
+      'http://192.168.1.1/admin',
+      'http://[::1]:3080/',
+      'http://[::ffff:127.0.0.1]/',
+      'file:///etc/passwd',
+    ]
+    for (const u of blockedUrls) {
+      await expect(assertPublicFetchUrl(u), `expected SSRF block for ${u}`).rejects.toThrow(SsrfBlockedError)
+    }
+
+    // DNS rebinding simulation: public-looking domain resolving to 192.168.1.50
+    await expect(
+      assertPublicFetchUrl('https://evil-rebind.example.com/data', {
+        lookupAll: async () => [{ address: '192.168.1.50' }],
+      }),
+    ).rejects.toThrow(SsrfBlockedError)
+
+    // Public IP & public DNS answer allowed
+    const okIp = await assertPublicFetchUrl('https://8.8.8.8/dns-query')
+    expect(okIp.hostname).toBe('8.8.8.8')
+    const okDomain = await assertPublicFetchUrl('https://example.com/docs', {
+      lookupAll: async () => [{ address: '93.184.216.34' }],
+    })
+    expect(okDomain.hostname).toBe('example.com')
+  })
+})
+
+describe('P1-5, P1-6, P1-7: Strict FS Disk Quota & ALS Binding, Sandbox Queue & Account/Workspace Ops', () => {
+  it('enforces ALS user containment and workspaceQuotaMb disk quota in StrictUserSandboxedFileSystem', async () => {
+    const bob = (await store.findUserByUsername('bob'))!
+    const carol = (await store.findUserByUsername('carol'))!
+    await store.ensureUserSandboxDir(bob.sandboxRoot)
+    await store.ensureUserSandboxDir(carol.sandboxRoot)
+    await fs.writeFile(path.join(carol.sandboxRoot, 'private.txt'), 'CAROL_ONLY')
+
+    // Lightweight mock Context sufficient for Cordis Service base + SandboxedFileSystem
+    const mockFsCtx: any = {
+      reflect: { provide: () => {} },
+      sandboxPolicy: {
+        assertWritable: () => {},
+        checkWrite: () => ({ allowed: true }),
+      },
+      provide: () => {},
+      set: () => {},
+      get: () => undefined,
+      effect: () => () => {},
+      scope: { effect: () => () => {} },
+      on: () => () => {},
+      inject: () => {},
+    }
+    const strictFs = new StrictUserSandboxedFileSystem(mockFsCtx, { cwd: usersRoot, usersRoot })
+
+    // Even if caller passes Carol's workspace as cwd, Bob's ALS context MUST block cross-user read!
+    const carolTarget = await strictFs.resolve(path.join(carol.sandboxRoot, 'private.txt'), { cwd: carol.sandboxRoot })
+    await expect(
+      runWithUserContext({ user: bob, quota: bob.quota }, () => strictFs.readText(carolTarget)),
+    ).rejects.toThrow(/denied access outside authenticated user workspace/i)
+
+    // Enforce 1 MB workspace disk quota: writing 1.2 MB must throw FS_TOO_LARGE
+    const tightQuota = { ...bob.quota, workspaceQuotaMb: 1 }
+    const bigBuf = new Uint8Array(Math.floor(1.2 * 1024 * 1024))
+    const hugeTarget = await strictFs.resolve(path.join(bob.sandboxRoot, 'huge.bin'), { cwd: bob.sandboxRoot })
+    await expect(
+      runWithUserContext({ user: bob, quota: tightQuota }, () =>
+        strictFs.writeBytes(
+          hugeTarget,
+          bigBuf,
+          { mode: 'overwrite' },
+          undefined,
+          { mode: 'workspace-write', workspaceRoot: bob.sandboxRoot } as any,
+        ),
+      ),
+    ).rejects.toThrow(/Workspace disk quota exceeded/)
+
+    // Writing a small file within quota succeeds and is counted by calculateDirectorySizeBytes
+    const smallTarget = await strictFs.resolve(path.join(bob.sandboxRoot, 'small.txt'), { cwd: bob.sandboxRoot })
+    await runWithUserContext({ user: bob, quota: tightQuota }, () =>
+      strictFs.writeText(
+        smallTarget,
+        'hello quota world',
+        { mode: 'overwrite' },
+        undefined,
+        { mode: 'workspace-write', workspaceRoot: bob.sandboxRoot } as any,
+      ),
+    )
+    expect(await calculateDirectorySizeBytes(bob.sandboxRoot)).toBeGreaterThanOrEqual(17)
+  })
+
+  it('fairly queues concurrent sandbox executions respecting global and per-user concurrency caps', async () => {
+    const queue = new SandboxExecutionQueue({
+      maxConcurrentGlobal: 2,
+      maxConcurrentPerUser: 1,
+      maxQueuedGlobal: 10,
+      queueTimeoutMs: 5000,
+    })
+
+    let peakGlobal = 0
+    let activeGlobal = 0
+    const activeByUser = new Map<string, number>()
+    let peakPerUser = 0
+
+    const runTask = async (uid: string) => {
+      const release = await queue.acquire(uid, false)
+      activeGlobal += 1
+      peakGlobal = Math.max(peakGlobal, activeGlobal)
+      const uNext = (activeByUser.get(uid) ?? 0) + 1
+      activeByUser.set(uid, uNext)
+      peakPerUser = Math.max(peakPerUser, uNext)
+      await new Promise((r) => setTimeout(r, 30))
+      activeGlobal -= 1
+      activeByUser.set(uid, (activeByUser.get(uid) ?? 1) - 1)
+      release()
+    }
+
+    await Promise.all([runTask('u1'), runTask('u1'), runTask('u2'), runTask('u2')])
+    expect(peakGlobal).toBeLessThanOrEqual(2)
+    expect(peakPerUser).toBeLessThanOrEqual(1)
+    expect(queue.getSnapshot().running).toBe(0)
+    expect(queue.getSnapshot().queued).toBe(0)
+  })
+
+  it('supports self-service password change (revoking other sessions) and deleted-user workspace archive & purge', async () => {
+    const dave = await store.createUser({ username: 'dave', password: 'dave-old-password' })
+    const s1 = await store.createAuthSession({ userId: dave.id, ttlSec: 3600 })
+    const s2 = await store.createAuthSession({ userId: dave.id, ttlSec: 3600 })
+
+    // Wrong current password rejected
+    await expect(store.changeOwnPassword(dave.id, 'wrong-old', 'dave-new-password', s1.token)).rejects.toThrow(/不正确/)
+
+    // Valid password change keeps s1 alive and revokes s2
+    await store.changeOwnPassword(dave.id, 'dave-old-password', 'dave-new-password', s1.token)
+    expect(await store.verifyAuthToken(s1.token)).toBeDefined()
+    expect(await store.verifyAuthToken(s2.token)).toBeUndefined()
+    expect(await store.authenticate('dave', 'dave-new-password')).toBeDefined()
+
+    // Archive deleted user's workspace
+    await store.ensureUserSandboxDir(dave.sandboxRoot)
+    await fs.writeFile(path.join(dave.sandboxRoot, 'work.txt'), 'important-data')
+    const archived = await store.handleDeletedUserWorkspace(dave.id, dshHome, 'archive')
+    expect(archived.action).toBe('archive')
+    expect(archived.archivePath).toBeDefined()
+    expect(await fs.readFile(path.join(archived.archivePath!, 'workspace', 'work.txt'), 'utf8')).toBe('important-data')
+
+    // Purge another user's workspace completely
+    const eve = await store.createUser({ username: 'eve', password: 'eve-password-1' })
+    await store.ensureUserSandboxDir(eve.sandboxRoot)
+    await fs.writeFile(path.join(eve.sandboxRoot, 'temp.txt'), 'bye')
+    const purged = await store.handleDeletedUserWorkspace(eve.id, dshHome, 'purge')
+    expect(purged.action).toBe('purge')
+    await expect(fs.access(path.dirname(eve.sandboxRoot))).rejects.toThrow()
+  })
+})
+
 

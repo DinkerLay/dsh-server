@@ -166,7 +166,7 @@ export function renderAuthFallbackHeadScript(): string {
         location.href = '/logout?dsh_session=' + encodeURIComponent(tok);
         return;
       }
-      if (href === '/' || href === '/admin' || href === '/keys') {
+      if (href === '/' || href === '/admin' || href === '/keys' || href === '/account') {
         ev.preventDefault();
         location.href = href + '?dsh_session=' + encodeURIComponent(tok);
       }
@@ -396,6 +396,7 @@ export function renderAdminPage(): string {
 
     <div class="tabs">
       <button class="tab-btn active" data-tab="users">用户与配额</button>
+      <button class="tab-btn" data-tab="live">实时活跃会话与沙箱</button>
       <button class="tab-btn" data-tab="keys">平台模型密钥</button>
       <button class="tab-btn" data-tab="invites">邀请码管理</button>
       <button class="tab-btn" data-tab="limits">并发与安全策略</button>
@@ -421,6 +422,21 @@ export function renderAdminPage(): string {
             </tr>
           </thead>
           <tbody id="tb-users"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card section hide" id="tab-live">
+      <div class="section-head">
+        <h2>实时活跃会话 / Subagent 与沙箱队列</h2>
+        <div id="live-queue" style="font-size:13px;color:var(--muted)"></div>
+      </div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead>
+            <tr><th>Session / Subagent ID</th><th>类型</th><th>所属用户</th><th>父会话</th><th>开始时间</th><th>已运行</th><th>操作</th></tr>
+          </thead>
+          <tbody id="tb-live"></tbody>
         </table>
       </div>
     </section>
@@ -485,9 +501,9 @@ export function renderAdminPage(): string {
       </form>
       <div style="margin-top:20px;color:var(--muted);font-size:13px;line-height:1.7">
         <div><b>已生效的安全不变量：</b></div>
-        <div>• 普通用户已锁定所有 Cordis 插件管理、插件市场、动态 Cordis 执行、全局 Credentials 与全局 Settings 修改接口。</div>
-        <div>• 已封禁宿主机 <code>danger-full-access</code>，仅开放 <code>read-only</code>、<code>workspace-write</code> 与 <code>workspace-auto</code>（沙箱内完全授权）。</div>
-        <div>• 每用户 BYOK 密钥（DeepSeek / Claude / Gemini / OpenAI）均以 AES-256-GCM 独立加密隔离，用户间与沙箱进程均完全不可见。</div>
+        <div>• 普通用户已锁定所有 Cordis 插件管理、插件市场、动态 Cordis 执行、全局 Credentials 与全局 Settings 修改接口，并在前端 <code>__DSH_BOOT__</code> 自动裁剪管理面板插件。</div>
+        <div>• 已封禁宿主机 <code>danger-full-access</code>，仅开放 <code>read-only</code>、<code>workspace-write</code> 与 <code>workspace-auto</code>（沙箱内完全授权）；<code>web_fetch</code> 已启用双层 SSRF 内网/元数据防护。</div>
+        <div>• WebSocket <code>/api/remote.mux</code> 与 <code>$events</code> 流已按用户逐帧隔离，BYOK 密钥运行时动态注入 LLM 并在流式回调中实时核算 Token 写入 PostgreSQL。</div>
       </div>
     </section>
 
@@ -526,7 +542,7 @@ export function renderAdminPage(): string {
   </div>
 
   <script>
-    const tabs = ['users', 'keys', 'invites', 'limits', 'audit'];
+    const tabs = ['users', 'live', 'keys', 'invites', 'limits', 'audit'];
     document.querySelectorAll('.tab-btn').forEach(btn => {
       btn.onclick = () => {
         const target = btn.dataset.tab;
@@ -549,9 +565,10 @@ export function renderAdminPage(): string {
     let usersCache = [];
 
     async function refreshAll() {
-      const [ov, users, pkeys, invites, audit] = await Promise.all([
+      const [ov, users, liveOps, pkeys, invites, audit] = await Promise.all([
         api('/api/dsh-server/admin/overview'),
         api('/api/dsh-server/admin/users'),
+        api('/api/dsh-server/admin/live'),
         api('/api/dsh-server/admin/platform-keys'),
         api('/api/dsh-server/admin/invites'),
         api('/api/dsh-server/admin/audit?limit=80'),
@@ -560,10 +577,11 @@ export function renderAdminPage(): string {
 
       const l = ov.live;
       const s = ov.stats;
+      const sq = liveOps.sandboxQueue || { running: 0, queued: 0, limits: { maxConcurrentGlobal: 16 } };
       document.getElementById('kpis').innerHTML = [
         { k: '用户总数 / 启用', v: s.totalUsers + ' / ' + s.activeUsers, s: '在线登录态: ' + s.activeAuthSessions },
         { k: '实时活跃 Agent（全局上限）', v: l.totalActiveAgents + ' / ' + l.globalLimits.maxActiveAgents, s: '根会话 ' + l.activeRootSessions + ' · 子代理 ' + l.activeSubagents },
-        { k: 'WebSocket 实时连接', v: l.activeWsConnections + ' / ' + l.globalLimits.maxWsConnections, s: 'PostgreSQL 历史会话 ' + s.totalSessions + ' / 事件 ' + s.totalEvents },
+        { k: 'WebSocket 实时连接 / 沙箱队列', v: l.activeWsConnections + ' / ' + l.globalLimits.maxWsConnections, s: '沙箱执行中 ' + sq.running + '/' + sq.limits.maxConcurrentGlobal + ' · 排队 ' + sq.queued },
         { k: '服务端内存 (RSS / Heap)', v: l.memoryMb.rss + ' MB', s: 'Heap ' + l.memoryMb.heapUsed + ' MB · 今日请求 ' + s.todayRequests },
       ].map(x => '<div class="kpi"><div class="k">' + esc(x.k) + '</div><div class="v">' + esc(x.v) + '</div><div class="s">' + esc(x.s) + '</div></div>').join('');
 
@@ -587,8 +605,24 @@ export function renderAdminPage(): string {
             '<button class="btn btn-sm" onclick="toggleStatus(\\'' + esc(u.id) + '\\',\\'' + (u.status === 'active' ? 'disabled' : 'active') + '\\')">' + (u.status === 'active' ? '禁用' : '启用') + '</button>' +
             '<button class="btn btn-sm" onclick="toggleRole(\\'' + esc(u.id) + '\\',\\'' + (u.role === 'admin' ? 'user' : 'admin') + '\\')">改角色</button>' +
             '<button class="btn btn-sm" onclick="resetPw(\\'' + esc(u.id) + '\\')">改密</button>' +
+            '<button class="btn btn-sm" onclick="kickUser(\\'' + esc(u.id) + '\\',\\'' + esc(u.username) + '\\')">踢下线</button>' +
+            '<button class="btn btn-sm btn-danger" onclick="deleteUser(\\'' + esc(u.id) + '\\',\\'' + esc(u.username) + '\\')">删除</button>' +
           '</td></tr>';
       }).join('');
+
+      document.getElementById('live-queue').innerHTML =
+        '沙箱并发执行: <code>' + sq.running + ' / ' + sq.limits.maxConcurrentGlobal + '</code> · 排队等待: <code>' + sq.queued + '</code> · 单用户上限: <code>' + sq.limits.maxConcurrentPerUser + '</code>';
+      document.getElementById('tb-live').innerHTML = (liveOps.sessions || []).map(sess =>
+        '<tr>' +
+          '<td><code>' + esc(sess.sessionId) + '</code></td>' +
+          '<td><span class="badge ' + (sess.kind === 'root' ? 'badge-admin' : 'badge-user') + '">' + esc(sess.kind) + '</span></td>' +
+          '<td>' + esc(sess.username || sess.userId) + '</td>' +
+          '<td><code>' + esc(sess.rootSessionId || '-') + '</code></td>' +
+          '<td>' + new Date(sess.startedAt).toLocaleString() + '</td>' +
+          '<td>' + sess.elapsedSec + 's</td>' +
+          '<td><button class="btn btn-sm btn-danger" onclick="terminateSession(\\'' + esc(sess.sessionId) + '\\')">强制终止</button></td>' +
+        '</tr>'
+      ).join('') || '<tr><td colspan="7" style="color:var(--muted)">当前没有运行中的活跃会话或 Subagent。</td></tr>';
 
       document.getElementById('tb-pkeys').innerHTML = (pkeys.keys || []).map(k =>
         '<tr>' +
@@ -678,6 +712,25 @@ export function renderAdminPage(): string {
       if (!pw || pw.length < 6) return;
       await api('/api/dsh-server/admin/users/' + encodeURIComponent(uid), { method: 'PATCH', body: JSON.stringify({ password: pw }) });
       alert('密码已更新，该用户需重新登录');
+      await refreshAll();
+    };
+    window.kickUser = async (uid, username) => {
+      if (!confirm('确认强制踢下线用户 ' + username + '？其所有登录态、WebSocket 连接与活跃会话配额将被立即释放。')) return;
+      const res = await api('/api/dsh-server/admin/users/' + encodeURIComponent(uid) + '/kick', { method: 'POST' });
+      alert('已踢下线 ' + username + '（关闭 ' + (res.closedSockets || 0) + ' 个实时连接）');
+      await refreshAll();
+    };
+    window.deleteUser = async (uid, username) => {
+      const action = prompt('删除用户 ' + username + ' 时如何处理其工作区目录？请输入 archive（归档，推荐）、purge（彻底删除）或 keep（保留原位）：', 'archive');
+      if (!action) return;
+      const clean = ['archive', 'purge', 'keep'].includes(action.trim()) ? action.trim() : 'archive';
+      await api('/api/dsh-server/admin/users/' + encodeURIComponent(uid) + '?workspaceAction=' + encodeURIComponent(clean), { method: 'DELETE' });
+      alert('用户 ' + username + ' 已删除（工作区处理: ' + clean + '）');
+      await refreshAll();
+    };
+    window.terminateSession = async (sid) => {
+      if (!confirm('确认强制终止会话 ' + sid + ' 并释放其并发占用？')) return;
+      await api('/api/dsh-server/admin/sessions/' + encodeURIComponent(sid) + '/terminate', { method: 'POST' });
       await refreshAll();
     };
     window.delInvite = async (code) => {
@@ -895,9 +948,150 @@ export function renderUserKeysPage(): string {
 }
 
 /**
+ * Self-service User Account & Usage Console (`/account`):
+ * - Real today + 7-day token/request/sandbox usage breakdown from PostgreSQL
+ * - Live workspace disk quota bar (`workspaceBytes / workspaceQuotaMb`)
+ * - Self-service password change (auto-revokes all other logged-in devices)
+ */
+export function renderUserAccountPage(): string {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>我的账号与用量 · DSH Server</title>
+  <script>${renderAuthFallbackHeadScript()}</script>
+  <style>
+    ${SHARED_CSS}
+    .topbar { display:flex; align-items:center; justify-content:space-between; padding:14px 24px; border-bottom:1px solid var(--border); background:rgba(11,15,23,.9); }
+    .wrap { max-width:980px; margin:0 auto; padding:24px; }
+    .grid4 { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:14px; margin-bottom:20px; }
+    .kpi { background:var(--panel); border:1px solid var(--border); border-radius:var(--radius); padding:16px 18px; }
+    .kpi .k { font-size:12px; color:var(--muted); }
+    .kpi .v { font-size:22px; font-weight:700; margin-top:6px; }
+    .kpi .s { font-size:12px; color:var(--muted); margin-top:4px; }
+    .bar-bg { height:8px; border-radius:999px; background:#0d1320; border:1px solid var(--border); overflow:hidden; margin-top:8px; }
+    .bar-fill { height:100%; background:var(--primary); transition:width .25s ease; }
+    .bar-fill.warn { background:var(--warn); }
+    .bar-fill.danger { background:var(--danger); }
+    .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+    label { display:block; font-size:12px; color:var(--muted); margin-bottom:5px; }
+    table { width:100%; border-collapse:collapse; font-size:13px; margin-top:10px; }
+    th,td { text-align:left; padding:10px; border-bottom:1px solid var(--border); }
+    th { color:var(--muted); font-size:12px; }
+    code { background:#0d1320; padding:2px 6px; border-radius:5px; font-size:12px; border:1px solid var(--border); }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div style="font-weight:700;font-size:16px">我的账号与资源用量</div>
+    <div style="display:flex;gap:8px">
+      <a class="btn btn-sm" href="/">返回 DSH 工作台</a>
+      <a class="btn btn-sm" href="/keys">模型密钥</a>
+      <a class="btn btn-sm btn-danger" href="/logout">退出</a>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="grid4" id="acct-kpis"></div>
+
+    <div class="card" style="margin-bottom:20px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+        <h2 style="margin:0;font-size:16px">专属沙箱工作区磁盘配额</h2>
+        <span id="disk-label" style="font-size:13px;color:var(--muted)">计算中...</span>
+      </div>
+      <div class="bar-bg"><div class="bar-fill" id="disk-bar" style="width:0%"></div></div>
+      <div style="color:var(--muted);font-size:12px;margin-top:8px" id="sandbox-path"></div>
+    </div>
+
+    <div class="card" style="margin-bottom:20px">
+      <h2 style="margin:0 0 6px;font-size:16px">近 7 天真实调用与 Token 消耗明细</h2>
+      <table>
+        <thead><tr><th>日期 (UTC)</th><th>请求次数</th><th>输入 Token</th><th>输出 Token</th><th>总 Token</th><th>沙箱执行</th></tr></thead>
+        <tbody id="tb-usage"></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2 style="margin:0 0 8px;font-size:16px">修改登录密码</h2>
+      <div style="color:var(--muted);font-size:12px;margin-bottom:14px">修改密码后当前浏览器保持登录，其他设备上的历史会话将立即吊销下线。</div>
+      <form id="f-pw" class="grid2" style="max-width:640px">
+        <div><label>当前密码</label><input class="input" type="password" name="currentPassword" required autocomplete="current-password" /></div>
+        <div><label>新密码（至少 6 位）</label><input class="input" type="password" name="newPassword" required minlength="6" autocomplete="new-password" /></div>
+        <div><label>确认新密码</label><input class="input" type="password" name="confirmPassword" required minlength="6" autocomplete="new-password" /></div>
+        <div style="display:flex;align-items:flex-end"><button class="btn btn-primary" style="width:100%" type="submit">更新密码</button></div>
+      </form>
+      <div class="err" id="pw-err"></div>
+      <div class="ok" id="pw-ok"></div>
+    </div>
+  </main>
+  <script>
+    function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+    function fmtMb(bytes){ return (Number(bytes || 0) / (1024 * 1024)).toFixed(2); }
+    async function load() {
+      const [meRes, uRes] = await Promise.all([
+        fetch('/api/dsh-server/me'),
+        fetch('/api/dsh-server/account/usage?days=7'),
+      ]);
+      const me = await meRes.json();
+      const u = await uRes.json();
+      if (!meRes.ok || !uRes.ok) { location.href = '/login'; return; }
+
+      const q = me.quota || {};
+      const today = (u.usage && u.usage.today) || { requests: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, sandboxExecs: 0 };
+      const active = me.activeCounts || { rootSessions: 0, subagents: 0, totalAgents: 0, ws: 0 };
+      document.getElementById('acct-kpis').innerHTML = [
+        { k: '账号身份', v: me.user.displayName || me.user.username, s: '@' + me.user.username + ' · ' + me.user.role },
+        { k: '今日请求数 / 日限额', v: today.requests + ' / ' + q.dailyRequestLimit, s: '沙箱执行 ' + today.sandboxExecs + ' 次' },
+        { k: '今日真实 Token / 日限额', v: today.totalTokens + ' / ' + q.dailyTokenLimit, s: '输入 ' + today.promptTokens + ' · 输出 ' + today.completionTokens },
+        { k: '当前活跃 Agent / 上限', v: active.totalAgents + ' / ' + q.maxTotalActiveAgents, s: '会话 ' + active.rootSessions + '/' + q.maxActiveSessions + ' · WS ' + active.ws },
+      ].map(x => '<div class="kpi"><div class="k">' + esc(x.k) + '</div><div class="v">' + esc(x.v) + '</div><div class="s">' + esc(x.s) + '</div></div>').join('');
+
+      const usedMb = Number(u.workspaceBytes || 0) / (1024 * 1024);
+      const capMb = Number(u.workspaceQuotaMb || q.workspaceQuotaMb || 2048);
+      const pct = Math.min(100, capMb > 0 ? Math.round((usedMb / capMb) * 1000) / 10 : 0);
+      const bar = document.getElementById('disk-bar');
+      bar.style.width = pct + '%';
+      bar.className = 'bar-fill' + (pct >= 90 ? ' danger' : pct >= 70 ? ' warn' : '');
+      document.getElementById('disk-label').textContent = fmtMb(u.workspaceBytes) + ' MB / ' + capMb + ' MB (' + pct + '%)';
+      document.getElementById('sandbox-path').innerHTML = '沙箱目录：<code>' + esc(me.user.sandboxRoot) + '</code> · 沙箱完全授权：' + (q.allowSandboxAuto ? '已允许 (workspace-auto)' : '未开启');
+
+      const daily = (u.usage && u.usage.daily) || [];
+      document.getElementById('tb-usage').innerHTML = daily.map(d =>
+        '<tr><td><code>' + esc(d.date) + '</code></td><td>' + d.requests + '</td><td>' + d.promptTokens + '</td><td>' + d.completionTokens + '</td><td><b>' + d.totalTokens + '</b></td><td>' + d.sandboxExecs + '</td></tr>'
+      ).join('') || '<tr><td colspan="6" style="color:var(--muted)">近 7 天暂无调用记录。</td></tr>';
+    }
+
+    document.getElementById('f-pw').onsubmit = async (e) => {
+      e.preventDefault();
+      const err = document.getElementById('pw-err');
+      const ok = document.getElementById('pw-ok');
+      err.textContent = ''; ok.textContent = '';
+      const fd = new FormData(e.target);
+      const cur = String(fd.get('currentPassword') || '');
+      const next = String(fd.get('newPassword') || '');
+      const conf = String(fd.get('confirmPassword') || '');
+      if (next !== conf) { err.textContent = '两次输入的新密码不一致'; return; }
+      const res = await fetch('/api/dsh-server/account/password', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ currentPassword: cur, newPassword: next }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { err.textContent = data.error || '密码修改失败'; return; }
+      e.target.reset();
+      ok.textContent = '密码已更新，其他设备会话已自动下线。';
+    };
+
+    load();
+  </script>
+</body>
+</html>`
+}
+
+/**
  * Lightweight client script injected into the native DSH 0.4.0 Web UI via
- * `webserver/index-inject`. Shows user/role/sandbox badge, Model Keys (`/keys`),
- * Admin Console link (for admins), Account/Quota modal, and Logout action.
+ * `webserver/index-inject`. Shows user/role/sandbox badge, Account (`/account`),
+ * Model Keys (`/keys`), Admin Console link (for admins), Quota popup, and Logout action.
  */
 export function renderUserOverlayScript(): string {
   return `(function () {
@@ -925,6 +1119,11 @@ export function renderUserOverlayScript(): string {
   bar.appendChild(nameEl);
   bar.appendChild(roleEl);
 
+  var acctLink = document.createElement('a');
+  acctLink.href = '/account';
+  acctLink.textContent = '账号';
+  bar.appendChild(acctLink);
+
   var keysLink = document.createElement('a');
   keysLink.href = '/keys';
   keysLink.textContent = '模型密钥';
@@ -947,6 +1146,7 @@ export function renderUserOverlayScript(): string {
       '专属沙箱目录: ' + info.user.sandboxRoot + '\\n' +
       '并发上限: ' + q.maxActiveSessions + ' 活跃会话 / 每树 ' + q.maxSubagentsPerTree + ' 子代理 / 总计 ' + q.maxTotalActiveAgents + ' Agent\\n' +
       '日限额: ' + q.dailyRequestLimit + ' 请求 / ' + q.dailyTokenLimit + ' Tokens\\n' +
+      '工作区磁盘配额: ' + q.workspaceQuotaMb + ' MB\\n' +
       '沙箱内完全授权: ' + (q.allowSandboxAuto ? '已允许 (workspace-auto)' : '未开启') + '\\n' +
       '自带模型 Key (BYOK): ' + (q.allowByok ? '已允许' : '未开启')
     );

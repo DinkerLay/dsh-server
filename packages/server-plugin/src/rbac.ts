@@ -155,6 +155,10 @@ export const USER_ALLOWED_METHODS = new Set<string>([
   'terminal.retain',
   'terminal.shells',
   'terminal.watch',
+  // Per-user filtered remote event stream & approval/question answer replies
+  '$events',
+  '$events.stream',
+  '$events.result',
 ])
 
 /** Methods whose responses return newly created session/workspace IDs to bind ownership. */

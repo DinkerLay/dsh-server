@@ -202,8 +202,13 @@ export class QuotaConcurrencyManager {
       this.userRootSessions.set(user.id, set)
     }
     set.add(sessionId)
+    if (!this.sessionStartTimes.has(sessionId)) {
+      this.sessionStartTimes.set(sessionId, Date.now())
+    }
     return { allowed: true }
   }
+
+  private readonly sessionStartTimes = new Map<string, number>()
 
   releaseRootSession(userId: string, sessionId: string): void {
     const set = this.userRootSessions.get(userId)
@@ -211,8 +216,13 @@ export class QuotaConcurrencyManager {
       set.delete(sessionId)
       if (set.size === 0) this.userRootSessions.delete(userId)
     }
+    this.sessionStartTimes.delete(sessionId)
     const trees = this.userSubagents.get(userId)
     if (trees) {
+      const subSet = trees.get(sessionId)
+      if (subSet) {
+        for (const cid of subSet) this.sessionStartTimes.delete(cid)
+      }
       trees.delete(sessionId)
       if (trees.size === 0) this.userSubagents.delete(userId)
     }
@@ -268,6 +278,9 @@ export class QuotaConcurrencyManager {
       trees.set(rootSessionId, tree)
     }
     tree.add(childSessionId)
+    if (!this.sessionStartTimes.has(childSessionId)) {
+      this.sessionStartTimes.set(childSessionId, Date.now())
+    }
     return { allowed: true }
   }
 
@@ -279,6 +292,90 @@ export class QuotaConcurrencyManager {
       if (tree.size === 0) trees?.delete(rootSessionId)
     }
     if (trees && trees.size === 0) this.userSubagents.delete(userId)
+    this.sessionStartTimes.delete(childSessionId)
+  }
+
+  /** List all currently active root sessions and in-process subagents for admin live monitoring. */
+  listActiveSessions(): Array<{
+    sessionId: string
+    userId: string
+    kind: 'root' | 'subagent'
+    rootSessionId?: string
+    startedAt: string
+    elapsedSec: number
+  }> {
+    const now = Date.now()
+    const out: Array<{
+      sessionId: string
+      userId: string
+      kind: 'root' | 'subagent'
+      rootSessionId?: string
+      startedAt: string
+      elapsedSec: number
+    }> = []
+
+    for (const [userId, roots] of this.userRootSessions) {
+      for (const sid of roots) {
+        const ts = this.sessionStartTimes.get(sid) ?? now
+        out.push({
+          sessionId: sid,
+          userId,
+          kind: 'root',
+          startedAt: new Date(ts).toISOString(),
+          elapsedSec: Math.max(0, Math.round((now - ts) / 1000)),
+        })
+      }
+    }
+    for (const [userId, trees] of this.userSubagents) {
+      for (const [rootId, subs] of trees) {
+        for (const cid of subs) {
+          const ts = this.sessionStartTimes.get(cid) ?? now
+          out.push({
+            sessionId: cid,
+            userId,
+            kind: 'subagent',
+            rootSessionId: rootId,
+            startedAt: new Date(ts).toISOString(),
+            elapsedSec: Math.max(0, Math.round((now - ts) / 1000)),
+          })
+        }
+      }
+    }
+    return out.sort((a, b) => b.elapsedSec - a.elapsedSec)
+  }
+
+  /** Admin force-release of a stuck session or subagent slot by sessionId. */
+  forceReleaseSession(sessionId: string): boolean {
+    let released = false
+    for (const [uid, roots] of [...this.userRootSessions.entries()]) {
+      if (roots.has(sessionId)) {
+        this.releaseRootSession(uid, sessionId)
+        released = true
+      }
+    }
+    for (const [uid, trees] of [...this.userSubagents.entries()]) {
+      for (const [rootId, subs] of [...trees.entries()]) {
+        if (subs.has(sessionId)) {
+          this.releaseSubagent(uid, rootId, sessionId)
+          released = true
+        }
+      }
+    }
+    return released
+  }
+
+  /** Admin force-release of all active sessions/subagents held by a kicked user. */
+  forceReleaseUser(userId: string): void {
+    const roots = this.userRootSessions.get(userId)
+    if (roots) {
+      for (const sid of [...roots]) this.releaseRootSession(userId, sid)
+    }
+    const trees = this.userSubagents.get(userId)
+    if (trees) {
+      for (const [rootId, subs] of [...trees.entries()]) {
+        for (const cid of [...subs]) this.releaseSubagent(userId, rootId, cid)
+      }
+    }
   }
 
   admitWebSocket(userId: string, isAdmin: boolean): { allowed: true; release: () => void } | AdmissionResult {
@@ -352,6 +449,123 @@ export class QuotaConcurrencyManager {
         external: toMb(mem.external),
       },
       uptimeSec: Math.round(process.uptime()),
+    }
+  }
+}
+
+export interface SandboxQueueLimits {
+  maxConcurrentGlobal: number
+  maxConcurrentPerUser: number
+  maxQueuedGlobal: number
+  queueTimeoutMs: number
+}
+
+interface QueuedSandboxWaiter {
+  userId: string
+  isAdmin: boolean
+  resolve: (release: () => void) => void
+  reject: (err: Error) => void
+  timer: NodeJS.Timeout
+}
+
+/**
+ * Fair concurrency semaphore & FIFO queue for heavy sandbox command execution.
+ * Allows 100+ idle persistent shells (~28 MB) while smoothing CPU/RAM spikes when
+ * many users launch simultaneous compute-heavy scripts or builds.
+ */
+export class SandboxExecutionQueue {
+  private limits: SandboxQueueLimits
+  private runningGlobal = 0
+  private readonly runningPerUser = new Map<string, number>()
+  private readonly waiters: QueuedSandboxWaiter[] = []
+
+  constructor(limits: Partial<SandboxQueueLimits> = {}) {
+    this.limits = {
+      maxConcurrentGlobal: limits.maxConcurrentGlobal ?? Number(process.env.DSH_SANDBOX_MAX_CONCURRENT_EXEC ?? 16),
+      maxConcurrentPerUser: limits.maxConcurrentPerUser ?? Number(process.env.DSH_SANDBOX_MAX_CONCURRENT_PER_USER ?? 4),
+      maxQueuedGlobal: limits.maxQueuedGlobal ?? 128,
+      queueTimeoutMs: limits.queueTimeoutMs ?? 30_000,
+    }
+  }
+
+  private canStart(userId: string, isAdmin: boolean): boolean {
+    if (this.runningGlobal >= this.limits.maxConcurrentGlobal) return false
+    if (!isAdmin && (this.runningPerUser.get(userId) ?? 0) >= this.limits.maxConcurrentPerUser) {
+      return false
+    }
+    return true
+  }
+
+  private grantSlot(userId: string): () => void {
+    this.runningGlobal += 1
+    this.runningPerUser.set(userId, (this.runningPerUser.get(userId) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.runningGlobal = Math.max(0, this.runningGlobal - 1)
+      const next = Math.max(0, (this.runningPerUser.get(userId) ?? 1) - 1)
+      if (next === 0) this.runningPerUser.delete(userId)
+      else this.runningPerUser.set(userId, next)
+      this.drain()
+    }
+  }
+
+  private drain(): void {
+    for (let i = 0; i < this.waiters.length; ) {
+      const w = this.waiters[i]!
+      if (this.canStart(w.userId, w.isAdmin)) {
+        this.waiters.splice(i, 1)
+        clearTimeout(w.timer)
+        w.resolve(this.grantSlot(w.userId))
+      } else {
+        i += 1
+      }
+    }
+  }
+
+  async acquire(userId: string, isAdmin = false): Promise<() => void> {
+    if (this.canStart(userId, isAdmin)) {
+      return this.grantSlot(userId)
+    }
+    if (this.waiters.length >= this.limits.maxQueuedGlobal) {
+      throw Object.assign(
+        new Error(`Sandbox execution queue full (${this.waiters.length}/${this.limits.maxQueuedGlobal})`),
+        { code: 'SANDBOX_QUEUE_FULL', statusCode: 429 },
+      )
+    }
+    return new Promise<() => void>((resolve, reject) => {
+      const waiter: QueuedSandboxWaiter = {
+        userId,
+        isAdmin,
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          const idx = this.waiters.indexOf(waiter)
+          if (idx !== -1) this.waiters.splice(idx, 1)
+          reject(
+            Object.assign(
+              new Error(`Sandbox execution queued timeout after ${this.limits.queueTimeoutMs}ms`),
+              { code: 'SANDBOX_QUEUE_TIMEOUT', statusCode: 429 },
+            ),
+          )
+        }, this.limits.queueTimeoutMs),
+      }
+      this.waiters.push(waiter)
+    })
+  }
+
+  getSnapshot(): {
+    limits: SandboxQueueLimits
+    running: number
+    queued: number
+    perUserRunning: Record<string, number>
+  } {
+    return {
+      limits: { ...this.limits },
+      running: this.runningGlobal,
+      queued: this.waiters.length,
+      perUserRunning: Object.fromEntries(this.runningPerUser.entries()),
     }
   }
 }

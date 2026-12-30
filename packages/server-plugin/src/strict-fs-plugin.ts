@@ -22,7 +22,9 @@ import {
   resolveUserWorkspaceFromPath,
   SandboxContainmentError,
 } from '@dsh-server/sandbox'
+import fsp from 'node:fs/promises'
 import path from 'node:path'
+import { getCurrentUserContext } from './user-context.js'
 
 export const name = 'dsh-server-strict-fs'
 export const inject = ['sandboxPolicy']
@@ -32,16 +34,56 @@ export interface StrictFsConfig extends SandboxFsConfig {
 }
 
 /**
+ * Safely compute total regular-file byte usage under `rootDir` without following symlinks.
+ */
+export async function calculateDirectorySizeBytes(rootDir: string, maxEntries = 50_000): Promise<number> {
+  let total = 0
+  let visited = 0
+  const stack: string[] = [rootDir]
+
+  while (stack.length > 0 && visited < maxEntries) {
+    const dir = stack.pop()!
+    let entries
+    try {
+      entries = await fsp.readdir(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      visited += 1
+      if (visited > maxEntries) break
+      const full = path.join(dir, entry.name)
+      if (entry.isSymbolicLink()) continue
+      if (entry.isDirectory()) {
+        stack.push(full)
+      } else if (entry.isFile()) {
+        try {
+          const st = await fsp.lstat(full)
+          total += st.size
+        } catch {
+          // ignore racing unlink
+        }
+      }
+    }
+  }
+  return total
+}
+
+/**
  * Multi-user Strict-Read + Strict-Write FileSystem plugin for DSH 0.4.0.
  *
  * Extends official `@deepseek-ai/dsh-fs-sandbox`:
  * - Closes the native gap where reads/listings/stats pass through unrestricted.
+ * - Binds active `AsyncLocalStorage` user context so non-admin users can NEVER cross into
+ *   another user's workspace even when a caller omits `sandboxPolicy.workspaceRoot`.
  * - Enforces canonical ancestor containment (anti-symlink escape) on BOTH reads and writes
  *   for every user workspace under `DSH_USERS_ROOT`.
+ * - Enforces per-user `workspaceQuotaMb` disk quota on file writes, edits, and patches.
  * - Hard-blocks `danger-full-access` escalation on user workspaces.
  */
 export class StrictUserSandboxedFileSystem extends SandboxedFileSystem {
   private readonly usersRoot: string
+  private readonly dirSizeCache = new Map<string, { bytes: number; ts: number }>()
 
   constructor(ctx: Context, config: StrictFsConfig = {}) {
     const usersRoot = canonicalizeWithAncestors(
@@ -54,7 +96,78 @@ export class StrictUserSandboxedFileSystem extends SandboxedFileSystem {
     this.usersRoot = usersRoot
   }
 
+  private async getWorkspaceSizeCached(workspace: string): Promise<number> {
+    const cached = this.dirSizeCache.get(workspace)
+    if (cached && Date.now() - cached.ts < 5_000) {
+      return cached.bytes
+    }
+    const bytes = await calculateDirectorySizeBytes(workspace)
+    this.dirSizeCache.set(workspace, { bytes, ts: Date.now() })
+    return bytes
+  }
+
+  private invalidateWorkspaceSize(workspace?: string): void {
+    if (workspace) this.dirSizeCache.delete(workspace)
+  }
+
+  private async enforceWorkspaceQuota(targetPath: string, incomingBytes: number): Promise<string | undefined> {
+    const reqCtx = getCurrentUserContext()
+    if (!reqCtx || reqCtx.user.role === 'admin') return undefined
+    const quotaMb = reqCtx.quota.workspaceQuotaMb
+    if (!quotaMb || quotaMb <= 0) return undefined
+
+    const workspace = canonicalizeWithAncestors(reqCtx.user.sandboxRoot)
+    const maxBytes = quotaMb * 1024 * 1024
+    const currentBytes = await this.getWorkspaceSizeCached(workspace)
+
+    let existingFileBytes = 0
+    try {
+      const st = await fsp.lstat(targetPath)
+      if (st.isFile()) existingFileBytes = st.size
+    } catch {
+      // new file
+    }
+
+    const projected = Math.max(0, currentBytes - existingFileBytes) + Math.max(0, incomingBytes)
+    if (projected > maxBytes) {
+      throw new FsError(
+        `Workspace disk quota exceeded (${(projected / (1024 * 1024)).toFixed(2)} MB / ${quotaMb} MB)`,
+        'FS_TOO_LARGE',
+      )
+    }
+    return workspace
+  }
+
   private enforceContainment(targetPath: string, sandboxPolicy?: SandboxExecutionPolicy): SandboxExecutionPolicy | undefined {
+    const reqCtx = getCurrentUserContext()
+    const canonTarget = canonicalizeWithAncestors(targetPath)
+
+    // Priority 1: Active AsyncLocalStorage user request context strictly locks non-admin users
+    // to their own sandboxRoot + sibling tmp regardless of caller-supplied cwd/policyRoot.
+    if (reqCtx && reqCtx.user.role !== 'admin') {
+      const userWorkspace = canonicalizeWithAncestors(reqCtx.user.sandboxRoot)
+      const userTmp = path.resolve(path.dirname(userWorkspace), 'tmp')
+      const inWorkspace =
+        canonTarget === userWorkspace || canonTarget.startsWith(userWorkspace + path.sep)
+      const inUserTmp = canonTarget === userTmp || canonTarget.startsWith(userTmp + path.sep)
+
+      if (!inWorkspace && !inUserTmp) {
+        throw new FsError(
+          `Strict multi-user sandbox denied access outside authenticated user workspace: ${targetPath}`,
+          'FS_SANDBOX_DENIED',
+        )
+      }
+
+      if (sandboxPolicy) {
+        return {
+          ...sandboxPolicy,
+          mode: sandboxPolicy.mode === 'danger-full-access' ? 'workspace-write' : sandboxPolicy.mode,
+          workspaceRoot: userWorkspace,
+        }
+      }
+      return sandboxPolicy
+    }
+
     const policyRoot = sandboxPolicy?.workspaceRoot ?? this.config.cwd
     const ownerWorkspace = resolveUserWorkspaceFromPath(policyRoot, this.usersRoot)
 
@@ -62,7 +175,6 @@ export class StrictUserSandboxedFileSystem extends SandboxedFileSystem {
     // and never permit `danger-full-access` to bypass the sandbox.
     if (ownerWorkspace) {
       const userTmp = path.resolve(path.dirname(ownerWorkspace), 'tmp')
-      const canonTarget = canonicalizeWithAncestors(targetPath)
       const inWorkspace =
         canonTarget === ownerWorkspace || canonTarget.startsWith(ownerWorkspace + path.sep)
       const inUserTmp = canonTarget === userTmp || canonTarget.startsWith(userTmp + path.sep)
@@ -86,7 +198,6 @@ export class StrictUserSandboxedFileSystem extends SandboxedFileSystem {
 
     // Even without an explicit user cwd, forbid reading inside another user's directory or DSH server home
     const dshHome = process.env.DSH_HOME ? canonicalizeWithAncestors(process.env.DSH_HOME) : undefined
-    const canonTarget = canonicalizeWithAncestors(targetPath)
     if (
       canonTarget.startsWith(this.usersRoot + path.sep) &&
       !policyRoot.startsWith(this.usersRoot + path.sep)
@@ -110,9 +221,13 @@ export class StrictUserSandboxedFileSystem extends SandboxedFileSystem {
     return sandboxPolicy
   }
 
-  private checkTarget(target: FsTarget, sandboxPolicy?: SandboxExecutionPolicy): SandboxExecutionPolicy | undefined {
-    const p = this.processPath(target)
-    return this.enforceContainment(p, sandboxPolicy)
+  private checkTarget(target: FsTarget, sandboxPolicy?: SandboxExecutionPolicy): {
+    resolvedPath: string
+    clamped?: SandboxExecutionPolicy
+  } {
+    const resolvedPath = this.processPath(target)
+    const clamped = this.enforceContainment(resolvedPath, sandboxPolicy)
+    return { resolvedPath, clamped }
   }
 
   override async stat(target: FsTarget, signal?: AbortSignal): Promise<FsInfo | undefined> {
@@ -170,8 +285,11 @@ export class StrictUserSandboxedFileSystem extends SandboxedFileSystem {
     signal?: AbortSignal,
     sandboxPolicy?: SandboxExecutionPolicy,
   ): Promise<FsWriteOutcome> {
-    const clamped = this.checkTarget(target, sandboxPolicy)
-    return super.writeText(target, content, expected, signal, clamped)
+    const { resolvedPath, clamped } = this.checkTarget(target, sandboxPolicy)
+    const ws = await this.enforceWorkspaceQuota(resolvedPath, Buffer.byteLength(content, 'utf8'))
+    const outcome = await super.writeText(target, content, expected, signal, clamped)
+    this.invalidateWorkspaceSize(ws)
+    return outcome
   }
 
   override async writeBytes(
@@ -181,8 +299,11 @@ export class StrictUserSandboxedFileSystem extends SandboxedFileSystem {
     signal?: AbortSignal,
     sandboxPolicy?: SandboxExecutionPolicy,
   ): Promise<FsWriteBytesOutcome> {
-    const clamped = this.checkTarget(target, sandboxPolicy)
-    return super.writeBytes(target, data, expected, signal, clamped)
+    const { resolvedPath, clamped } = this.checkTarget(target, sandboxPolicy)
+    const ws = await this.enforceWorkspaceQuota(resolvedPath, data.byteLength)
+    const outcome = await super.writeBytes(target, data, expected, signal, clamped)
+    this.invalidateWorkspaceSize(ws)
+    return outcome
   }
 
   override async editText(
@@ -192,8 +313,19 @@ export class StrictUserSandboxedFileSystem extends SandboxedFileSystem {
     signal?: AbortSignal,
     sandboxPolicy?: SandboxExecutionPolicy,
   ): Promise<FsEditOutcome> {
-    const clamped = this.checkTarget(target, sandboxPolicy)
-    return super.editText(target, edit, expected, signal, clamped)
+    const { resolvedPath, clamped } = this.checkTarget(target, sandboxPolicy)
+    const delta = Math.max(0, Buffer.byteLength(edit.newString ?? '', 'utf8') - Buffer.byteLength(edit.oldString ?? '', 'utf8'))
+    let existing = 0
+    try {
+      const st = await fsp.lstat(resolvedPath)
+      existing = st.size
+    } catch {
+      // ignore
+    }
+    const ws = await this.enforceWorkspaceQuota(resolvedPath, existing + delta)
+    const outcome = await super.editText(target, edit, expected, signal, clamped)
+    this.invalidateWorkspaceSize(ws)
+    return outcome
   }
 
   override async patchText(
@@ -203,8 +335,19 @@ export class StrictUserSandboxedFileSystem extends SandboxedFileSystem {
     signal?: AbortSignal,
     sandboxPolicy?: SandboxExecutionPolicy,
   ): Promise<FsEditOutcome> {
-    const clamped = this.checkTarget(target, sandboxPolicy)
-    return super.patchText(target, hunks, expected, signal, clamped)
+    const { resolvedPath, clamped } = this.checkTarget(target, sandboxPolicy)
+    const estBytes = Buffer.byteLength(JSON.stringify(hunks ?? []), 'utf8')
+    let existing = 0
+    try {
+      const st = await fsp.lstat(resolvedPath)
+      existing = st.size
+    } catch {
+      // ignore
+    }
+    const ws = await this.enforceWorkspaceQuota(resolvedPath, existing + estBytes)
+    const outcome = await super.patchText(target, hunks, expected, signal, clamped)
+    this.invalidateWorkspaceSize(ws)
+    return outcome
   }
 
   override async deleteFile(
@@ -213,8 +356,11 @@ export class StrictUserSandboxedFileSystem extends SandboxedFileSystem {
     signal?: AbortSignal,
     sandboxPolicy?: SandboxExecutionPolicy,
   ): Promise<FsDeleteOutcome> {
-    const clamped = this.checkTarget(target, sandboxPolicy)
-    return super.deleteFile(target, expected, signal, clamped)
+    const { clamped } = this.checkTarget(target, sandboxPolicy)
+    const outcome = await super.deleteFile(target, expected, signal, clamped)
+    const reqCtx = getCurrentUserContext()
+    if (reqCtx) this.invalidateWorkspaceSize(canonicalizeWithAncestors(reqCtx.user.sandboxRoot))
+    return outcome
   }
 
   override async moveFile(
@@ -225,8 +371,11 @@ export class StrictUserSandboxedFileSystem extends SandboxedFileSystem {
     sandboxPolicy?: SandboxExecutionPolicy,
   ): Promise<FsMoveOutcome> {
     this.checkTarget(source, sandboxPolicy)
-    const clamped = this.checkTarget(destination, sandboxPolicy)
-    return super.moveFile(source, destination, options, signal, clamped)
+    const { clamped } = this.checkTarget(destination, sandboxPolicy)
+    const outcome = await super.moveFile(source, destination, options, signal, clamped)
+    const reqCtx = getCurrentUserContext()
+    if (reqCtx) this.invalidateWorkspaceSize(canonicalizeWithAncestors(reqCtx.user.sandboxRoot))
+    return outcome
   }
 }
 

@@ -9,24 +9,22 @@
 - **PostgreSQL 16 高并发多租户存储（替代本地 JSONL / SQLite）**：
   - 使用 MVCC 行级锁与单条原子 CTE 批量提交实现 DSH `ctx.sessionPersistence` PostgreSQL 插件（`@dsh-server/server-plugin/session-persistence-pg`），消除多用户并发流式落盘的全局写锁竞争。
   - 统一管理用户、角色（`admin`/`user`）、原子防并发超发邀请码（`SELECT ... FOR UPDATE`）、登录态、资源归属（`session`/`workspace`/`attachment`）、用量与审计日志。
-- **每用户独立加密模型密钥管理（BYOK + 平台共享 Key）**：
+- **每用户独立加密模型密钥管理（BYOK + 运行时注入 + 真实 Token 核算）**：
   - 支持 **DeepSeek / Anthropic Claude / Google Gemini / OpenAI / 自定义 OpenAI 兼容接口**。
   - 每个用户在 `/keys` 独立配置自己的模型 Key，PostgreSQL 中全部使用 **AES-256-GCM** 静态加密，页面与日志只返回脱敏掩码（如 `sk-a****9999`），用户间与沙箱进程完全隔离。
-  - 管理员可在 `/admin` 配置**平台共享密钥**，并按用户控制 `allowByok`（允许自带 Key）与 `allowPlatformKeys`（允许使用平台共享 Key）；运行时自动优先使用用户个人 Key、再回退到平台共享 Key。
-- **Cordis 运行时严格锁死 + 跨用户资源隔离**：
+  - 通过 `ctx.credentials` + `llm/stream` 运行时桥接（`packages/server-plugin/src/llm-byok-bridge.ts`），并发 LLM 请求在独立 `AsyncLocalStorage` 上下文中自动解析「用户个人 Key -> 平台共享 Key」，保持 100% 原生实时流式输出，并在流结束时将真实 `prompt_tokens` / `completion_tokens` 落盘 PostgreSQL 且实时触发 `dailyTokenLimit` 配额门控。
+- **Cordis 运行时严格锁死 + WebSocket 逐帧隔离 + 前端 UI Role Gate + SSRF 防护**：
   - 基于 DSH `0.4.0-rc.2` 完整 Typert RPC 目录做默认拒绝（Default-Deny）白名单，普通用户彻底禁止修改 Cordis 插件、插件市场、动态 Cordis 执行、全局 Credentials、全局 Settings、宿主机目录浏览与桌面控制。
-  - 堵住原生 `session/attachment` 全局附件读取边界，严格按 `resource_ownership` 校验每个会话、工作区与附件归属。
-- **每用户独立代码沙箱 +「沙箱内完全授权」**：
-  - **Strict-Read + Strict-Write 文件系统围栏**（`@dsh-server/server-plugin/strict-fs`）：弥补原生 `dsh-fs-sandbox` 只限写不限读的缺口，规范化祖先路径防止符号链接穿越。
-  - **Linux `bwrap` 每用户内核隔离 Runner**（`packages/sandbox/dist/bwrap-runner.js`）：挂载只读根文件系统，用 `--tmpfs` 遮蔽其他用户目录与 `DSH_HOME` 服务数据，`--clearenv` 清空宿主机敏感环境变量，附加 `--unshare-pid`、默认 `--unshare-net` 与 `prlimit`（CPU/进程数/单文件上限）。
-  - **重定义权限预设**：彻底封禁宿主机 `danger-full-access`，开放三档：
-    1. `read-only`（仅可查看）
-    2. `workspace-write`（工作区内修改，需审批）
-    3. **`workspace-auto`（沙箱内完全授权：`workspace-write` 硬锁沙箱 + `approval: never` 免审批全自动）**，并支持管理员按用户开关控制。
-- **多用户 & 全局并发池（Session + 进程内 Subagent）**：
-  - 禁用高内存外部子进程型 Subagent，保留轻量化进程内 Subagent，并补齐官方缺少的**全局跨用户并发上限**与单用户配额（最大活跃 Session、每树最大 Subagent、用户总活跃 Agent、每日请求/Token 限额、WebSocket 连接上限）。
-- **内置管理后台（`/admin`）与用户浮层**：
-  - 首次访问自动引导 `/setup` 创建管理员；内置 `/login`、`/register`（支持邀请码）、`/keys`（个人模型密钥）、`/admin`（实时监控 + 用户/配额 + 平台密钥 + 邀请码 + 全局并发策略 + 审计日志）。
+  - **Dispatch 缝隙 WebSocket 逐帧隔离**（`stream-guard.ts`）：在 `typertGateway.openWireStream` / `deliverRemoteEvent` / `dispatchRpc` 逐帧过滤 `workspace.follow`、`sessionStatus.follow`、`session.searchStream`、`job.follow`、`terminal.watch` 与 `$events` 流，确保审批/提问弹窗只投递给会话归属者。
+  - **前端 UI Role Gate**（`ui-role-gate.ts`）：在 `webServer.collectIndexInjections` 裁剪非管理员的 `window.__DSH_BOOT__` 管理端插件（依赖图安全保护 + batch 一致性），普通用户零管理菜单与零 `403/forbidden` 报错。
+  - **双层 `web_fetch` SSRF 防护**（`ssrf-guard.ts`）：在 `tools/pre-execute` 与 `ctx.web.fetch` 同时拦截 `127.0.0.1`、`::1`、RFC1918 内网、云元数据 `169.254.169.254` / `metadata.google.internal` 与 DNS 重绑定内网解析。
+- **每用户独立代码沙箱 + 磁盘配额 + 公平排队 +「沙箱内完全授权」**：
+  - **Strict-Read + Strict-Write + `workspaceQuotaMb` 磁盘配额**（`@dsh-server/server-plugin/strict-fs`）：绑定 `AsyncLocalStorage` 用户上下文，规范化祖先路径防止符号链接穿越，并在文件写/改/补丁与上传路径硬性校验 `workspaceQuotaMb`。
+  - **零常驻开销 Linux `bwrap` 每用户内核隔离 Runner**（`packages/sandbox/scripts/bwrap-runner.sh`）：POSIX `exec` 直接切换（100 路常驻 Bash 沙箱仅 28 MB RAM），支持可选 Linux cgroup v2 `systemd-run --user --scope` 硬内存/进程封顶 + `SandboxExecutionQueue` 公平并发排队信号量。
+  - **重定义权限预设**：彻底封禁宿主机 `danger-full-access`，开放 `read-only`、`workspace-write` 与 **`workspace-auto`（沙箱内完全授权）**。
+- **多用户 & 全局并发池 + 用户自助中心（`/account`）+ 管理员实时运维（`/admin`）**：
+  - 全局跨用户并发上限 + 单用户配额（最大活跃 Session、每树最大 Subagent、用户总活跃 Agent、每日请求/Token 限额、WebSocket 连接上限）。
+  - 内置 `/setup`、`/login`、`/register`（邀请码）、`/keys`（个人 BYOK 密钥）、`/account`（自助改密并踢掉其他设备、今日与 7 日真实 Token/请求明细、工作区磁盘使用条）、`/admin`（实时活跃会话与沙箱队列监控、强制终止会话、强制踢下线并立即断开 WebSocket、删除用户时可选归档 `archive` / 彻底清理 `purge` 工作区）。
 
 ---
 
@@ -86,6 +84,7 @@ pnpm start
 启动后打开浏览器访问：
 - 工作台入口：`http://127.0.0.1:3080/`（首次访问自动跳转 `/setup` 创建首个管理员）
 - 管理后台：`http://127.0.0.1:3080/admin`
+- 个人账号与用量中心：`http://127.0.0.1:3080/account`
 - 个人模型密钥（DeepSeek / Claude / Gemini / OpenAI）：`http://127.0.0.1:3080/keys`
 
 ### 方式二：Docker Compose 生产一键部署（含 Caddy HTTPS）

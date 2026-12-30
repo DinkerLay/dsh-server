@@ -190,6 +190,17 @@ run_bwrap() {
     --die-with-parent \
     "$@"
 
+  # Optional Linux cgroup v2 hard memory & tasks ceiling via systemd-run --user --scope
+  # (caps Python/C++/Rust RSS cleanly; gracefully falls back when user dbus/systemd is absent)
+  MAX_MEM_MB="${DSH_SANDBOX_MAX_MEMORY_MB:-1024}"
+  if [ "${DSH_SANDBOX_CGROUP_MEMORY:-auto}" != "false" ] && [ -x /usr/bin/systemd-run ] && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
+    exec /usr/bin/systemd-run --user --scope --quiet \
+      -p "MemoryMax=${MAX_MEM_MB}M" \
+      -p "MemorySwapMax=0" \
+      -p "TasksMax=${MAX_PROCS}" \
+      -- bwrap "$@"
+  fi
+
   exec bwrap "$@"
 }
 

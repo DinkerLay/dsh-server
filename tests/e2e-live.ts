@@ -306,18 +306,118 @@ async function main(): Promise<void> {
     assert.equal(aliceKeysRes.userKeys[0]!.keyHint, 'sk-a****9999')
     assert.equal(aliceKeysRes.platformProviders[0]?.provider, 'deepseek')
 
-    // 11. Admin disables Alice -> Alice's session is IMMEDIATELY revoked!
+    // 10c. Verify P0-3 Frontend UI Role Gate on live booted DSH 0.4.0-rc.2
+    const parseBoot = (html: string): { entries: Array<{ id: string }>; batches: Array<{ entries: string[] }> } => {
+      const m = /globalThis\["__DSH_BOOT__"\]\s*=\s*(\{[\s\S]*?\})<\/script>/.exec(html)
+      assert.ok(m?.[1], 'Expected globalThis["__DSH_BOOT__"] JSON in rendered DSH index.html')
+      return JSON.parse(m[1]!)
+    }
+    const rIndexAlice = await fetch(`${BASE}/`, { headers: { cookie: aliceCookie, accept: 'text/html' } })
+    assert.equal(rIndexAlice.status, 200)
+    const aliceHtml = await rIndexAlice.text()
+    const adminBoot = parseBoot(adminHtml)
+    const aliceBoot = parseBoot(aliceHtml)
+    const adminIds = new Set(adminBoot.entries.map((e) => e.id))
+    const aliceIds = new Set(aliceBoot.entries.map((e) => e.id))
+    const aliceBatchIds = new Set(aliceBoot.batches.flatMap((b) => b.entries))
+    assert.ok(adminIds.has('@deepseek-ai/dsh-cordis-client-runner'), 'Admin __DSH_BOOT__ must keep Cordis runner')
+    assert.ok(adminIds.has('@deepseek-ai/dsh-client-ui-cordis'), 'Admin __DSH_BOOT__ must keep Cordis UI')
+    assert.ok(adminIds.has('@deepseek-ai/dsh-client-ui-settings-models'), 'Admin __DSH_BOOT__ must keep Model Settings UI')
+    assert.ok(!aliceIds.has('@deepseek-ai/dsh-cordis-client-runner'), 'Non-admin __DSH_BOOT__ must strip Cordis runner')
+    assert.ok(!aliceIds.has('@deepseek-ai/dsh-client-ui-cordis'), 'Non-admin __DSH_BOOT__ must strip Cordis UI')
+    assert.ok(!aliceIds.has('@deepseek-ai/dsh-client-ui-settings-models'), 'Non-admin __DSH_BOOT__ must strip Model Settings UI')
+    assert.ok(!aliceIds.has('@deepseek-ai/dsh-client-ui-plugin-manager'), 'Non-admin __DSH_BOOT__ must not contain Plugin Manager')
+    assert.ok(!aliceBatchIds.has('@deepseek-ai/dsh-cordis-client-runner'), 'Non-admin batches must stay consistent with entries')
+    assert.ok(aliceIds.has('@deepseek-ai/dsh-client-ui-conversation'), 'Non-admin __DSH_BOOT__ must keep Conversation UI')
+    console.log(`[E2E] UI Role Gate verified: Admin=${adminIds.size} client plugins -> User=${aliceIds.size} client plugins (stripped ${adminIds.size - aliceIds.size} admin-only plugins)`)
+
+    // 10d. Verify P1-7 User Self-Service `/account`, usage breakdown & password change (revokes other device)
+    const rAcctPage = await fetch(`${BASE}/account`, { headers: { cookie: aliceCookie } })
+    assert.equal(rAcctPage.status, 200)
+    assert.ok((await rAcctPage.text()).includes('我的账号与资源用量'))
+
+    const rUsage = await fetch(`${BASE}/api/dsh-server/account/usage?days=7`, { headers: { cookie: aliceCookie } })
+    assert.equal(rUsage.status, 200)
+    const usageJson = (await rUsage.json()) as {
+      usage: { today: { requests: number; sandboxExecs: number } }
+      workspaceBytes: number
+      workspaceQuotaMb: number
+    }
+    assert.ok(usageJson.usage.today.sandboxExecs >= 2, 'Expected sandbox execs reflected in usage summary')
+    assert.ok(usageJson.workspaceBytes > 0, 'Expected Alice app.py counted in workspaceBytes')
+    assert.ok(usageJson.workspaceQuotaMb >= 64)
+
+    // Create a second login for Alice to verify changing password revokes the other device while keeping current alive
+    const rAliceDevice2 = await fetch(`${BASE}/api/dsh-server/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'alice', password: 'alice-password-123' }),
+    })
+    assert.equal(rAliceDevice2.status, 200)
+    const aliceDevice2Cookie = extractCookie(rAliceDevice2)
+
+    const rChPw = await fetch(`${BASE}/api/dsh-server/account/password`, {
+      method: 'POST',
+      headers: { cookie: aliceCookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ currentPassword: 'alice-password-123', newPassword: 'alice-new-pass-456' }),
+    })
+    assert.equal(rChPw.status, 200)
+    assert.equal((await fetch(`${BASE}/api/dsh-server/me`, { headers: { cookie: aliceCookie } })).status, 200)
+    assert.equal((await fetch(`${BASE}/api/dsh-server/me`, { headers: { cookie: aliceDevice2Cookie } })).status, 401)
+
+    // 10e. Verify P1-7 Admin Live Ops (`/admin/live`, `/sessions/:sid/terminate`, `/users/:id/kick`)
+    const rLive = await fetch(`${BASE}/api/dsh-server/admin/live`, { headers: { cookie: adminCookie } })
+    assert.equal(rLive.status, 200)
+    const liveJson = (await rLive.json()) as { sessions: unknown[]; sandboxQueue: { limits: { maxConcurrentGlobal: number } } }
+    assert.ok(Array.isArray(liveJson.sessions))
+    assert.ok(liveJson.sandboxQueue.limits.maxConcurrentGlobal >= 1)
+
+    const rTerm = await fetch(`${BASE}/api/dsh-server/admin/sessions/fake_stuck_sess/terminate`, {
+      method: 'POST',
+      headers: { cookie: adminCookie },
+    })
+    assert.equal(rTerm.status, 200)
+
+    // Kick Alice -> immediately revokes her active session!
+    const rKick = await fetch(`${BASE}/api/dsh-server/admin/users/${encodeURIComponent(aliceId)}/kick`, {
+      method: 'POST',
+      headers: { cookie: adminCookie },
+    })
+    assert.equal(rKick.status, 200)
+    assert.equal((await fetch(`${BASE}/api/dsh-server/me`, { headers: { cookie: aliceCookie } })).status, 401)
+
+    // Alice logs back in with her NEW password, then Admin deletes her with `?workspaceAction=archive`
+    const rRelogin = await fetch(`${BASE}/api/dsh-server/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'alice', password: 'alice-new-pass-456' }),
+    })
+    assert.equal(rRelogin.status, 200)
+    const aliceReloginCookie = extractCookie(rRelogin)
+
+    // 11. Admin disables Alice -> Alice's session is IMMEDIATELY revoked, then deletes with archive
     const rDisable = await fetch(`${BASE}/api/dsh-server/admin/users/${encodeURIComponent(aliceId)}`, {
       method: 'PATCH',
       headers: { cookie: adminCookie, 'content-type': 'application/json' },
       body: JSON.stringify({ status: 'disabled' }),
     })
     assert.equal(rDisable.status, 200)
-    const rRevoked = await fetch(`${BASE}/api/dsh-server/me`, { headers: { cookie: aliceCookie } })
+    const rRevoked = await fetch(`${BASE}/api/dsh-server/me`, { headers: { cookie: aliceReloginCookie } })
     assert.equal(rRevoked.status, 401, 'Disabled user session must be immediately revoked')
 
+    const rDeleteArchive = await fetch(
+      `${BASE}/api/dsh-server/admin/users/${encodeURIComponent(aliceId)}?workspaceAction=archive`,
+      { method: 'DELETE', headers: { cookie: adminCookie } },
+    )
+    assert.equal(rDeleteArchive.status, 200)
+    const delJson = (await rDeleteArchive.json()) as { ok: boolean; workspace: { action: string; archivePath?: string } }
+    assert.equal(delJson.workspace.action, 'archive')
+    assert.ok(delJson.workspace.archivePath && delJson.workspace.archivePath.includes('archives'))
+    const archivedApp = await fs.readFile(path.join(delJson.workspace.archivePath!, 'workspace', 'app.py'), 'utf8')
+    assert.equal(archivedApp.trim(), 'alice-code-ok')
+
     // 12. Audit log captured security & admin actions
-    const rAudit = await fetch(`${BASE}/api/dsh-server/admin/audit?limit=30`, { headers: { cookie: adminCookie } })
+    const rAudit = await fetch(`${BASE}/api/dsh-server/admin/audit?limit=50`, { headers: { cookie: adminCookie } })
     const audit = (await rAudit.json()) as { logs: Array<{ action: string }> }
     const actions = new Set(audit.logs.map((x) => x.action))
     assert.ok(actions.has('server.setup'))
@@ -325,9 +425,13 @@ async function main(): Promise<void> {
     assert.ok(actions.has('auth.register'))
     assert.ok(actions.has('admin.denied'))
     assert.ok(actions.has('rbac.denied'))
+    assert.ok(actions.has('user.password_change'))
+    assert.ok(actions.has('user.kick'))
+    assert.ok(actions.has('session.terminate'))
     assert.ok(actions.has('user.update'))
+    assert.ok(actions.has('user.delete'))
 
-    console.log('[E2E] ALL 12 LIVE END-TO-END ASSERTIONS PASSED ON REAL DSH 0.4.0-rc.2!')
+    console.log('[E2E] ALL 16 LIVE END-TO-END ASSERTIONS PASSED ON REAL DSH 0.4.0-rc.2!')
   } finally {
     child.kill('SIGTERM')
     await Promise.race([exitPromise, new Promise((r) => setTimeout(r, 5000))])

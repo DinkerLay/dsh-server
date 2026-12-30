@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import type { IndexInjection, WebRoute, WebServer } from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-client-connection'
-import { QuotaConcurrencyManager } from '@dsh-server/quota'
+import { QuotaConcurrencyManager, SandboxExecutionQueue } from '@dsh-server/quota'
 import {
   assertPathInsideRoot,
   isBwrapAvailable,
@@ -34,6 +34,7 @@ import {
   sendJson,
   sendRedirect,
 } from './http-utils.js'
+import { installLlmByokBridge } from './llm-byok-bridge.js'
 import {
   deriveUserCapabilities,
   evaluateMethodPolicy,
@@ -44,11 +45,17 @@ import {
   SESSION_SCOPED_METHODS,
   WORKSPACE_SCOPED_METHODS,
 } from './rbac.js'
+import { installSsrfGuard } from './ssrf-guard.js'
+import { installStreamIsolationGuard } from './stream-guard.js'
+import { calculateDirectorySizeBytes } from './strict-fs-plugin.js'
+import { applyUiRoleGate } from './ui-role-gate.js'
+import { runWithUserContext, unwrapCordisService } from './user-context.js'
 import {
   renderAdminPage,
   renderAuthFallbackHeadScript,
   renderLoginPage,
   renderSetupPage,
+  renderUserAccountPage,
   renderUserKeysPage,
   renderUserOverlayScript,
 } from './web-ui.js'
@@ -95,6 +102,7 @@ interface ConnectionLike {
 export interface DshServerRuntimeService {
   readonly store: DshServerStore
   readonly quota: QuotaConcurrencyManager
+  readonly sandboxQueue: SandboxExecutionQueue
   readonly usersRoot: string
   readonly dshHome: string
 }
@@ -186,6 +194,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
 
   const store = new DshServerStore(pool, usersRoot)
   const quota = new QuotaConcurrencyManager(store)
+  const sandboxQueue = new SandboxExecutionQueue()
 
   // Restore saved global limits & open signup flag from PostgreSQL if set
   const savedLimits = await store.getSetting<{
@@ -213,7 +222,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
   }
 
   // Provide `ctx.dshServer` for sibling plugins (permission-guard, etc.)
-  const service: DshServerRuntimeService = { store, quota, usersRoot, dshHome }
+  const service: DshServerRuntimeService = { store, quota, sandboxQueue, usersRoot, dshHome }
   try {
     if ((ctx as unknown as { get?: (k: string) => unknown }).get?.('dshServer') === undefined) {
       ;(ctx as unknown as { provide: (k: string, v: unknown) => void }).provide('dshServer', service)
@@ -225,6 +234,32 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
   // Peer cache: maps live session token -> { peer, auth }
   const peerByToken = new Map<string, { peer: PeerScopeLike; auth: VerifiedAuthSession }>()
   const authByPeerId = new Map<string, VerifiedAuthSession>()
+  // Track live WebSocket TCP sockets per user so Admin "Kick" / "Delete" closes streams immediately
+  const socketsByUserId = new Map<string, Set<Duplex>>()
+
+  const closeUserSockets = (userId: string): number => {
+    const set = socketsByUserId.get(userId)
+    if (!set) return 0
+    let closed = 0
+    for (const sock of [...set]) {
+      try {
+        sock.destroy()
+        closed += 1
+      } catch {
+        // ignore already-closed socket
+      }
+    }
+    socketsByUserId.delete(userId)
+    return closed
+  }
+
+  // Install P0 runtime guards on official DSH 0.4.0 seams:
+  // 1) Runtime BYOK API key injection + real token accounting (`ctx.credentials` + `llm/stream`)
+  // 2) Dispatch-seam WebSocket stream & `$events` per-user isolation (`typertGateway`)
+  // 3) Dual-layer `web_fetch` SSRF protection (`tools/pre-execute` + `ctx.web.fetch`)
+  installLlmByokBridge(ctx, store, quota)
+  installStreamIsolationGuard(ctx, store, authByPeerId)
+  installSsrfGuard(ctx)
 
   const evictTokenPeer = (token: string): void => {
     const entry = peerByToken.get(token)
@@ -236,6 +271,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
 
   const clearAllPeers = (): void => {
     for (const [token] of peerByToken) evictTokenPeer(token)
+    for (const [uid] of [...socketsByUserId.entries()]) closeUserSockets(uid)
   }
 
   const getConnection = (): ConnectionLike | undefined =>
@@ -373,6 +409,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
           database: 'postgresql',
           bwrapAvailable: isBwrapAvailable(),
           live: quota.getLiveSnapshot(),
+          sandboxQueue: sandboxQueue.getSnapshot(),
         })
       } catch (err) {
         sendJson(res, 503, { ok: false, error: String(err) })
@@ -698,15 +735,21 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
         }
         const mode = body.mode === 'read-only' ? 'read-only' : 'workspace-write'
         await store.ensureUserSandboxDir(user.sandboxRoot)
-        const result = await runInUserSandbox({
-          userWorkspace: user.sandboxRoot,
-          usersRoot,
-          dshHome,
-          mode,
-          allowNetwork: userQuota.allowSandboxNetwork,
-          timeoutMs: Math.min(60_000, Math.max(1000, Number(body.timeoutMs ?? 15_000))),
-          command: body.command.map(String),
-        })
+        const releaseSlot = await sandboxQueue.acquire(user.id, user.role === 'admin')
+        let result
+        try {
+          result = await runInUserSandbox({
+            userWorkspace: user.sandboxRoot,
+            usersRoot,
+            dshHome,
+            mode,
+            allowNetwork: userQuota.allowSandboxNetwork,
+            timeoutMs: Math.min(60_000, Math.max(1000, Number(body.timeoutMs ?? 15_000))),
+            command: body.command.map(String),
+          })
+        } finally {
+          releaseSlot()
+        }
         await store.recordUsage({
           userId: user.id,
           action: 'sandbox_exec',
@@ -714,6 +757,94 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
         })
         quota.bumpCachedUsage(user.id, 1, 0)
         sendJson(res, 200, { ok: true, mode, result })
+      } catch (err) {
+        const statusCode =
+          err && typeof err === 'object' && 'statusCode' in err && typeof (err as { statusCode: unknown }).statusCode === 'number'
+            ? (err as { statusCode: number }).statusCode
+            : 400
+        sendJson(res, statusCode, { error: err instanceof Error ? err.message : String(err) })
+      }
+    },
+  })
+
+  // ── User Self-Service Account & Usage (/account & /api/dsh-server/account/*) ──
+
+  addRoute({
+    kind: 'exact',
+    path: '/account',
+    auth: 'anonymous',
+    async handler(req, res) {
+      const resolved = await resolveRequestAuth(req)
+      if (!resolved) {
+        sendRedirect(res, '/login')
+        return
+      }
+      sendHtml(res, 200, renderUserAccountPage())
+    },
+  })
+
+  addRoute({
+    kind: 'exact',
+    path: '/api/dsh-server/account/usage',
+    auth: 'anonymous',
+    async handler(req, res) {
+      const resolved = await resolveRequestAuth(req)
+      if (!resolved) {
+        sendJson(res, 401, { error: 'Unauthorized' })
+        return
+      }
+      const { user, quota: userQuota } = resolved.auth
+      const url = new URL(req.url ?? '/', 'http://localhost')
+      const days = Number(url.searchParams.get('days') ?? 7)
+      await store.ensureUserSandboxDir(user.sandboxRoot)
+      const [usage, workspaceBytes] = await Promise.all([
+        store.getUserUsageSummary(user.id, days),
+        calculateDirectorySizeBytes(user.sandboxRoot),
+      ])
+      sendJson(res, 200, {
+        usage,
+        workspaceBytes,
+        workspaceQuotaMb: userQuota.workspaceQuotaMb,
+        quota: userQuota,
+      })
+    },
+  })
+
+  addRoute({
+    kind: 'exact',
+    path: '/api/dsh-server/account/password',
+    auth: 'anonymous',
+    async handler(req, res) {
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { error: 'Method not allowed' })
+        return
+      }
+      const resolved = await resolveRequestAuth(req)
+      if (!resolved) {
+        sendJson(res, 401, { error: 'Unauthorized' })
+        return
+      }
+      try {
+        const body = await readJsonBody<{ currentPassword?: string; newPassword?: string }>(req)
+        await store.changeOwnPassword(
+          resolved.auth.user.id,
+          String(body.currentPassword ?? ''),
+          String(body.newPassword ?? ''),
+          resolved.token,
+        )
+        // Evict all OTHER cached peer tokens belonging to this user
+        for (const [tok, entry] of peerByToken) {
+          if (entry.auth.user.id === resolved.auth.user.id && tok !== resolved.token) {
+            evictTokenPeer(tok)
+          }
+        }
+        await store.recordAudit({
+          actorUserId: resolved.auth.user.id,
+          action: 'user.password_change',
+          targetType: 'user',
+          targetId: resolved.auth.user.id,
+        })
+        sendJson(res, 200, { ok: true })
       } catch (err) {
         sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) })
       }
@@ -909,9 +1040,51 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
           sendJson(res, 200, {
             stats,
             live: quota.getLiveSnapshot(),
+            sandboxQueue: sandboxQueue.getSnapshot(),
             allowOpenSignup,
             bwrapAvailable: isBwrapAvailable(),
           })
+          return
+        }
+
+        if (sub === 'live' && method === 'GET') {
+          const allUsers = await store.listUsers()
+          const nameById = new Map(allUsers.map((u) => [u.id, u.username]))
+          const sessions = quota.listActiveSessions().map((s) => ({
+            ...s,
+            username: nameById.get(s.userId) ?? s.userId,
+          }))
+          const wsConnectionsByUser = Object.fromEntries(
+            [...socketsByUserId.entries()].map(([uid, set]) => [uid, set.size]),
+          )
+          sendJson(res, 200, {
+            sessions,
+            sandboxQueue: sandboxQueue.getSnapshot(),
+            wsConnectionsByUser,
+          })
+          return
+        }
+
+        const termMatch = /^sessions\/([^/]+)\/terminate$/.exec(sub)
+        if (termMatch && method === 'POST') {
+          const sessionId = decodeURIComponent(termMatch[1]!)
+          try {
+            const sessSvc = (ctx as unknown as { get?: (k: string) => unknown }).get?.('sessions') as
+              | { cancel?: (id: string) => Promise<unknown> | unknown }
+              | undefined
+            await sessSvc?.cancel?.(sessionId)
+          } catch {
+            // best effort
+          }
+          const released = quota.forceReleaseSession(sessionId)
+          await store.recordAudit({
+            actorUserId: admin.user.id,
+            action: 'session.terminate',
+            targetType: 'session',
+            targetId: sessionId,
+            details: { released },
+          })
+          sendJson(res, 200, { ok: true, sessionId, released })
           return
         }
 
@@ -978,6 +1151,30 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
           return
         }
 
+        const userKickMatch = /^users\/([^/]+)\/kick$/.exec(sub)
+        if (userKickMatch && method === 'POST') {
+          const targetId = decodeURIComponent(userKickMatch[1]!)
+          if (targetId === admin.user.id) {
+            sendJson(res, 400, { error: 'Cannot kick your own admin account' })
+            return
+          }
+          await store.revokeAllAuthSessionsForUser(targetId)
+          for (const [tok, entry] of peerByToken) {
+            if (entry.auth.user.id === targetId) evictTokenPeer(tok)
+          }
+          const closedSockets = closeUserSockets(targetId)
+          quota.forceReleaseUser(targetId)
+          await store.recordAudit({
+            actorUserId: admin.user.id,
+            action: 'user.kick',
+            targetType: 'user',
+            targetId,
+            details: { closedSockets },
+          })
+          sendJson(res, 200, { ok: true, closedSockets })
+          return
+        }
+
         const userMatch = /^users\/([^/]+)$/.exec(sub)
         if (userMatch && method === 'PATCH') {
           const targetId = decodeURIComponent(userMatch[1]!)
@@ -1000,6 +1197,10 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
             for (const [tok, entry] of peerByToken) {
               if (entry.auth.user.id === targetId) evictTokenPeer(tok)
             }
+            if (body.status === 'disabled') {
+              closeUserSockets(targetId)
+              quota.forceReleaseUser(targetId)
+            }
           }
           await store.recordAudit({
             actorUserId: admin.user.id,
@@ -1018,17 +1219,26 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
             sendJson(res, 400, { error: 'Cannot delete your own admin account' })
             return
           }
+          const wsActionRaw = url.searchParams.get('workspaceAction') ?? 'keep'
+          const wsAction: 'keep' | 'archive' | 'purge' =
+            wsActionRaw === 'archive' || wsActionRaw === 'purge' ? wsActionRaw : 'keep'
           const ok = await store.deleteUser(targetId)
           for (const [tok, entry] of peerByToken) {
             if (entry.auth.user.id === targetId) evictTokenPeer(tok)
           }
+          const closedSockets = closeUserSockets(targetId)
+          quota.forceReleaseUser(targetId)
+          const workspace = ok
+            ? await store.handleDeletedUserWorkspace(targetId, dshHome, wsAction)
+            : { action: wsAction }
           await store.recordAudit({
             actorUserId: admin.user.id,
             action: 'user.delete',
             targetType: 'user',
             targetId,
+            details: { workspace, closedSockets },
           })
-          sendJson(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'User not found' })
+          sendJson(res, ok ? 200 : 404, ok ? { ok: true, workspace, closedSockets } : { error: 'User not found' })
           return
         }
 
@@ -1210,7 +1420,8 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
       PUBLIC_EXACT.has(pathname) ||
       pathname.startsWith('/api/dsh-server/') ||
       pathname === '/admin' ||
-      pathname === '/keys'
+      pathname === '/keys' ||
+      pathname === '/account'
     ) {
       await next()
       return
@@ -1240,8 +1451,8 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
     await next()
   })
 
-  // ── 2. Index Inject (`webserver/index-inject`) ──────────────────────────────
-  // Injects user capabilities, early cookie-blocked iframe fallback shim, and Admin/Quota overlay.
+  // ── 2. Index Inject (`webserver/index-inject` + post-collect UI Role Gate) ──
+  // Injects user capabilities, early cookie-blocked iframe fallback shim, and Admin/Account/Keys overlay.
   on.call(ctx, 'webserver/index-inject', (table: IndexInjection[], peer: PeerScopeLike) => {
     const auth = authByPeerId.get(peer.id)
     if (!auth) return
@@ -1262,8 +1473,29 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
     })
   })
 
+  // Wrap canonical underlying `webServer.collectIndexInjections` so `applyUiRoleGate` ALWAYS runs
+  // AFTER `@deepseek-ai/dsh-client-modules` pushes `__DSH_BOOT__` regardless of activation order.
+  const wsWithCollect = unwrapCordisService(webServer) as unknown as {
+    collectIndexInjections?: (peer: PeerScopeLike) => IndexInjection[]
+  }
+  if (typeof wsWithCollect.collectIndexInjections === 'function') {
+    const origCollect = wsWithCollect.collectIndexInjections.bind(wsWithCollect)
+    wsWithCollect.collectIndexInjections = (peer: PeerScopeLike): IndexInjection[] => {
+      const table = origCollect(peer)
+      const auth = authByPeerId.get(peer.id)
+      if (auth) {
+        applyUiRoleGate(table, auth.user.role)
+      }
+      return table
+    }
+    ctx.effect(() => () => {
+      wsWithCollect.collectIndexInjections = origCollect
+    })
+  }
+
   // ── 3. WebSocket Upgrade Guard (`webserver/upgrade`) ────────────────────────
-  // Validates live session token AND enforces global + per-user WebSocket concurrency limits.
+  // Validates live session token, enforces global + per-user WebSocket concurrency limits,
+  // and registers live TCP sockets per user so admin kick/delete drops streams immediately.
   on.call(
     ctx,
     'webserver/upgrade',
@@ -1280,15 +1512,30 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
         socket.destroy()
         return
       }
-      const wsAdmit = quota.admitWebSocket(resolved.auth.user.id, resolved.auth.user.role === 'admin')
+      const userId = resolved.auth.user.id
+      const wsAdmit = quota.admitWebSocket(userId, resolved.auth.user.role === 'admin')
       if (!wsAdmit.allowed) {
         socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n')
         socket.destroy()
         return
       }
+      let userSockets = socketsByUserId.get(userId)
+      if (!userSockets) {
+        userSockets = new Set()
+        socketsByUserId.set(userId, userSockets)
+      }
+      userSockets.add(socket)
       const release = 'release' in wsAdmit ? wsAdmit.release : () => {}
-      socket.once('close', release)
-      socket.once('error', release)
+      const cleanup = () => {
+        release()
+        const set = socketsByUserId.get(userId)
+        if (set) {
+          set.delete(socket)
+          if (set.size === 0) socketsByUserId.delete(userId)
+        }
+      }
+      socket.once('close', cleanup)
+      socket.once('error', cleanup)
       await next()
     },
   )
@@ -1325,7 +1572,24 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
       sendJson(res, status, { ok: false, error: { code: 'forbidden', message: reason, details: {} } })
     }
 
-    // Raw GET/POST routes (e.g. /api/file, /api/session.export, /api/uploadFileBinary)
+    const checkUploadQuota = async (incomingBytes: number, rpcId?: unknown): Promise<boolean> => {
+      if (user.role === 'admin' || !userQuota.workspaceQuotaMb || userQuota.workspaceQuotaMb <= 0) {
+        return true
+      }
+      const currentBytes = await calculateDirectorySizeBytes(user.sandboxRoot)
+      const maxBytes = userQuota.workspaceQuotaMb * 1024 * 1024
+      if (currentBytes + Math.max(0, incomingBytes) > maxBytes) {
+        denyBridge(
+          `Workspace disk quota exceeded (${((currentBytes + incomingBytes) / (1024 * 1024)).toFixed(2)} MB / ${userQuota.workspaceQuotaMb} MB)`,
+          rpcId,
+          413,
+        )
+        return false
+      }
+      return true
+    }
+
+    // Raw GET routes (e.g. /api/file, /api/session.export)
     if (user.role !== 'admin' && req.method !== 'POST') {
       const qSessionId = url.searchParams.get('sessionId')
       const qPath = url.searchParams.get('path')
@@ -1344,12 +1608,22 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
           return
         }
       }
-      await next()
+      await runWithUserContext({ user, quota: userQuota }, () => next())
       return
     }
 
+    const contentType = readHeader(req.headers, 'content-type') ?? ''
+
+    // Raw binary/multipart uploads (e.g. /api/uploadFileBinary): enforce workspace disk quota
+    if (req.method === 'POST' && !contentType.includes('application/json') && user.role !== 'admin') {
+      const incomingBytes = Number(readHeader(req.headers, 'content-length') ?? 0)
+      if (!(await checkUploadQuota(Number.isFinite(incomingBytes) ? incomingBytes : 0))) {
+        return
+      }
+    }
+
     // Buffer POST JSON payload for policy & ownership inspection (small RPC envelopes)
-    if (req.method === 'POST' && (readHeader(req.headers, 'content-type') ?? '').includes('application/json')) {
+    if (req.method === 'POST' && contentType.includes('application/json')) {
       const rawBody = await readBodyBuffer(req, 32 * 1024 * 1024)
       let parsed: Record<string, unknown> | undefined
       try {
@@ -1368,6 +1642,12 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
       const ids = extractResourceIds(parsed)
 
       if (user.role !== 'admin') {
+        if (endpoint === 'fileUploads.upload') {
+          if (!(await checkUploadQuota(rawBody.length, rpcId))) {
+            return
+          }
+        }
+
         // Ownership check on session-scoped methods (including `session.attachment`!)
         if (SESSION_SCOPED_METHODS.has(endpoint)) {
           for (const sid of ids.sessionIds) {
@@ -1517,7 +1797,7 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
       }
     }
 
-    await next()
+    await runWithUserContext({ user, quota: userQuota }, () => next())
   })
 
   ctx.effect(() => () => {
@@ -1528,4 +1808,27 @@ export async function apply(ctx: Context, config: DshServerPluginConfig = {}): P
 
 export default { name, inject, apply }
 export { deriveUserCapabilities, evaluateMethodPolicy, ADMIN_ONLY_NAMESPACES, USER_ALLOWED_METHODS } from './rbac.js'
-export { renderAdminPage, renderLoginPage, renderSetupPage, renderUserOverlayScript } from './web-ui.js'
+export {
+  renderAdminPage,
+  renderLoginPage,
+  renderSetupPage,
+  renderUserAccountPage,
+  renderUserKeysPage,
+  renderUserOverlayScript,
+} from './web-ui.js'
+export { assertPublicFetchUrl, isPrivateOrReservedIp, SsrfBlockedError, installSsrfGuard } from './ssrf-guard.js'
+export { applyUiRoleGate, ADMIN_ONLY_CLIENT_PLUGINS } from './ui-role-gate.js'
+export { filterStreamFrameForUser, installStreamIsolationGuard } from './stream-guard.js'
+export {
+  installLlmByokBridge,
+  normalizeProviderFromHint,
+  mapCredentialRefToProvider,
+  mapCredentialKeyToProvider,
+} from './llm-byok-bridge.js'
+export {
+  userContextStorage,
+  getCurrentUserContext,
+  runWithUserContext,
+  type UserRequestContext,
+} from './user-context.js'
+export { calculateDirectorySizeBytes, StrictUserSandboxedFileSystem } from './strict-fs-plugin.js'

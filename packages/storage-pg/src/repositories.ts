@@ -1197,4 +1197,151 @@ export class DshServerStore {
 
     return undefined
   }
+
+  /**
+   * Self-service password change: verifies current password, updates scrypt hash,
+   * and revokes all OTHER auth sessions for this user (optionally keeping current session).
+   */
+  async changeOwnPassword(
+    userId: string,
+    currentPassword: string,
+    newPassword: string,
+    keepRawToken?: string,
+  ): Promise<void> {
+    if (!newPassword || newPassword.length < 6) {
+      throw new Error('新密码长度至少 6 位')
+    }
+    const { rows } = await this.pool.query<{ password_hash: string; status: string }>(
+      'SELECT password_hash, status FROM users WHERE id = $1',
+      [userId],
+    )
+    const row = rows[0]
+    if (!row || row.status !== 'active') {
+      throw new Error('用户不存在或已被禁用')
+    }
+    const valid = await verifyPassword(currentPassword, row.password_hash)
+    if (!valid) {
+      throw new Error('当前密码不正确')
+    }
+    const nextHash = await hashPassword(newPassword)
+    await this.pool.query(
+      'UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2',
+      [nextHash, userId],
+    )
+    this.authCache.clear()
+    if (keepRawToken) {
+      const keepHash = sha256Hex(keepRawToken)
+      await this.pool.query(
+        'UPDATE auth_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL AND token_hash <> $2',
+        [userId, keepHash],
+      )
+    } else {
+      await this.revokeAllAuthSessionsForUser(userId)
+    }
+  }
+
+  /**
+   * Detailed per-user usage breakdown for today + last N days (requests, prompt/completion tokens,
+   * sandbox execs, and daily rollup rows) for `/account` self-service visibility.
+   */
+  async getUserUsageSummary(
+    userId: string,
+    days = 7,
+  ): Promise<{
+    today: { requests: number; promptTokens: number; completionTokens: number; totalTokens: number; sandboxExecs: number }
+    period: { days: number; requests: number; promptTokens: number; completionTokens: number; totalTokens: number; sandboxExecs: number }
+    daily: Array<{ date: string; requests: number; promptTokens: number; completionTokens: number; totalTokens: number; sandboxExecs: number }>
+  }> {
+    const safeDays = Math.min(90, Math.max(1, Math.floor(days)))
+    const { rows } = await this.pool.query<{
+      day: string
+      requests: string
+      prompt_tokens: string
+      completion_tokens: string
+      sandbox_execs: string
+    }>(
+      `SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
+              COUNT(*)::text AS requests,
+              COALESCE(SUM(prompt_tokens), 0)::text AS prompt_tokens,
+              COALESCE(SUM(completion_tokens), 0)::text AS completion_tokens,
+              COUNT(*) FILTER (WHERE action = 'sandbox_exec')::text AS sandbox_execs
+       FROM usage_logs
+       WHERE user_id = $1 AND created_at >= NOW() - ($2::int || ' days')::interval
+       GROUP BY 1
+       ORDER BY 1 DESC`,
+      [userId, safeDays],
+    )
+    const todayIso = new Date().toISOString().slice(0, 10)
+    const daily = rows.map((r) => {
+      const promptTokens = Number(r.prompt_tokens)
+      const completionTokens = Number(r.completion_tokens)
+      return {
+        date: r.day,
+        requests: Number(r.requests),
+        promptTokens,
+        completionTokens,
+        totalTokens: promptTokens + completionTokens,
+        sandboxExecs: Number(r.sandbox_execs),
+      }
+    })
+    const todayRow = daily.find((d) => d.date === todayIso) ?? {
+      requests: 0,
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      sandboxExecs: 0,
+    }
+    const period = daily.reduce(
+      (acc, d) => ({
+        days: safeDays,
+        requests: acc.requests + d.requests,
+        promptTokens: acc.promptTokens + d.promptTokens,
+        completionTokens: acc.completionTokens + d.completionTokens,
+        totalTokens: acc.totalTokens + d.totalTokens,
+        sandboxExecs: acc.sandboxExecs + d.sandboxExecs,
+      }),
+      { days: safeDays, requests: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, sandboxExecs: 0 },
+    )
+    return {
+      today: {
+        requests: todayRow.requests,
+        promptTokens: todayRow.promptTokens,
+        completionTokens: todayRow.completionTokens,
+        totalTokens: todayRow.totalTokens,
+        sandboxExecs: todayRow.sandboxExecs,
+      },
+      period,
+      daily,
+    }
+  }
+
+  /**
+   * Archive or purge a deleted user's workspace directory safely under `usersRoot`.
+   */
+  async handleDeletedUserWorkspace(
+    userId: string,
+    dshHome: string,
+    action: 'keep' | 'archive' | 'purge',
+  ): Promise<{ action: string; archivePath?: string }> {
+    if (action === 'keep') return { action: 'keep' }
+    const userDir = path.resolve(this.usersRoot, userId)
+    if (!userDir.startsWith(path.resolve(this.usersRoot) + path.sep)) {
+      throw new Error('Refusing workspace operation outside usersRoot')
+    }
+    try {
+      await fs.access(userDir)
+    } catch {
+      return { action }
+    }
+    if (action === 'purge') {
+      await fs.rm(userDir, { recursive: true, force: true })
+      return { action: 'purge' }
+    }
+    const archivesDir = path.resolve(dshHome, 'archives')
+    await fs.mkdir(archivesDir, { recursive: true, mode: 0o750 })
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const archivePath = path.join(archivesDir, `${userId}_${stamp}`)
+    await fs.rename(userDir, archivePath)
+    return { action: 'archive', archivePath }
+  }
 }
