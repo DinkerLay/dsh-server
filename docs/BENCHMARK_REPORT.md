@@ -1,23 +1,45 @@
-# `dsh-server` 压力测试与双向弹性容量报告（8C16G 分布式集群版）
+# `dsh-server` 压力测试、硬隔离验收与双向弹性容量报告（8C16G 分布式集群版）
 
-> **最新实机压测日期**：2026-12-30（GCP 洛杉矶 `e2-custom-8-16384` · 8 vCPU / 16 GiB RAM · 9 容器 HA + 2~5 弹性 Worker + 双活 `bwrap` Sandbox 池）  
-> **详细逐轮实测原始归档**：[`tasks/20261230-elastic-autoscaling/history/evidence/benchmark-report-8c16g.md`](../tasks/20261230-elastic-autoscaling/history/evidence/benchmark-report-8c16g.md)
+> **最新实机压测日期**：2026-12-31（GCP 洛杉矶 `e2-custom-8-16384` · 8 vCPU / 16 GiB RAM · 两级 systemd cgroup v2 零超卖硬隔离 + 9 容器 HA + 2~5 弹性 Worker + 双活 `bwrap` Sandbox 池）  
+> **详细逐轮实测原始归档**：
+> - 硬隔离破坏性证伪 & 50u×10 全题库 960 题持续补位验收（`c71b285`）：[`tasks/20261231-resource-isolation/history/evidence/la-8c16g-isolation-acceptance.md`](../tasks/20261231-resource-isolation/history/evidence/la-8c16g-isolation-acceptance.md)
+> - 30→500 阶梯弹性压测基线（`e8cc8ec`）：[`tasks/20261230-elastic-autoscaling/history/evidence/benchmark-report-8c16g.md`](../tasks/20261230-elastic-autoscaling/history/evidence/benchmark-report-8c16g.md)
 
 ---
 
-## 1. 线上 8C16G 分布式集群压测环境
+## 1. 线上 8C16G 分布式集群与两级 cgroup v2 零超卖隔离环境
 
 | 项目 | 实测配置 |
 | :--- | :--- |
-| **宿主规格** | GCP `e2-custom-8-16384`（**8 vCPU / 16 GiB RAM**，`us-west2-b` 洛杉矶，公网 `https://dsh.dongdesign.uk`） |
-| **核心拓扑（9 容器 HA）** | `postgres` (PG 16, `max_connections=250`) · `redis` (Redis 7) · `sandbox-1` · `sandbox-2` · `worker-1` · `worker-2` · `gateway` · `control-plane` · `caddy` |
-| **动态弹性范围** | Worker 池 **`2 ~ 5` 台**（Docker Socket 自动扩缩 `worker-3..5`）；Sandbox 池每节点动态 **`3 ~ 12` 槽**（双节点合计 **`6 ~ 24`** 路并发 `bwrap`） |
-| **CPU / 内存分配模型** | 底座服务 `cpu_shares: 2048` 优先保活；Worker（`mem_limit: 2g`, `cpu_shares: 1024`）与 Sandbox（`mem_limit: 6g`, `cpu_shares: 1024`）共享宿主机 8 核并由 Control Plane 每 5 秒双向动态调度 |
+| **宿主规格** | GCP `e2-custom-8-16384`（**8 vCPU / 4 物理核 SMT `(0,4)(1,5)(2,6)(3,7)` / 15,984 MiB RAM / Swap=0**，`us-west2-b` 洛杉矶，公网 `https://dsh.dongdesign.uk`） |
+| **Tier 0 固定受保护层 (`dsh-protected.slice`)** | 物理核 0（`cpuset=0,4`）、`MemoryMax=4608M`、`MemoryLow=2816M`、`MemorySwapMax=0`：`postgres` (`2g`, `max_connections=400`, `oom=-800`) · `gateway` (`1g`, Keep-Alive 池 + `nofile=65535`, `oom=-800`) · `control-plane` (`640m`, `oom=-700`) · `redis` (`512m`, `oom=-800`) · `caddy` (`384m`, `keepalive 55s`, `oom=-800`) |
+| **Tier 1 动态弹性共享池 (`dsh-elastic.slice`)** | 物理核 1–3（`cpuset=1-3,5-7`）、`MemoryMax=9738M`、`MemoryLow=1024M`、`TasksMax=2048`：`worker-1/2` + 自动扩容 `worker-3..5` (`1843m`, `PG_POOL_MAX=12`, `oom=0`, `pids=512`) + `sandbox-1/2` (`4g`, `init: true`, `oom=+500`, `pids=512`)；总账 `1638M(OS) + 4608M + 9738M = 15,984 MiB` **零超卖** |
+| **动态弹性范围** | Worker 池 **`2 ~ 5` 台**（Docker Socket 自动扩缩 `worker-3..5` 且强制 100% 继承 `dsh-elastic.slice` 与 `cpuset`）；Sandbox 池每节点动态 **`3 ~ 12` 槽**（双节点合计 **`6 ~ 24`** 路并发 `bwrap`） |
 | **测试负载** | 统一 8 大官方基准集（**2,770 题索引 / 960 题 `verified-native`**，含 Alibaba Terminal-Bench Pro、Harbor TB-3.0/2.0、HumanEval+、MBPP+、Aider Polyglot、BigCodeBench）+ 严格 **200 tok/s** 流式推理/工具调用 + 真实 `bwrap` 白名单沙箱单测验收 |
 
 ---
 
-## 2. 并发阶梯实测结果（`e8cc8ec`，30 → 60 → 100 → 200 → 500 并发 Session）
+## 2. 硬隔离破坏性证伪 & 50u×10 全题库 960 题持续补位实测（`c71b285`）
+
+### 2.1 三项破坏性隔离实证（LA 8C16G 实机）
+- **弹性池 OOM 隔离（`ISO-1`）**：在 `sandbox-1` 内打爆 `4 GiB` 内存，内核 `dmesg` 确认严格在 `/dsh.slice/dsh-elastic.slice/` 击杀子进程（`exit 137`，`elastic oom_kill=1`）；`dsh-protected.slice` `oom_kill=0`，5 个受保护核心容器 `restarts=0`，期间 Gateway `/health` **`20/20` 零失败**。
+- **6 核 100% 烧机 + 容器级真实 CPU 分离（`ISO-2` & `ISO-5`）**：弹性 6 核（`cpu1,2,3,5,6,7`）全部打满 `99.3%–99.7%` 时，受保护物理核 0 仅占用 `37.5%–38.3%`，Gateway `/health` 延迟稳定 **`1.8–3.0 ms`**；`/api/ops/cluster` 与 Prometheus 精准区分 `sandbox-1` 自身 `containerCpu=99.1% (5.95c)` 与 `gateway-1` 自身 `containerCpu=0.2% (0.00c)` / `elP99=0.0ms`，彻底消除网关 CPU 误报。
+- **动态扩容零逃逸（`ISO-3`）**：实测扩容 `worker-3/4/5` 经 `docker inspect` 与宿主机 cgroup v2 核查，100% 锁定在 `dsh-elastic.slice`、`cpuset=1-3,5-7`、`1843M`、`pids=512`、`nofile=65535`。
+
+### 2.2 50 用户 × 10 并发持续补位跑完 960 题全题库（`--mode=drain-pool`）
+
+| 指标 | 实测结果（`c71b285`，硬隔离态） | 说明 / 对比 |
+| :--- | :--- | :--- |
+| **题库覆盖与通过率** | **`943 / 960`（`98.2%`）** · 7/7 套件 × 16 分类全覆盖 | `terminal-bench-pro` `27/27 (100%)`、`TB-3.0` `1/1 (100%)`、`TB-2.0` `15/15 (100%)`、`aider-polyglot` `74/74 (100%)`、`mbpp-plus` `361/365`、`humaneval-plus` `154/156`、`bigcodebench` `311/322` |
+| **稳态并发与总耗时** | 稳态 **`p50=457 / 峰值=460`** 并发 Session · **`198.18s`** 跑完全库 | WS 峰值 `453`；累计 **4,738** LLM 调用、**3,790** 次真实 `bwrap` 执行、**3.12M** Token；单流 **`200.2 tok/s`** / 聚合 **`15,763 tok/s`** |
+| **Gateway 受保护表现** | 容器 CPU 峰值 **`13.5% (0.27c)`** · `EL p99` **`22.77 ms`** · RSS `132.9 MB` | 整机 CPU 飙至 `97.4%` 时网关稳如磐石；`4,094` 请求 **`0` 503 / `0` 429 / `0` failover / `0` 重启** |
+| **Postgres & Slice 内存** | PG 峰值连接 **`58 / 400`**（14.5%）· 固定层 `1,056 / 4,608 MB` · 弹性池 `2,861 / 9,738 MB` | 对比升级前 PG 峰值 `215 / 250`（86%）大幅降压；全程 **0 新增 OOM** |
+| **僵尸 `bwrap` 与外部泄漏** | `sandbox-1/2` 压后僵尸 **`0 / 0`** · `deepseek` 调用增量 **`0`** | 升级前双沙箱合计累积 **1,598** 个僵尸 `bwrap`（`795 + 803`），启用 `init: true` 后彻底清零 |
+| **诚实暴露的 17 项失败** | 12 题 + 4 用户初始化源于 `worker-3` 刚上线时 `softRebalanceIdle` 驱逐近期活跃热用户（`L-6`）；5 题为 `bigcodebench` `VERIFIED_FAIL` | 已归档跟踪，后续给 `softRebalanceIdle` 加 `15s` 活跃宽限期即可消弭 |
+
+---
+
+## 3. 历史并发阶梯基线（`e8cc8ec`，30 → 60 → 100 → 200 → 500 并发 Session）
 
 | 并发阶梯 | 负载规模 | 实测通过率 | 峰值并发 Session / WS | 每流 / 聚合吐字 | TTFT p50 / p95 | 峰值 CPU / RAM | Worker 峰值 RSS | EL p99 | Sandbox 运行 / 排队 | 弹性伸缩与过载保护 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -29,7 +51,7 @@
 
 ---
 
-## 3. 双向弹性沙盒突发实证（Scenario C）
+## 4. 双向弹性沙盒突发实证（Scenario C）
 
 24 路重型 Python/NumPy `bwrap` 作业并发压入 `sandbox-1` + `sandbox-2`（Worker 空闲 `EL p99 ≈ 20ms`）：
 - **24/24 全通过**；
@@ -38,17 +60,17 @@
 
 ---
 
-## 4. 关键架构收益与单机/集群建议
+## 5. 关键架构收益与单机/集群建议
 
-- **原生 C 沙盒代理（`dsh-sandbox-proxy`, ~0.66 MB RSS）** 替代 Node.js 子进程包装器，50 个并发 Cordis 实例 + 500 并发会话总内存仅占 **39.0%（~6.2 GB / 16 GB）**，单 Worker 峰值仅 674 MB。
-- **PostgreSQL 16 实时落盘 + INV-6 隔离**：累计落盘 **`121,477`** 条 `session_events`，同时验证 `usage_logs` 对生产 `deepseek-official` 调用增量严格为 **`0`**。
-- **单机 8C16G 推荐生产水位**：**≤ 200 并发活跃会话**可依托弹性 2→5 Worker 池实现 **100% 零失误承接**（其中 ≤60 并发 TTFT ~1.1s 体验最佳）；冲至 **500 并发** 时由 Gateway `HTTP 503` 主动卸压保护活体会话不崩溃、不 OOM；若需长期低延迟承接 500+ 并发，按 Control Plane `/metrics` 对接多机 Worker 组 + 高核 Sandbox 组横向扩展即可。
+- **两级 systemd cgroup v2 零超卖硬隔离 + 原生 C 沙盒代理（`dsh-sandbox-proxy`, ~0.66 MB RSS）**：固定层（物理核 0，`4.5 GiB`）与弹性池（物理核 1–3，`9.5 GiB`）物理隔离，弹性池打爆 OOM 或 6 核 100% 满载均不影响 Gateway（实测 460 路持续并发下 Gateway 自身 CPU 仅 `13.5%`、`EL p99=22.77ms`、`RSS=132.9 MB`）。
+- **PostgreSQL 16 实时落盘 + INV-6 隔离**：PG 连接峰值压至 `58 / 400`（原 `215 / 250`），`sandbox-1/2` 启用 `init: true` 后僵尸 `bwrap` 从 `1,598` 彻底归零；全程 `usage_logs` 对生产 `deepseek` 调用增量严格为 **`0`**。
+- **单机 8C16G 推荐生产水位**：**≤ 200 并发活跃会话**可依托弹性 2→5 Worker 池实现 **100% 零失误承接**（其中 ≤60 并发 TTFT ~1.1s 体验最佳）；持续 **460–500 路并发**（50 用户 × 10 running session 持续补位）在硬隔离保护下可稳定 3.3 分钟跑完 960 题全库（`98.2%` 通过率，网关 0 抖动、0 503、0 OOM）；若需长期超低延迟承接 1,000+ 并发，建议升配 16 vCPU 或拆机部署独立 `gateway+caddy` 物理核。
 
 ---
 
-## 5. 历史微基准参考（4 vCPU / 15 GiB RAM 组件调优）
+## 6. 历史微基准参考（4 vCPU / 15 GiB RAM 组件调优）
 
 - **PG 16 单语句 CTE 原子落盘（100 活跃 Agent）**：`7,083 ev/s` · P95 `556.82ms` · 0 错误。
 - **Auth + RBAC 热路径**：`18,825 req/s` · P95 `0.01ms`。
 - **并发 `bwrap` 沙箱隔离（10 用户 × 10 并发 = 100 路）**：总耗时 `677ms` · 0 失败 · 0 跨用户越权泄露。
-- **安全与权限验收**：`pnpm run typecheck && pnpm test` 全部 **41/41** 自动化测试通过（覆盖防伪造头、双网关 Token 吊销、RBAC 默认拒绝、C5 自证伪、双向弹性策略、Docker Socket 保护、Control Plane CSRF 与登录限流）。
+- **安全与权限验收**：`pnpm run build && pnpm run typecheck && pnpm test` 全部 **42/42** 自动化测试通过（覆盖防伪造头、双网关 Token 吊销、RBAC 默认拒绝、Keep-Alive 超时链对齐与非幂等 POST 防重放、cgroup v2 容器级 CPU 解析、Docker Scaler 隔离零逃逸继承与漂移检测、Control Plane CSRF 与登录限流）。
