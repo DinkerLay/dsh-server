@@ -463,6 +463,8 @@ export interface UserHostInstance {
   createdAt: number
   lastActivityAt: number
   activeTurns: number
+  inFlightHttpRequests?: number
+  beginHttpRequest?: () => () => void
   getWsCount: () => number
   dispose: () => Promise<void>
 }
@@ -481,6 +483,7 @@ export interface UserHostManagerOptions {
   quotaManager: QuotaConcurrencyManager
   bus?: RedisClusterBus | null
   idleTtlMs?: number
+  rebalanceIdleGraceMs?: number
   createUserHostImpl?: (user: UserRecord, quota: UserQuota) => Promise<UserHostInstance>
 }
 
@@ -489,7 +492,7 @@ export interface UserHostManagerOptions {
  *
  * - Lazy-creates `UserHost(userId)` on first Branch 3 request (`/api/*` or `/api/remote.mux`)
  * - Deduplicates concurrent wakeups for the same `userId`
- * - Tracks live WebSocket connections and active prompt turns per user
+ * - Tracks live WebSocket connections, in-flight HTTP RPCs, and active prompt turns per user
  * - Automatically evicts idle hosts (`flush → release owner_fence → dispose → delete Redis route`)
  * - Supports instant `evict(userId)` (kick/reroute) and graceful `drainAll(timeoutMs)` (rolling deploy)
  */
@@ -497,6 +500,7 @@ export class UserHostManager {
   private readonly hosts = new Map<string, UserHostInstance>()
   private readonly booting = new Map<string, Promise<UserHostInstance>>()
   private readonly idleTtlMs: number
+  private readonly rebalanceIdleGraceMs: number
   private maxConcurrentBoots: number
   private activeBoots = 0
   private readonly bootWaiters: Array<() => void> = []
@@ -506,6 +510,8 @@ export class UserHostManager {
 
   constructor(private readonly opts: UserHostManagerOptions) {
     this.idleTtlMs = opts.idleTtlMs ?? Number(process.env.DSH_USER_HOST_IDLE_MS ?? 10 * 60_000)
+    const rawGrace = opts.rebalanceIdleGraceMs ?? Number(process.env.DSH_REBALANCE_IDLE_GRACE_MS ?? 15_000)
+    this.rebalanceIdleGraceMs = Number.isFinite(rawGrace) && rawGrace >= 0 ? Math.floor(rawGrace) : 15_000
     const autoBoots = Math.max(1, Math.min(4, Math.floor(os.cpus().length / 2)))
     const rawBoots = Number(process.env.DSH_MAX_CONCURRENT_BOOTS ?? autoBoots)
     this.maxConcurrentBoots = Number.isFinite(rawBoots) && rawBoots >= 1 ? Math.min(8, Math.floor(rawBoots)) : autoBoots
@@ -777,6 +783,8 @@ export class UserHostManager {
       throw new Error(`UserHost initialization incomplete for ${user.username} (missing ${missingCore.join(', ')})`)
     }
 
+    let inFlightHttpRequests = 0
+
     const inst: UserHostInstance = {
       userId: user.id,
       username: user.username,
@@ -798,6 +806,20 @@ export class UserHostManager {
       },
       get activeTurns() {
         return activeTurns
+      },
+      get inFlightHttpRequests() {
+        return inFlightHttpRequests
+      },
+      beginHttpRequest: () => {
+        inFlightHttpRequests++
+        lastActivityAt = Date.now()
+        let released = false
+        return () => {
+          if (released) return
+          released = true
+          inFlightHttpRequests = Math.max(0, inFlightHttpRequests - 1)
+          lastActivityAt = Date.now()
+        }
       },
       getWsCount: () => webServer.activeUpgradeSocketCount,
       dispose: async () => {
@@ -834,10 +856,19 @@ export class UserHostManager {
     clearRedisRoute = true,
     onlyIfIdle = false,
     requireZeroWs = false,
+    minIdleMs = 0,
   ): Promise<boolean> {
     const inst = this.hosts.get(userId)
     if (onlyIfIdle) {
-      if (!inst || inst.activeTurns > 0 || (requireZeroWs && inst.getWsCount() > 0)) return false
+      if (
+        !inst ||
+        inst.activeTurns > 0 ||
+        (inst.inFlightHttpRequests ?? 0) > 0 ||
+        (requireZeroWs && inst.getWsCount() > 0) ||
+        (minIdleMs > 0 && Date.now() - inst.lastActivityAt < minIdleMs)
+      ) {
+        return false
+      }
     }
     // Synchronously detach from live map BEFORE any await so no concurrent turn can attach
     // and so `inst.dispose()` flushes/releases PG owner_fence BEFORE deleting the Redis route (fixes P0-4 TOCTOU).
@@ -857,8 +888,13 @@ export class UserHostManager {
     const now = Date.now()
     let evicted = 0
     for (const [uid, inst] of [...this.hosts.entries()]) {
-      if (inst.getWsCount() === 0 && inst.activeTurns === 0 && now - inst.lastActivityAt >= this.idleTtlMs) {
-        const ok = await this.evict(uid, true, true, true)
+      if (
+        inst.getWsCount() === 0 &&
+        inst.activeTurns === 0 &&
+        (inst.inFlightHttpRequests ?? 0) === 0 &&
+        now - inst.lastActivityAt >= this.idleTtlMs
+      ) {
+        const ok = await this.evict(uid, true, true, true, this.idleTtlMs)
         if (ok) evicted++
       }
     }
@@ -866,26 +902,32 @@ export class UserHostManager {
   }
 
   /**
-   * Soft Rebalance Idle Users (INV-1 + L-5):
-   * Evicts up to `maxUsers` loaded UserHosts that are strictly offline & idle
-   * (`activeTurns === 0 && wsCount === 0`), oldest-activity first, so neither active
-   * streaming turns nor connected WebSocket tabs (e.g., mid `session/create -> session/prompt`)
-   * are EVER disrupted during horizontal Worker scale-out. Disposes & releases PG fences
-   * BEFORE clearing Redis sticky routes so subsequent visits land cleanly on least-loaded Workers.
+   * Soft Rebalance Idle Users (INV-1 + L-5 + L-6):
+   * Evicts up to `maxUsers` loaded UserHosts that are strictly offline, have zero in-flight
+   * HTTP RPCs, and have been idle past `rebalanceIdleGraceMs` (default 15s), oldest-activity first,
+   * so neither active turns, connected WS tabs, nor hot users mid `workspace/initializeDefault` or
+   * `session/create -> WS` handshake are EVER disrupted during horizontal Worker scale-out.
    */
   async softRebalanceIdle(maxUsers: number, reason = 'soft_rebalance_idle'): Promise<string[]> {
     if (!Number.isFinite(maxUsers) || maxUsers <= 0) return []
     const cap = Math.min(50, Math.floor(maxUsers))
     if (cap <= 0) return []
 
+    const now = Date.now()
     const candidates = [...this.hosts.values()]
-      .filter((h) => h.activeTurns === 0 && h.getWsCount() === 0)
+      .filter(
+        (h) =>
+          h.activeTurns === 0 &&
+          (h.inFlightHttpRequests ?? 0) === 0 &&
+          h.getWsCount() === 0 &&
+          now - h.lastActivityAt >= this.rebalanceIdleGraceMs,
+      )
       .sort((a, b) => a.lastActivityAt - b.lastActivityAt)
 
     const evicted: string[] = []
     for (const host of candidates) {
       if (evicted.length >= cap) break
-      const ok = await this.evict(host.userId, true, true, true)
+      const ok = await this.evict(host.userId, true, true, true, this.rebalanceIdleGraceMs)
       if (ok) evicted.push(host.userId)
     }
     if (evicted.length > 0) {
@@ -899,9 +941,9 @@ export class UserHostManager {
   /**
    * Two-Phase Graceful Drain (rolling deploy / autoscaler scale-in):
    * - Single-flight: concurrent drain calls share the active drain promise.
-   * - Phase 1: Immediately evict truly idle UserHosts (`activeTurns === 0 && wsCount === 0`).
-   * - Phase 2: Grant idle-with-WS tabs (`activeTurns === 0 && wsCount > 0`) a short grace window
-   *            before evicting while waiting up to `timeoutMs` for `activeTurns > 0` to finish and flush to PG.
+   * - Phase 1: Immediately evict truly idle UserHosts (`activeTurns === 0 && inFlightHttpRequests === 0 && wsCount === 0`).
+   * - Phase 2: Grant idle-with-WS tabs (`activeTurns === 0 && inFlightHttpRequests === 0 && wsCount > 0`) a short grace window
+   *            before evicting while waiting up to `timeoutMs` for active turns/RPCs to finish and flush to PG.
    * - Phase 3: Only force-evict active hosts after deadline if `forceAfterTimeout === true` (process SIGTERM);
    *            autoscaler scale-down passes `forceAfterTimeout = false` so active turns are NEVER killed (INV-1).
    */
@@ -920,9 +962,10 @@ export class UserHostManager {
         let anyPending = false
         for (const [uid, inst] of [...this.hosts.entries()]) {
           if (!this.draining) break
-          if (inst.activeTurns === 0 && inst.getWsCount() === 0) {
+          const inFlight = inst.inFlightHttpRequests ?? 0
+          if (inst.activeTurns === 0 && inFlight === 0 && inst.getWsCount() === 0) {
             await this.evict(uid, true, true)
-          } else if (inst.activeTurns === 0 && now >= wsGraceDeadline) {
+          } else if (inst.activeTurns === 0 && inFlight === 0 && now >= wsGraceDeadline) {
             await this.evict(uid, true, true)
           } else {
             anyPending = true

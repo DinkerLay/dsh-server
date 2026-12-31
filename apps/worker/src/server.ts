@@ -316,7 +316,12 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
         }
         const userHost = await userHostManager.acquire(auth.user, auth.quota)
         res.setHeader('x-dsh-worker-node', opts.nodeId)
-        await userHost.webServer.dispatchHttp(req, res, userHost.getUserPeer() ?? undefined)
+        const releaseHttp = userHost.beginHttpRequest?.()
+        try {
+          await userHost.webServer.dispatchHttp(req, res, userHost.getUserPeer() ?? undefined)
+        } finally {
+          releaseHttp?.()
+        }
       } catch (err) {
         logWarn('worker', `Unhandled HTTP error on ${req.method ?? 'GET'} ${req.url ?? '/'}`, err)
         if (!res.headersSent) {
@@ -340,7 +345,12 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
           return
         }
         const userHost = await userHostManager.acquire(auth.user, auth.quota)
-        await userHost.webServer.dispatchUpgrade(req, socket, head, userHost.getUserPeer() ?? undefined)
+        const releaseUpgrade = userHost.beginHttpRequest?.()
+        try {
+          await userHost.webServer.dispatchUpgrade(req, socket, head, userHost.getUserPeer() ?? undefined)
+        } finally {
+          releaseUpgrade?.()
+        }
       } catch (err) {
         logWarn('worker', `Unhandled WS upgrade error on ${req.url ?? '/'}`, err)
         if (!socket.destroyed) {

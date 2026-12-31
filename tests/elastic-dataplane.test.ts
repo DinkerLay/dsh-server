@@ -433,32 +433,47 @@ describe('Block 1 Data-Plane Dynamic Controls & Round-1 C5 Regressions', () => {
       await mgr.acquire(makeTestUser('u-active'), regularQuota)
       await mgr.acquire(makeTestUser('u-idle-old'), regularQuota)
       await mgr.acquire(makeTestUser('u-idle-ws'), regularQuota)
+      await mgr.acquire(makeTestUser('u-hot-recent'), regularQuota)
+      await mgr.acquire(makeTestUser('u-inflight-rpc'), regularQuota)
       turnControllers.get('u-active')?.setTurns(2)
       turnControllers.get('u-active')?.setWs(1)
       turnControllers.get('u-idle-old')?.setLastAct(now - 30_000)
       turnControllers.get('u-idle-ws')?.setWs(1)
-      turnControllers.get('u-idle-ws')?.setLastAct(now - 10_000)
+      turnControllers.get('u-idle-ws')?.setLastAct(now - 30_000)
+      // L-6: u-hot-recent just finished session/create 1s ago (ws=0, turns=0, < 15s grace)
+      turnControllers.get('u-hot-recent')?.setLastAct(now - 1_000)
+      // L-6: u-inflight-rpc is executing an HTTP RPC (e.g. workspace/initializeDefault) even if older
+      turnControllers.get('u-inflight-rpc')?.setLastAct(now - 30_000)
+      const inflightHost = mgr.getIfLoaded('u-inflight-rpc') as (UserHostInstance & { inFlightHttpRequests?: number }) | undefined
+      if (inflightHost) inflightHost.inFlightHttpRequests = 1
 
       expect(await mgr.softRebalanceIdle(Number.NaN, 'nan_probe')).toEqual([])
       expect(await mgr.softRebalanceIdle(0, 'zero_probe')).toEqual([])
-      expect(mgr.getStats().activeUsers).toBe(3)
+      expect(mgr.getStats().activeUsers).toBe(5)
 
-      // P0-4 Probe 2A (TOCTOU) + L-5 C5 Regression:
-      // - u-idle-old (wsCount=0, activeTurns=0) IS evicted and disposed synchronously with turnsAtDispose===0
-      // - u-idle-ws (wsCount=1, activeTurns=0, e.g. mid session/create -> session/prompt) MUST NOT be evicted!
-      // - u-active (activeTurns=2) MUST NOT be evicted!
+      // P0-4 Probe 2A (TOCTOU) + L-5 + L-6 C1/C5 Regression:
+      // - u-idle-old (wsCount=0, activeTurns=0, inFlightHttpRequests=0, idle=30s >= 15s) IS evicted
+      // - u-idle-ws (wsCount=1) MUST NOT be evicted (L-5)
+      // - u-hot-recent (idle=1s < 15s grace) MUST NOT be evicted (L-6)
+      // - u-inflight-rpc (inFlightHttpRequests=1) MUST NOT be evicted (L-6)
+      // - u-active (activeTurns=2) MUST NOT be evicted
       deleteRouteHook = (uid) => {
         turnControllers.get(uid)?.setTurns(1)
       }
-      const evicted = await mgr.softRebalanceIdle(3, 'scale_out_rebalance')
+      const evicted = await mgr.softRebalanceIdle(5, 'scale_out_rebalance')
       deleteRouteHook = null
 
       expect(evicted).toEqual(['u-idle-old'])
       expect(disposedEvents.map((e) => e.userId)).toEqual(['u-idle-old'])
       expect(disposedEvents.every((e) => e.turnsAtDispose === 0)).toBe(true)
       expect(mgr.getIfLoaded('u-idle-ws')).toBeDefined()
+      expect(mgr.getIfLoaded('u-hot-recent')).toBeDefined()
+      expect(mgr.getIfLoaded('u-inflight-rpc')).toBeDefined()
       expect(mgr.getIfLoaded('u-active')).toBeDefined()
+      if (inflightHost) inflightHost.inFlightHttpRequests = 0
       await mgr.evict('u-idle-ws', false)
+      await mgr.evict('u-hot-recent', false)
+      await mgr.evict('u-inflight-rpc', false)
 
       // Verify internal HTTP routes `/internal/boot-limit` & `/internal/rebalance-idle` including P2-1 400 checks
       const routePort = await freePort()
@@ -502,6 +517,7 @@ describe('Block 1 Data-Plane Dynamic Controls & Round-1 C5 Regressions', () => {
         expect(((await bootRes.json()) as { maxConcurrentBoots: number }).maxConcurrentBoots).toBe(3)
 
         await mgr.acquire(makeTestUser('u-idle-http'), regularQuota)
+        turnControllers.get('u-idle-http')?.setLastAct(Date.now() - 25_000)
         const rebalRes = await fetch(`http://127.0.0.1:${routePort}/internal/rebalance-idle`, {
           method: 'POST',
           headers: { 'content-type': 'application/json', ...buildServiceAuthHeaders() },
