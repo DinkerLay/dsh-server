@@ -26,6 +26,7 @@ function createHeaderHookHarness() {
   const runRequestHeaders = (request: {
     provider?: string
     model?: string
+    baseURL?: string
     sessionId?: string
     purpose?: string
   }): Headers => {
@@ -64,6 +65,7 @@ describe('INV-8: dsh-server mock-llm x-session-id / x-dsh-purpose header bridge 
     const agentHeaders = runRequestHeaders({
       provider: 'openai-compatible',
       model: 'mock-llm-v1',
+      baseURL: 'http://10.168.0.10:4900/v1/',
       sessionId: 'sess_abc_001',
       purpose: 'agent',
     })
@@ -80,7 +82,7 @@ describe('INV-8: dsh-server mock-llm x-session-id / x-dsh-purpose header bridge 
     expect(titleHeaders.get('x-dsh-purpose')).toBe('title')
   })
 
-  it('NEVER leaks x-session-id / x-dsh-purpose to non-mock providers or when DSH_MOCK_LLM_URL is unset', () => {
+  it('NEVER leaks x-session-id / x-dsh-purpose to non-mock providers, mismatched baseURLs, or when DSH_MOCK_LLM_URL is unset', () => {
     process.env.DSH_MOCK_LLM_URL = 'http://10.168.0.10:4900/v1'
     const { runRequestHeaders } = createHeaderHookHarness()
 
@@ -95,6 +97,17 @@ describe('INV-8: dsh-server mock-llm x-session-id / x-dsh-purpose header bridge 
       expect(h.get('x-dsh-purpose')).toBeNull()
     }
 
+    // P1-5 defense-in-depth: mismatched baseURL on openai-compatible must NOT receive internal headers
+    const foreignBase = runRequestHeaders({
+      provider: 'openai-compatible',
+      model: 'foreign-model',
+      baseURL: 'https://api.third-party.example/v1',
+      sessionId: 'sess_secret_foreign',
+      purpose: 'agent',
+    })
+    expect(foreignBase.get('x-session-id')).toBeNull()
+    expect(foreignBase.get('x-dsh-purpose')).toBeNull()
+
     delete process.env.DSH_MOCK_LLM_URL
     const prodByokHeaders = runRequestHeaders({
       provider: 'openai-compatible',
@@ -106,7 +119,7 @@ describe('INV-8: dsh-server mock-llm x-session-id / x-dsh-purpose header bridge 
     expect(prodByokHeaders.get('x-dsh-purpose')).toBeNull()
   })
 
-  it('sanitizes CRLF/control characters in sessionId & purpose without throwing Fetch Headers error', () => {
+  it('sanitizes CRLF, control chars, and non-ISO-8859-1 Unicode (CJK/emoji) without throwing Fetch Headers TypeError (P1-5)', () => {
     process.env.DSH_MOCK_LLM_URL = 'http://10.168.0.10:4900/v1'
     const { runRequestHeaders } = createHeaderHookHarness()
 
@@ -120,9 +133,25 @@ describe('INV-8: dsh-server mock-llm x-session-id / x-dsh-purpose header bridge 
     expect(sid).toBeTruthy()
     expect(sid).not.toMatch(/[\r\n]/)
     expect(h.get('x-injected')).toBeNull()
+
+    // P1-5 regression: CJK & emoji (> 0xFF) previously threw TypeError in Headers.set()
+    const unicodeH = runRequestHeaders({
+      provider: 'openai-compatible',
+      model: 'mock-llm-v1',
+      sessionId: 'sess_测试_🚀_1',
+      purpose: '标题_🔥',
+    })
+    expect(unicodeH.get('x-session-id')).toBe('sess_ _ _1')
+    expect(unicodeH.get('x-dsh-purpose')).toBe('_')
+    for (const val of [unicodeH.get('x-session-id') ?? '', unicodeH.get('x-dsh-purpose') ?? '']) {
+      for (const ch of val) {
+        expect(ch.charCodeAt(0)).toBeGreaterThanOrEqual(0x20)
+        expect(ch.charCodeAt(0)).toBeLessThanOrEqual(0x7e)
+      }
+    }
   })
 
-  it('configures Mock LLM model with 1,000,000 contextWindow and 32,768 maxTokens by default', async () => {
+  it('configures Mock LLM model with 1,000,000 contextWindow / 32,768 maxTokens by default and clamps maxTokens <= floor(contextWindow/2) (P2-2)', async () => {
     process.env.DSH_MOCK_LLM_URL = 'http://10.168.0.10:4900/v1'
     delete process.env.DSH_MOCK_LLM_CONTEXT_WINDOW
     delete process.env.DSH_MOCK_LLM_MAX_TOKENS
@@ -144,5 +173,16 @@ describe('INV-8: dsh-server mock-llm x-session-id / x-dsh-purpose header bridge 
     const custom = mod.resolveMockLlmModelConfig!(process.env)
     expect(custom.contextWindow).toBe(512_000)
     expect(custom.maxTokens).toBe(16_384)
+
+    // P2-2 regression: small contextWindow with unset or oversized maxTokens must clamp to contextWindow / 2
+    process.env.DSH_MOCK_LLM_CONTEXT_WINDOW = '16384'
+    delete process.env.DSH_MOCK_LLM_MAX_TOKENS
+    const clampedDefault = mod.resolveMockLlmModelConfig!(process.env)
+    expect(clampedDefault.contextWindow).toBe(16_384)
+    expect(clampedDefault.maxTokens).toBe(8_192)
+
+    process.env.DSH_MOCK_LLM_MAX_TOKENS = '65536'
+    const clampedExplicit = mod.resolveMockLlmModelConfig!(process.env)
+    expect(clampedExplicit.maxTokens).toBe(8_192)
   })
 })

@@ -242,11 +242,13 @@ export function resolveMockLlmModelConfig(env: NodeJS.ProcessEnv = process.env):
   contextWindow: number
   maxTokens: number
 } {
+  const contextWindow = parsePositiveIntEnv(env.DSH_MOCK_LLM_CONTEXT_WINDOW, 1_000_000, 16_384, 10_000_000)
+  const rawMaxTokens = parsePositiveIntEnv(env.DSH_MOCK_LLM_MAX_TOKENS, 32_768, 1_024, 262_144)
   return {
     id: env.DSH_MOCK_LLM_MODEL?.trim() || 'mock-llm-v1',
     name: 'Mock LLM Replay',
-    contextWindow: parsePositiveIntEnv(env.DSH_MOCK_LLM_CONTEXT_WINDOW, 1_000_000, 16_384, 10_000_000),
-    maxTokens: parsePositiveIntEnv(env.DSH_MOCK_LLM_MAX_TOKENS, 32_768, 1_024, 262_144),
+    contextWindow,
+    maxTokens: Math.min(rawMaxTokens, Math.floor(contextWindow / 2)),
   }
 }
 

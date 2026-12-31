@@ -793,23 +793,31 @@ export function installLlmByokBridge(
   const sanitizeHeaderValue = (raw: unknown): string => {
     if (typeof raw !== 'string') return ''
     return raw
-      .replace(/[\r\n\u0000-\u001f\u007f]+/g, ' ')
+      .replace(/[^\x20-\x7e]+/g, ' ')
+      .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 256)
   }
 
+  const normalizeBaseUrl = (raw: string): string => raw.trim().replace(/\/+$/, '')
+
   // INV-8: Only forward session/purpose headers to our internal Mock-LLM when `DSH_MOCK_LLM_URL`
-  // is explicitly active AND the target provider is `openai-compatible` (never external providers).
+  // is explicitly active, the target provider is `openai-compatible`, AND `request.baseURL`
+  // (when present) matches `DSH_MOCK_LLM_URL` (never leaking to external providers).
   on.call(
     ctx,
     'llm-pi-ai/request-headers',
     (
-      request: { provider?: string; model?: string; sessionId?: string; purpose?: string } | undefined,
+      request:
+        | { provider?: string; model?: string; baseURL?: string; sessionId?: string; purpose?: string }
+        | undefined,
       headers: Headers,
       next: () => Headers,
     ): Headers => {
       const benchMockUrl = (process.env.DSH_MOCK_LLM_URL ?? '').trim()
-      if (benchMockUrl && request?.provider === 'openai-compatible' && headers instanceof Headers) {
+      const reqBase = typeof request?.baseURL === 'string' ? normalizeBaseUrl(request.baseURL) : ''
+      const baseMatches = !reqBase || reqBase === normalizeBaseUrl(benchMockUrl)
+      if (benchMockUrl && request?.provider === 'openai-compatible' && baseMatches && headers instanceof Headers) {
         const sid = sanitizeHeaderValue(request.sessionId)
         if (sid) headers.set('x-session-id', sid)
         const purpose = sanitizeHeaderValue(request.purpose)
