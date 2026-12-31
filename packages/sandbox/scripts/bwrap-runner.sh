@@ -151,6 +151,7 @@ run_bwrap() {
     --setenv DSH_SANDBOX_MODE "$MODE" \
     --setenv MPLBACKEND Agg \
     --setenv MPLCONFIGDIR /tmp/mplconfig \
+    --setenv PYTHONDONTWRITEBYTECODE 1 \
     --setenv OPENBLAS_NUM_THREADS 1 \
     --setenv OMP_NUM_THREADS 1 \
     --setenv MKL_NUM_THREADS 1 \
