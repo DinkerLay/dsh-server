@@ -25,6 +25,88 @@ function round2(n: number): number {
   return Math.round(n * 100) / 100
 }
 
+/** Parse Linux cgroup v2 `/sys/fs/cgroup/cpu.stat` `usage_usec` counter. */
+export function parseCgroupV2CpuStatUsageUsec(raw: string): number | null {
+  const m = /^usage_usec\s+(\d+)/m.exec(raw)
+  if (!m) return null
+  const v = Number(m[1])
+  return Number.isFinite(v) && v >= 0 ? v : null
+}
+
+/** Count logical CPUs listed in a Linux cpuset range spec (e.g. `0,4` -> 2, `1-3,5-7` -> 6). */
+export function countCpusetSpec(spec: string): number | null {
+  const trimmed = spec.trim()
+  if (!trimmed) return null
+  const seen = new Set<number>()
+  for (const part of trimmed.split(',')) {
+    const seg = part.trim()
+    if (!seg) continue
+    const range = /^(\d+)-(\d+)$/.exec(seg)
+    if (range) {
+      const a = Number(range[1])
+      const b = Number(range[2])
+      if (!Number.isInteger(a) || !Number.isInteger(b) || b < a || b - a > 1024) return null
+      for (let i = a; i <= b; i++) seen.add(i)
+    } else if (/^\d+$/.test(seg)) {
+      seen.add(Number(seg))
+    } else {
+      return null
+    }
+  }
+  return seen.size > 0 ? seen.size : null
+}
+
+/**
+ * Compute effective CPU core allowance for a Linux cgroup v2 container from `cpu.max` + `cpuset.cpus.effective`.
+ * Example: `cpu.max = "120000 100000"` + `cpuset = "0,4"` -> `min(1.2, 2) = 1.2`.
+ */
+export function parseCgroupV2EffectiveCpus(
+  cpuMaxRaw: string | null,
+  cpusetRaw: string | null,
+  fallbackCores: number,
+): number {
+  const hostFallback = Number.isFinite(fallbackCores) && fallbackCores > 0 ? fallbackCores : 1
+  let effective = hostFallback
+
+  if (cpusetRaw) {
+    const cpusetCount = countCpusetSpec(cpusetRaw)
+    if (cpusetCount && cpusetCount > 0) {
+      effective = Math.min(effective, cpusetCount)
+    }
+  }
+
+  if (cpuMaxRaw) {
+    const parts = cpuMaxRaw.trim().split(/\s+/)
+    if (parts.length >= 2 && parts[0] !== 'max') {
+      const quota = Number(parts[0])
+      const period = Number(parts[1])
+      if (Number.isFinite(quota) && Number.isFinite(period) && quota > 0 && period > 0) {
+        effective = Math.min(effective, quota / period)
+      }
+    }
+  }
+
+  return Math.max(0.05, round2(effective))
+}
+
+async function readCgroupV2CpuUsageUsec(): Promise<number | null> {
+  try {
+    const raw = await fs.readFile('/sys/fs/cgroup/cpu.stat', 'utf8')
+    return parseCgroupV2CpuStatUsageUsec(raw)
+  } catch {
+    return null
+  }
+}
+
+async function readCgroupV2EffectiveCpus(fallbackCores: number): Promise<number> {
+  const [cpuMaxRaw, cpusetEffRaw, cpusetRaw] = await Promise.all([
+    fs.readFile('/sys/fs/cgroup/cpu.max', 'utf8').catch(() => null),
+    fs.readFile('/sys/fs/cgroup/cpuset.cpus.effective', 'utf8').catch(() => null),
+    fs.readFile('/sys/fs/cgroup/cpuset.cpus', 'utf8').catch(() => null),
+  ])
+  return parseCgroupV2EffectiveCpus(cpuMaxRaw, cpusetEffRaw?.trim() ? cpusetEffRaw : cpusetRaw, fallbackCores)
+}
+
 async function readProcStatTicks(): Promise<CpuTicks | null> {
   try {
     const raw = await fs.readFile('/proc/stat', 'utf8')
@@ -129,6 +211,11 @@ export class ClusterNodeReporter {
   private readonly clusterRepo: PgClusterRepository | null
   private prevTicks: CpuTicks | null = null
   private lastCpuPct = 0
+  private prevContainerUsageUsec: number | null = null
+  private prevProcCpuUsage: NodeJS.CpuUsage | null = null
+  private prevContainerWallNs: bigint | null = null
+  private lastContainerCpuPct = 0
+  private lastContainerCpuCores = 0
   private hbTimer: NodeJS.Timeout | null = null
   private metricsTimer: NodeJS.Timeout | null = null
   private latestSample: NodeMetricsSampleInput | null = null
@@ -142,8 +229,56 @@ export class ClusterNodeReporter {
     return this.latestSample
   }
 
+  private async sampleContainerCpu(fallbackCores: number): Promise<{ pct: number; cores: number }> {
+    const nowNs = process.hrtime.bigint()
+    const cgUsec = await readCgroupV2CpuUsageUsec()
+    const effectiveCpus = await readCgroupV2EffectiveCpus(fallbackCores)
+
+    if (cgUsec !== null) {
+      if (this.prevContainerUsageUsec !== null && this.prevContainerWallNs !== null) {
+        const wallUsec = Number(nowNs - this.prevContainerWallNs) / 1_000
+        if (wallUsec >= 500_000) {
+          const deltaUsec = Math.max(0, cgUsec - this.prevContainerUsageUsec)
+          const coresUsed = round2(deltaUsec / wallUsec)
+          const pct = round1(Math.max(0, Math.min(100, (deltaUsec / (wallUsec * effectiveCpus)) * 100)))
+          this.lastContainerCpuCores = coresUsed
+          this.lastContainerCpuPct = pct
+          this.prevContainerUsageUsec = cgUsec
+          this.prevContainerWallNs = nowNs
+        }
+      } else {
+        this.prevContainerUsageUsec = cgUsec
+        this.prevContainerWallNs = nowNs
+      }
+      return { pct: this.lastContainerCpuPct, cores: this.lastContainerCpuCores }
+    }
+
+    // Fallback for non-cgroup2 hosts (macOS / dev): use process.cpuUsage()
+    const procNow = process.cpuUsage()
+    if (this.prevProcCpuUsage !== null && this.prevContainerWallNs !== null) {
+      const wallUsec = Number(nowNs - this.prevContainerWallNs) / 1_000
+      if (wallUsec >= 500_000) {
+        const deltaUsec = Math.max(
+          0,
+          procNow.user - this.prevProcCpuUsage.user + (procNow.system - this.prevProcCpuUsage.system),
+        )
+        const coresUsed = round2(deltaUsec / wallUsec)
+        const pct = round1(Math.max(0, Math.min(100, (deltaUsec / (wallUsec * effectiveCpus)) * 100)))
+        this.lastContainerCpuCores = coresUsed
+        this.lastContainerCpuPct = pct
+        this.prevProcCpuUsage = procNow
+        this.prevContainerWallNs = nowNs
+      }
+    } else {
+      this.prevProcCpuUsage = procNow
+      this.prevContainerWallNs = nowNs
+    }
+    return { pct: this.lastContainerCpuPct, cores: this.lastContainerCpuCores }
+  }
+
   async start(): Promise<void> {
     this.prevTicks = await readProcStatTicks()
+    await this.sampleContainerCpu(os.cpus().length || 1)
     await this.pushHeartbeat()
     await this.sampleAndPersistMetrics()
 
@@ -244,7 +379,11 @@ export class ClusterNodeReporter {
   }
 
   async pushHeartbeat(): Promise<LiveNodeHeartbeat> {
-    const sample = await this.collectSample(false)
+    const cpuCores = os.cpus().length || 1
+    const [sample, containerCpu] = await Promise.all([
+      this.collectSample(false),
+      this.sampleContainerCpu(cpuCores),
+    ])
     const counts = this.opts.getLiveCounts()
     const status = this.opts.getStatus ? this.opts.getStatus() : 'online'
     const hb: LiveNodeHeartbeat = {
@@ -255,8 +394,10 @@ export class ClusterNodeReporter {
       endpointUrl: this.opts.endpointUrl,
       hostname: os.hostname(),
       status,
-      cpuCores: os.cpus().length || 1,
+      cpuCores,
       cpuPct: sample.hostCpuPct,
+      containerCpuPct: containerCpu.pct,
+      containerCpuCores: containerCpu.cores,
       load1m: sample.load1m,
       memTotalMb: sample.memTotalMb,
       memUsedMb: sample.memUsedMb,

@@ -16,5 +16,10 @@ export type {
   LiveSandboxExecRecord,
   StickyUserRoute,
 } from './redis-bus.js'
-export { ClusterNodeReporter } from './telemetry.js'
+export {
+  ClusterNodeReporter,
+  countCpusetSpec,
+  parseCgroupV2CpuStatUsageUsec,
+  parseCgroupV2EffectiveCpus,
+} from './telemetry.js'
 export type { ClusterNodeReporterOptions, NodeLiveCounts } from './telemetry.js'

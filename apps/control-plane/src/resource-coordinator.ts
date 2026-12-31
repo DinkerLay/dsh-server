@@ -1109,6 +1109,8 @@ export function renderPrometheusMetrics(
   )
 
   const nodeCpu: string[] = []
+  const nodeContainerCpu: string[] = []
+  const nodeContainerCores: string[] = []
   const nodeMem: string[] = []
   const nodeRss: string[] = []
   const workerElP99: string[] = []
@@ -1125,6 +1127,12 @@ export function renderPrometheusMetrics(
     const id = promLabel(n.nodeId)
     const role = promLabel(n.nodeRole)
     nodeCpu.push(`dsh_node_cpu_percent{node="${id}",role="${role}"} ${promNum(n.cpuPct)}`)
+    nodeContainerCpu.push(
+      `dsh_node_container_cpu_percent{node="${id}",role="${role}"} ${promNum(n.containerCpuPct ?? n.cpuPct)}`,
+    )
+    nodeContainerCores.push(
+      `dsh_node_container_cpu_cores{node="${id}",role="${role}"} ${promNum(n.containerCpuCores ?? 0)}`,
+    )
     nodeMem.push(`dsh_node_memory_percent{node="${id}",role="${role}"} ${promNum(n.memPct)}`)
     nodeRss.push(`dsh_node_rss_megabytes{node="${id}",role="${role}"} ${promNum(n.nodeRssMb)}`)
 
@@ -1146,7 +1154,9 @@ export function renderPrometheusMetrics(
     }
   }
 
-  emitFamily('dsh_node_cpu_percent', 'gauge', 'Reported host/container CPU usage percentage', nodeCpu)
+  emitFamily('dsh_node_cpu_percent', 'gauge', 'Reported host CPU usage percentage', nodeCpu)
+  emitFamily('dsh_node_container_cpu_percent', 'gauge', 'Container own cgroup CPU usage percentage (ISO-5)', nodeContainerCpu)
+  emitFamily('dsh_node_container_cpu_cores', 'gauge', 'Container own CPU cores consumed', nodeContainerCores)
   emitFamily('dsh_node_memory_percent', 'gauge', 'Reported host/container memory usage percentage', nodeMem)
   emitFamily('dsh_node_rss_megabytes', 'gauge', 'Node.js process RSS in MB', nodeRss)
   emitFamily('dsh_worker_event_loop_p99_ms', 'gauge', 'Worker Node.js event loop p99 delay in ms', workerElP99)

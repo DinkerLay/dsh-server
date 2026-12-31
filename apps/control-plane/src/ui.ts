@@ -905,13 +905,17 @@ async function loadCockpit() {
           ? '<button class="btn xs primary" onclick="nodeAction(\\''+esc(n.nodeId)+'\\',\\'resume\\')">恢复</button>'
           : '<button class="btn xs warn" onclick="nodeAction(\\''+esc(n.nodeId)+'\\',\\'drain\\')">Drain</button>')
       : '<span style="color:var(--dim)">-</span>';
-    const cpuPct = Math.min(100, Math.max(0, Number(n.cpuPct) || 0));
+    const hasContainerCpu = n.containerCpuPct != null && isFinite(Number(n.containerCpuPct));
+    const cpuPct = Math.min(100, Math.max(0, Number(hasContainerCpu ? n.containerCpuPct : n.cpuPct) || 0));
+    const hostCpu = Math.min(100, Math.max(0, Number(n.cpuPct) || 0));
+    const coreTxt = n.containerCpuCores != null && isFinite(Number(n.containerCpuCores)) ? (' ' + Number(n.containerCpuCores).toFixed(2) + 'c') : '';
+    const cpuTip = hasContainerCpu ? ('容器真实 CPU: ' + cpuPct + '%' + coreTxt + ' · 宿主机 CPU: ' + hostCpu + '%') : ('宿主机 CPU: ' + hostCpu + '%');
     const memPct = Math.min(100, Math.max(0, Number(n.memPct) || 0));
     return '<tr>' +
       '<td class="mono"><strong>'+esc(n.nodeId)+'</strong><span class="node-sub">'+esc(n.endpointUrl.replace(/^https?:\\/\\//,''))+'</span></td>' +
       '<td><span class="pill info">'+esc(n.nodeRole)+'</span></td>' +
       '<td>'+statusBadge(n.status, n.healthy)+'</td>' +
-      '<td><div class="meter"><span class="mono">'+cpuPct+'%</span><div class="bar-bg"><div class="bar-fill '+barCls(cpuPct)+'" style="width:'+cpuPct+'%"></div></div></div></td>' +
+      '<td title="'+esc(cpuTip)+'"><div class="meter"><span class="mono">'+cpuPct+'%</span><div class="bar-bg"><div class="bar-fill '+barCls(cpuPct)+'" style="width:'+cpuPct+'%"></div></div>'+(coreTxt?'<span class="mono" style="color:var(--muted)">'+esc(coreTxt.trim())+'</span>':'')+'</div></td>' +
       '<td><div class="meter"><span class="mono">'+memPct+'%</span><div class="bar-bg"><div class="bar-fill '+barCls(memPct)+'" style="width:'+memPct+'%"></div></div><span class="mono" style="color:var(--muted)">'+n.nodeRssMb+'M</span></div></td>' +
       '<td class="mono">'+n.eventLoopP99Ms+'ms</td>' +
       '<td class="mono">'+n.activeUsers+'/'+n.activeWs+'/'+n.activeAgents+'/'+n.activeSandboxes+'</td>' +

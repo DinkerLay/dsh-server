@@ -12,6 +12,8 @@ export interface LiveNodeHeartbeat {
   status: ClusterNodeStatus
   cpuCores: number
   cpuPct: number
+  containerCpuPct?: number
+  containerCpuCores?: number
   load1m: number
   memTotalMb: number
   memUsedMb: number

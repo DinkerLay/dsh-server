@@ -268,6 +268,8 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
         status: ln ? ln.status : dn.status,
         healthy: Boolean(ln && ln.status !== 'offline') || dn.healthy,
         cpuPct: ln?.cpuPct ?? 0,
+        containerCpuPct: ln?.containerCpuPct,
+        containerCpuCores: ln?.containerCpuCores,
         load1m: ln?.load1m ?? 0,
         memPct: ln?.memPct ?? 0,
         memUsedMb: ln?.memUsedMb ?? 0,
@@ -306,6 +308,8 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
         createdAt: ln.startedAt,
         healthy: ln.status !== 'offline',
         cpuPct: ln.cpuPct,
+        containerCpuPct: ln.containerCpuPct,
+        containerCpuCores: ln.containerCpuCores,
         load1m: ln.load1m,
         memPct: ln.memPct,
         memUsedMb: ln.memUsedMb,
@@ -460,12 +464,24 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
             for (const off of offlineNodes) {
               alerts.push({ level: 'warn', code: 'NODE_OFFLINE', message: `节点 ${off.nodeId} (${off.nodeRole}) 离线或心跳超时` })
             }
-            for (const n of nodes) {
-              if (n.healthy && n.cpuPct >= 85) {
-                alerts.push({ level: 'warn', code: 'HIGH_CPU', message: `节点 ${n.nodeId} CPU 水位偏高 (${n.cpuPct}%)` })
-              }
-              if (n.healthy && n.memPct >= 85) {
-                alerts.push({ level: 'warn', code: 'HIGH_MEM', message: `节点 ${n.nodeId} 内存水位偏高 (${n.memPct}%)` })
+            const healthyHosts = nodes.filter((n) => n.healthy)
+            const maxHostCpu = healthyHosts.length > 0 ? Math.max(...healthyHosts.map((n) => n.cpuPct)) : 0
+            const maxHostMem = healthyHosts.length > 0 ? Math.max(...healthyHosts.map((n) => n.memPct)) : 0
+            if (maxHostCpu >= 85) {
+              alerts.push({ level: 'warn', code: 'HOST_HIGH_CPU', message: `宿主机全局 CPU 水位偏高 (${maxHostCpu}%)` })
+            }
+            if (maxHostMem >= 85) {
+              alerts.push({ level: 'warn', code: 'HOST_HIGH_MEM', message: `宿主机全局内存水位偏高 (${maxHostMem}%)` })
+            }
+            for (const n of healthyHosts) {
+              // Per-node CPU alert strictly checks container's OWN cgroup CPU when available (ISO-5),
+              // so idle Gateway/Control-Plane on Physical Core 0 never fires false HIGH_CPU when elastic pool is busy!
+              if (n.containerCpuPct !== undefined && n.containerCpuPct >= 85) {
+                alerts.push({
+                  level: 'warn',
+                  code: 'HIGH_CPU',
+                  message: `容器 ${n.nodeId} 自身 CPU 水位偏高 (${n.containerCpuPct}%)`,
+                })
               }
             }
 

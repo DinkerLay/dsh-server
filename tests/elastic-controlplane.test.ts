@@ -4,7 +4,13 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { RedisClusterBus, type LiveNodeHeartbeat } from '@dsh-server/cluster-core'
+import {
+  countCpusetSpec,
+  parseCgroupV2CpuStatUsageUsec,
+  parseCgroupV2EffectiveCpus,
+  RedisClusterBus,
+  type LiveNodeHeartbeat,
+} from '@dsh-server/cluster-core'
 import { createPgPool, DshServerStore, runMigrations, type UserRecord } from '@dsh-server/storage-pg'
 import {
   DockerSocketNodeScaler,
@@ -972,6 +978,121 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
       expect(createdServiceLabel).toBe('worker-4')
     } finally {
       await new Promise<void>((resolve) => fakeDocker.close(() => resolve()))
+    }
+  })
+
+  it('6. ISO-5 cgroup v2 container CPU parsers and /api/ops/cluster alert separation prevent false Gateway HIGH_CPU alerts', async () => {
+    // Pure cgroup v2 parsers
+    expect(parseCgroupV2CpuStatUsageUsec('usage_usec 12345678\nuser_usec 9000000\nsystem_usec 3345678\n')).toBe(12345678)
+    expect(parseCgroupV2CpuStatUsageUsec('user_usec 100\n')).toBeNull()
+
+    expect(countCpusetSpec('0,4')).toBe(2)
+    expect(countCpusetSpec('1-3,5-7')).toBe(6)
+    expect(countCpusetSpec('0-7')).toBe(8)
+    expect(countCpusetSpec('')).toBeNull()
+    expect(countCpusetSpec('bad')).toBeNull()
+
+    expect(parseCgroupV2EffectiveCpus('max 100000\n', '0,4\n', 8)).toBe(2)
+    expect(parseCgroupV2EffectiveCpus('120000 100000\n', '0,4\n', 8)).toBe(1.2)
+    expect(parseCgroupV2EffectiveCpus('max 100000\n', '1-3,5-7\n', 8)).toBe(6)
+    expect(parseCgroupV2EffectiveCpus(null, null, 8)).toBe(8)
+
+    // End-to-end /api/ops/cluster check: hostCpu=96% from busy elastic sandbox, while gateway-1 containerCpuPct=14% ->
+    // MUST emit deduplicated HOST_HIGH_CPU + sandbox HIGH_CPU, and MUST NOT fire false HIGH_CPU on gateway-1!
+    const cpPort = await freePort()
+    const bus = new RedisClusterBus(REDIS_URL)
+    const gwId = `gw-iso5-${crypto.randomBytes(3).toString('hex')}`
+    const sbxId = `sbx-iso5-${crypto.randomBytes(3).toString('hex')}`
+    const wId = `worker-iso5-${crypto.randomBytes(3).toString('hex')}`
+    const cpNodeId = `cp-iso5-${crypto.randomBytes(3).toString('hex')}`
+
+    const stubScaler: ElasticNodeScaler = {
+      isAvailable: async () => ({ available: false, socketPath: '/none', reason: 'unit-test' }),
+      listAutoscaledWorkers: async () => [],
+      scaleUpWorker: async (i) => ({ ok: false, nodeId: `worker-${i}`, error: 'disabled' }),
+      scaleDownWorker: async (id) => ({ ok: false, nodeId: id, error: 'disabled' }),
+    }
+
+    const cp = await startControlPlaneServer({
+      nodeId: cpNodeId,
+      host: '127.0.0.1',
+      port: cpPort,
+      advertiseUrl: `http://127.0.0.1:${cpPort}`,
+      databaseUrl: DATABASE_URL,
+      redisUrl: REDIS_URL,
+      dshHome: path.join(tmpDir, 'dsh-home'),
+      usersRoot: path.join(tmpDir, 'users'),
+      scaler: stubScaler,
+      autoscaleConfig: { enabled: false },
+    })
+
+    try {
+      await bus.publishHeartbeat(
+        makeHb({
+          nodeId: gwId,
+          nodeRole: 'gateway',
+          cpuPct: 96.4,
+          containerCpuPct: 14.2,
+          containerCpuCores: 0.28,
+          memPct: 38,
+        }),
+        20,
+      )
+      await bus.publishHeartbeat(
+        makeHb({
+          nodeId: wId,
+          nodeRole: 'worker',
+          cpuPct: 96.4,
+          containerCpuPct: 24.5,
+          containerCpuCores: 1.47,
+          memPct: 38,
+        }),
+        20,
+      )
+      await bus.publishHeartbeat(
+        makeHb({
+          nodeId: sbxId,
+          nodeRole: 'sandbox',
+          cpuPct: 96.4,
+          containerCpuPct: 93.8,
+          containerCpuCores: 5.63,
+          memPct: 38,
+        }),
+        20,
+      )
+
+      const res = await fetch(`http://127.0.0.1:${cpPort}/api/ops/cluster`, {
+        headers: { cookie: `dsh_session=${encodeURIComponent(adminToken)}` },
+      })
+      expect(res.status).toBe(200)
+      const body = (await res.json()) as {
+        alerts: Array<{ code: string; message: string }>
+        nodes: Array<{ nodeId: string; cpuPct: number; containerCpuPct?: number; containerCpuCores?: number }>
+      }
+      const gwNode = body.nodes.find((n) => n.nodeId === gwId)
+      expect(gwNode?.cpuPct).toBe(96.4)
+      expect(gwNode?.containerCpuPct).toBe(14.2)
+      expect(gwNode?.containerCpuCores).toBe(0.28)
+
+      // Deduplicated HOST_HIGH_CPU appears ONCE, sandbox fires HIGH_CPU, gateway does NOT!
+      expect(body.alerts.filter((a) => a.code === 'HOST_HIGH_CPU').length).toBe(1)
+      expect(body.alerts.some((a) => a.code === 'HIGH_CPU' && a.message.includes(sbxId))).toBe(true)
+      expect(body.alerts.some((a) => a.code === 'HIGH_CPU' && a.message.includes(gwId))).toBe(false)
+
+      // Verify Prometheus /metrics includes valid container CPU families
+      const metricsRes = await fetch(`http://127.0.0.1:${cpPort}/metrics`)
+      expect(metricsRes.status).toBe(200)
+      const promText = await metricsRes.text()
+      assertValidPrometheus004(promText)
+      expect(promText).toContain(`dsh_node_container_cpu_percent{node="${gwId}",role="gateway"} 14.2`)
+      expect(promText).toContain(`dsh_node_container_cpu_cores{node="${gwId}",role="gateway"} 0.28`)
+    } finally {
+      await cp.close()
+      await bus.removeNode(gwId)
+      await bus.removeNode(wId)
+      await bus.removeNode(sbxId)
+      await bus.removeNode(cpNodeId)
+      await bus.close()
     }
   })
 })
