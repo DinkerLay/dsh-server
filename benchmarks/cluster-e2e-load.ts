@@ -52,6 +52,10 @@ interface CliArgs {
   users: number
   sessionsPerUser: number
   tasksPerSession: number
+  mode: 'fixed' | 'drain-pool'
+  drainRounds: number
+  refillJitterMs: number
+  max503Retries?: number
   userStaggerMs: number
   sessionStaggerMs: number
   thinkMs: number
@@ -76,6 +80,10 @@ function parseArgs(): CliArgs {
     users: 10,
     sessionsPerUser: 3,
     tasksPerSession: 1,
+    mode: 'fixed',
+    drainRounds: 1,
+    refillJitterMs: 800,
+    max503Retries: undefined,
     userStaggerMs: 4_000,
     sessionStaggerMs: 1_500,
     thinkMs: 1_800,
@@ -109,8 +117,12 @@ function parseArgs(): CliArgs {
     else if (k === '--users') args.users = Math.max(1, Number(v) || 10)
     else if (k === '--sessions-per-user') args.sessionsPerUser = Math.max(1, Number(v) || 3)
     else if (k === '--tasks-per-session') args.tasksPerSession = Math.max(1, Number(v) || 1)
-    else if (k === '--user-stagger-ms') args.userStaggerMs = Math.max(0, Number(v) || 0)
-    else if (k === '--session-stagger-ms') args.sessionStaggerMs = Math.max(0, Number(v) || 0)
+    else if (k === '--mode' && (v === 'fixed' || v === 'drain-pool')) args.mode = v
+    else if (k === '--drain-rounds') args.drainRounds = Math.max(1, Number(v) || 1)
+    else if (k === '--refill-jitter-ms') args.refillJitterMs = Math.max(0, Number(v) || 0)
+    else if (k === '--max-503-retries') args.max503Retries = Math.max(0, Number(v) || 0)
+    else if (k === '--user-stagger-ms' || k === '--ramp-ms') args.userStaggerMs = Math.max(0, Number(v) || 0)
+    else if (k === '--session-stagger-ms' || k === '--slot-ramp-ms') args.sessionStaggerMs = Math.max(0, Number(v) || 0)
     else if (k === '--think-ms') args.thinkMs = Math.max(0, Number(v) || 0)
     else if (k === '--timeout-ms') args.taskTimeoutMs = Math.max(15_000, Number(v) || 120_000)
     else if (k === '--seed') args.seed = v === 'random' ? Date.now() : Number(v) || 20261230
@@ -167,6 +179,7 @@ async function callDshRpc(
   args: Record<string, unknown>,
 ): Promise<{
   status: number
+  retryAfterSec?: number
   workerNode: string | null
   ok: boolean
   value?: unknown
@@ -188,16 +201,27 @@ async function callDshRpc(
     }),
   })
   const workerNode = res.headers.get('x-dsh-routed-worker') ?? res.headers.get('x-dsh-worker-node')
+  const rawRetry = res.headers.get('retry-after')
+  const parsedRetry = rawRetry !== null ? Number(rawRetry) : NaN
+  const retryAfterSec = Number.isFinite(parsedRetry) && parsedRetry > 0 ? parsedRetry : undefined
   const json = (await res.json().catch(() => ({}))) as {
     result?: { ok?: boolean; value?: unknown; error?: { code?: string; message?: string } }
     error?: string
   }
   const ms = performance.now() - started
   if (!res.ok) {
-    return { status: res.status, workerNode, ok: false, error: { code: `HTTP_${res.status}`, message: json.error }, ms }
+    return {
+      status: res.status,
+      retryAfterSec,
+      workerNode,
+      ok: false,
+      error: { code: `HTTP_${res.status}`, message: json.error },
+      ms,
+    }
   }
   return {
     status: res.status,
+    retryAfterSec,
     workerNode,
     ok: Boolean(json.result?.ok),
     value: json.result?.value,
@@ -241,6 +265,7 @@ interface SessionTaskResult {
   totalTaskMs: number
   toolCallsObserved: number
   streamFramesObserved: number
+  gateway503Retries: number
   passed: boolean
   verifiedMarker: boolean
   error?: string
@@ -256,7 +281,10 @@ async function runSingleSessionTask(opts: {
   trajectory: TrajectoryDefinition
   mockModel: string
   timeoutMs: number
+  max503Retries: number
+  rng: () => number
   onSessionActiveDelta: (delta: 1 | -1) => void
+  onGateway503?: () => void
 }): Promise<SessionTaskResult> {
   const runId = crypto.randomBytes(4).toString('hex')
   const tStart = performance.now()
@@ -266,15 +294,29 @@ async function runSingleSessionTask(opts: {
   let ttftMs: number | null = null
   let toolCallsObserved = 0
   let streamFramesObserved = 0
+  let gateway503Retries = 0
+
+  const sleepBackoff503 = async (retryAfterSec?: number) => {
+    const baseMs = Math.min(10_000, Math.max(1_500, (retryAfterSec ?? 4) * 1000))
+    const jitterMs = Math.round((0.6 + opts.rng() * 0.7) * baseMs)
+    await sleep(jitterMs)
+  }
 
   opts.onSessionActiveDelta(1)
   try {
-    // 1. Create a fresh session inside the user's workspace
-    const tCreate = performance.now()
-    const createRes = await callDshRpc(opts.gatewayUrl, opts.token, 'session/create', {
-      request: { workspaceId: opts.workspaceId, agentPreset: 'standard' },
-    })
-    sessionCreateMs = performance.now() - tCreate
+    // 1. Create a fresh session inside the user's workspace (honoring Gateway 503 Retry-After backoff in drain-pool mode)
+    let createRes!: Awaited<ReturnType<typeof callDshRpc>>
+    for (let attempt = 0; attempt <= opts.max503Retries; attempt++) {
+      const tCreate = performance.now()
+      createRes = await callDshRpc(opts.gatewayUrl, opts.token, 'session/create', {
+        request: { workspaceId: opts.workspaceId, agentPreset: 'standard' },
+      })
+      sessionCreateMs = performance.now() - tCreate
+      if (createRes.status !== 503 || attempt >= opts.max503Retries) break
+      gateway503Retries++
+      opts.onGateway503?.()
+      await sleepBackoff503(createRes.retryAfterSec)
+    }
     if (!createRes.ok) throw new Error(`session/create failed: ${JSON.stringify(createRes.error)}`)
     const sessionId =
       (createRes.value as { sessionId?: string; session?: { id?: string } })?.sessionId ??
@@ -303,6 +345,16 @@ async function runSingleSessionTask(opts: {
       let observedText = ''
       let sawErrorEvent: string | undefined
 
+      let timer: NodeJS.Timeout
+      const resetTimer = () => {
+        if (timer) clearTimeout(timer)
+        timer = setTimeout(() => {
+          finish({
+            verifiedMarker: observedText.includes(expectedMarker) && observedText.includes('VERIFIED_PASS'),
+            error: `Timeout after ${opts.timeoutMs}ms (frames=${streamFramesObserved}, tools=${toolCallsObserved})`,
+          })
+        }, opts.timeoutMs)
+      }
       const finish = (res: { verifiedMarker: boolean; error?: string }) => {
         if (settled) return
         settled = true
@@ -314,8 +366,7 @@ async function runSingleSessionTask(opts: {
         }
         resolve(res)
       }
-
-      const timer = setTimeout(() => {
+      timer = setTimeout(() => {
         finish({
           verifiedMarker: observedText.includes(expectedMarker) && observedText.includes('VERIFIED_PASS'),
           error: `Timeout after ${opts.timeoutMs}ms (frames=${streamFramesObserved}, tools=${toolCallsObserved})`,
@@ -417,17 +468,29 @@ async function runSingleSessionTask(opts: {
               })
               return
             }
-            promptSentAt = performance.now()
             const promptText = opts.trajectory.buildPrompt(runId, opts.username)
-            const pRes = await callDshRpc(opts.gatewayUrl, opts.token, 'session/prompt', {
-              request: {
-                requestId: crypto.randomUUID(),
-                sessionId,
-                mode: 'queue',
-                content: [{ type: 'text', text: promptText }],
-              },
-            })
-            if (!pRes.ok) {
+            let pRes!: Awaited<ReturnType<typeof callDshRpc>>
+            for (let attempt = 0; attempt <= opts.max503Retries; attempt++) {
+              if (settled) return
+              promptSentAt = performance.now()
+              pRes = await callDshRpc(opts.gatewayUrl, opts.token, 'session/prompt', {
+                request: {
+                  requestId: crypto.randomUUID(),
+                  sessionId,
+                  mode: 'queue',
+                  content: [{ type: 'text', text: promptText }],
+                },
+              })
+              if (pRes.status !== 503 || attempt >= opts.max503Retries) break
+              gateway503Retries++
+              opts.onGateway503?.()
+              resetTimer()
+              await sleepBackoff503(pRes.retryAfterSec)
+            }
+            if (settled) return
+            if (pRes.ok) {
+              resetTimer()
+            } else {
               finish({
                 verifiedMarker: false,
                 error: `session/prompt rejected: ${pRes.error?.code ?? ''} ${pRes.error?.message ?? ''}`,
@@ -484,6 +547,7 @@ async function runSingleSessionTask(opts: {
       totalTaskMs: performance.now() - tStart,
       toolCallsObserved,
       streamFramesObserved,
+      gateway503Retries,
       passed: wsOutcome.verifiedMarker && !wsOutcome.error,
       verifiedMarker: wsOutcome.verifiedMarker,
       error: wsOutcome.error,
@@ -510,6 +574,7 @@ async function runSingleSessionTask(opts: {
       totalTaskMs: performance.now() - tStart,
       toolCallsObserved,
       streamFramesObserved,
+      gateway503Retries,
       passed: false,
       verifiedMarker: false,
       error: err instanceof Error ? err.message : String(err),
@@ -581,7 +646,10 @@ async function main() {
   }
 
   const targetConcurrentSessions = args.users * args.sessionsPerUser
-  const totalScheduledTasks = targetConcurrentSessions * args.tasksPerSession
+  const totalScheduledTasks =
+    args.mode === 'drain-pool'
+      ? candidatePool.length * args.drainRounds
+      : targetConcurrentSessions * args.tasksPerSession
 
   console.log('=== DSH Server v2 Realistic Multi-User × Multi-Session Multi-Benchmark Simulator ===')
   console.log(
@@ -591,10 +659,11 @@ async function main() {
     `Selected Suite Filter: --suite=${args.suite} (Pool=${candidatePool.length} verified-native tasks) | Breakdown=${JSON.stringify(VERIFIED_SUITE_COUNTS)}`,
   )
   console.log(
-    `Workload: ${args.users} users × ${args.sessionsPerUser} concurrent sessions/user = ${targetConcurrentSessions} parallel sessions (${totalScheduledTasks} total tasks, seed=${args.seed})`,
+    `Workload [${args.mode}]: ${args.users} users × ${args.sessionsPerUser} concurrent sessions/user = ${targetConcurrentSessions} parallel slots (${totalScheduledTasks} total tasks, seed=${args.seed})`,
   )
+  const resolvedMax503 = args.max503Retries ?? (args.mode === 'drain-pool' ? 6 : 0)
   console.log(
-    `Pacing: userStagger=${args.userStaggerMs}ms | sessionStagger=${args.sessionStaggerMs}ms | thinkTime=${args.thinkMs}ms`,
+    `Pacing: userStagger=${args.userStaggerMs}ms | sessionStagger=${args.sessionStaggerMs}ms | thinkTime=${args.thinkMs}ms | refillJitter=${args.refillJitterMs}ms | max503Retries=${resolvedMax503}`,
   )
 
   const mockBefore = await fetchMockHealth(args.mockUrl)
@@ -780,7 +849,27 @@ async function main() {
     return candidatePool[Math.floor(rng() * candidatePool.length)]!
   }
 
+  const effectiveMax503Retries = args.max503Retries ?? (args.mode === 'drain-pool' ? 6 : 0)
+
+  // Build either per-user fixed task plans OR one shared shuffled catalog queue for continuous refill (`drain-pool`)
+  const drainQueue: TrajectoryDefinition[] = []
+  if (args.mode === 'drain-pool') {
+    for (let r = 0; r < args.drainRounds; r++) {
+      for (const traj of shuffleWithRng(candidatePool, rng)) {
+        drainQueue.push(traj)
+      }
+    }
+  }
+  let drainCursor = 0
+  const popNextDrainTask = (): TrajectoryDefinition | null => {
+    if (drainCursor >= drainQueue.length) return null
+    return drainQueue[drainCursor++]!
+  }
+
   const userTaskPlans = testUsers.map((u) => {
+    if (args.mode === 'drain-pool') {
+      return { user: u, sessions: Array.from({ length: args.sessionsPerUser }, () => [] as TrajectoryDefinition[]) }
+    }
     const usedByUser = new Set<string>()
     const sessions: TrajectoryDefinition[][] = []
     for (let s = 0; s < args.sessionsPerUser; s++) {
@@ -795,9 +884,11 @@ async function main() {
     return { user: u, sessions }
   })
 
-  // 5. Live Cluster & Sandbox Telemetry Poller (every 500ms)
+  // 5. Live Cluster, Protected Tier (Gateway / Control Plane) & Sandbox Telemetry Poller (every 500ms)
   let liveConcurrentSessions = 0
   let peakConcurrentSessions = 0
+  let totalGateway503Events = 0
+  const steadyStateConcurrencySamples: number[] = []
   const telemetry = {
     samples: 0,
     peakCpuPct: 0,
@@ -805,6 +896,12 @@ async function main() {
     peakWorkerRssMb: 0,
     peakSandboxRssMb: 0,
     peakEventLoopP99Ms: 0,
+    peakGatewayElP99Ms: 0,
+    peakGatewayRssMb: 0,
+    peakGatewayContainerCpuPct: 0,
+    peakGatewayContainerCpuCores: 0,
+    peakControlPlaneElP99Ms: 0,
+    peakControlPlaneContainerCpuPct: 0,
     peakActiveWs: 0,
     peakRunningSandboxes: 0,
     peakQueuedSandboxes: 0,
@@ -812,7 +909,11 @@ async function main() {
     workerRssByNode: {} as Record<string, number>,
   }
 
+  const loginLatencies: number[] = []
+  const allResults: SessionTaskResult[] = []
+  const userInitErrors: string[] = []
   let polling = true
+  let lastProgressLogAt = performance.now()
   const pollLoop = (async () => {
     while (polling) {
       try {
@@ -823,6 +924,8 @@ async function main() {
               nodeId: string
               nodeRole: string
               cpuPct: number
+              containerCpuPct?: number
+              containerCpuCores?: number
               memPct: number
               nodeRssMb: number
               eventLoopP99Ms: number
@@ -838,17 +941,47 @@ async function main() {
         telemetry.samples++
         telemetry.peakActiveWs = Math.max(telemetry.peakActiveWs, cl.summary.totalActiveWs)
         telemetry.peakRunningSandboxes = Math.max(telemetry.peakRunningSandboxes, cl.summary.runningSandboxes)
+        if (liveConcurrentSessions > 0 && (args.mode === 'fixed' || drainCursor < drainQueue.length)) {
+          steadyStateConcurrencySamples.push(liveConcurrentSessions)
+        }
+        let curGwCpu = 0
+        let curGwEl99 = 0
+        let curHostCpu = 0
         for (const n of cl.nodes) {
-          telemetry.peakCpuPct = Math.max(telemetry.peakCpuPct, Number(n.cpuPct) || 0)
+          const hostCpu = Number(n.cpuPct) || 0
+          curHostCpu = Math.max(curHostCpu, hostCpu)
+          telemetry.peakCpuPct = Math.max(telemetry.peakCpuPct, hostCpu)
           telemetry.peakMemPct = Math.max(telemetry.peakMemPct, Number(n.memPct) || 0)
-          telemetry.peakEventLoopP99Ms = Math.max(telemetry.peakEventLoopP99Ms, Number(n.eventLoopP99Ms) || 0)
+          const el99 = Number(n.eventLoopP99Ms) || 0
+          const rss = Number(n.nodeRssMb) || 0
           if (n.nodeRole === 'worker') {
-            const rss = Number(n.nodeRssMb) || 0
+            telemetry.peakEventLoopP99Ms = Math.max(telemetry.peakEventLoopP99Ms, el99)
             telemetry.peakWorkerRssMb = Math.max(telemetry.peakWorkerRssMb, rss)
             telemetry.workerRssByNode[n.nodeId] = Math.max(telemetry.workerRssByNode[n.nodeId] ?? 0, rss)
-          }
-          if (n.nodeRole === 'sandbox') {
-            telemetry.peakSandboxRssMb = Math.max(telemetry.peakSandboxRssMb, Number(n.nodeRssMb) || 0)
+          } else if (n.nodeRole === 'sandbox') {
+            telemetry.peakSandboxRssMb = Math.max(telemetry.peakSandboxRssMb, rss)
+          } else if (n.nodeRole === 'gateway') {
+            telemetry.peakGatewayElP99Ms = Math.max(telemetry.peakGatewayElP99Ms, el99)
+            telemetry.peakGatewayRssMb = Math.max(telemetry.peakGatewayRssMb, rss)
+            curGwEl99 = Math.max(curGwEl99, el99)
+            if (typeof n.containerCpuPct === 'number') {
+              telemetry.peakGatewayContainerCpuPct = Math.max(telemetry.peakGatewayContainerCpuPct, n.containerCpuPct)
+              curGwCpu = Math.max(curGwCpu, n.containerCpuPct)
+            }
+            if (typeof n.containerCpuCores === 'number') {
+              telemetry.peakGatewayContainerCpuCores = Math.max(
+                telemetry.peakGatewayContainerCpuCores,
+                n.containerCpuCores,
+              )
+            }
+          } else if (n.nodeRole === 'control-plane') {
+            telemetry.peakControlPlaneElP99Ms = Math.max(telemetry.peakControlPlaneElP99Ms, el99)
+            if (typeof n.containerCpuPct === 'number') {
+              telemetry.peakControlPlaneContainerCpuPct = Math.max(
+                telemetry.peakControlPlaneContainerCpuPct,
+                n.containerCpuPct,
+              )
+            }
           }
         }
         for (const sn of sbx.nodes) {
@@ -862,6 +995,13 @@ async function main() {
             mh.peakActiveStreams ?? 0,
           )
         }
+        if (args.mode === 'drain-pool' && performance.now() - lastProgressLogAt >= 15_000) {
+          lastProgressLogAt = performance.now()
+          const passNow = allResults.filter((r) => r.passed).length
+          console.log(
+            `[drain-progress] done=${allResults.length}/${totalScheduledTasks} (pass=${passNow}, 503s=${totalGateway503Events}) | live=${liveConcurrentSessions} | queued=${Math.max(0, drainQueue.length - drainCursor)} | gwCpu=${curGwCpu}% gwEL99=${curGwEl99}ms | hostCpu=${curHostCpu}%`,
+          )
+        }
       } catch {
         // ignore transient poll blip
       }
@@ -869,12 +1009,10 @@ async function main() {
     }
   })()
 
-  const loginLatencies: number[] = []
-  const allResults: SessionTaskResult[] = []
   const simStart = performance.now()
 
   console.log(
-    `\n--- Launching realistic simulation: ${args.users} users × ${args.sessionsPerUser} concurrent sessions (${totalScheduledTasks} random tasks) ---`,
+    `\n--- Launching realistic simulation [${args.mode}]: ${args.users} users × ${args.sessionsPerUser} concurrent sessions (${totalScheduledTasks} random tasks, max503Retries=${effectiveMax503Retries}) ---`,
   )
 
   try {
@@ -890,7 +1028,7 @@ async function main() {
         // honoring Gateway 429/503 Retry-After backoff when many virtual users arrive from one bench IP.
         const tLogin = performance.now()
         let loginRes!: Response
-        for (let attempt = 0; attempt < 5; attempt++) {
+        for (let attempt = 0; attempt < 8; attempt++) {
           loginRes = await fetch(`${args.url}/api/dsh-server/auth/login`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
@@ -903,6 +1041,7 @@ async function main() {
         }
         loginLatencies.push(performance.now() - tLogin)
         if (!loginRes.ok) {
+          userInitErrors.push(`${plan.user.username}: Login failed HTTP ${loginRes.status}`)
           for (let s = 0; s < plan.sessions.length; s++) {
             for (let t = 0; t < plan.sessions[s]!.length; t++) {
               const traj = plan.sessions[s]![t]!
@@ -927,6 +1066,7 @@ async function main() {
                 totalTaskMs: 0,
                 toolCallsObserved: 0,
                 streamFramesObserved: 0,
+                gateway503Retries: 0,
                 passed: false,
                 verifiedMarker: false,
                 error: `Login failed HTTP ${loginRes.status}`,
@@ -939,10 +1079,15 @@ async function main() {
         const token = extractCookieToken(loginRes.headers.get('set-cookie')) ?? loginJson.sessionToken
         if (!token) throw new Error(`Missing token for ${plan.user.username}`)
 
-        // Initialize user's default workspace ONCE before opening K parallel sessions
+        // Initialize user's default workspace ONCE before opening K parallel sessions (retry transient 502/503)
         let workspaceId: string | undefined
         try {
-          const wsInit = await callDshRpc(args.url, token, 'workspace/initializeDefault', {})
+          let wsInit!: Awaited<ReturnType<typeof callDshRpc>>
+          for (let attempt = 0; attempt < 5; attempt++) {
+            wsInit = await callDshRpc(args.url, token, 'workspace/initializeDefault', {})
+            if (wsInit.ok || (wsInit.status !== 502 && wsInit.status !== 503)) break
+            await sleep(1_500 + Math.round(rng() * 1_000))
+          }
           if (!wsInit.ok) {
             throw new Error(`workspace/initializeDefault failed: ${JSON.stringify(wsInit.error)}`)
           }
@@ -950,6 +1095,7 @@ async function main() {
           if (!workspaceId) throw new Error('Missing workspaceId')
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
+          userInitErrors.push(`${plan.user.username}: ${msg}`)
           for (let s = 0; s < plan.sessions.length; s++) {
             for (let t = 0; t < plan.sessions[s]!.length; t++) {
               const traj = plan.sessions[s]![t]!
@@ -974,6 +1120,7 @@ async function main() {
                 totalTaskMs: 0,
                 toolCallsObserved: 0,
                 streamFramesObserved: 0,
+                gateway503Retries: 0,
                 passed: false,
                 verifiedMarker: false,
                 error: msg,
@@ -983,14 +1130,51 @@ async function main() {
           return
         }
 
-        // Launch K concurrent parallel sessions for this user with slight human-like tab-open stagger!
+        // Launch K concurrent parallel session slots for this user with random staggered startup
         await Promise.all(
           plan.sessions.map(async (taskSeq, sessionSlot) => {
             const tabDelay =
               sessionSlot === 0
-                ? 0
+                ? Math.round(args.mode === 'drain-pool' ? rng() * Math.min(1_000, args.sessionStaggerMs) : 0)
                 : Math.round(args.sessionStaggerMs * ((sessionSlot / args.sessionsPerUser) * 0.5 + rng() * 0.5))
             await sleep(tabDelay)
+
+            if (args.mode === 'drain-pool') {
+              // Continuous refill loop: keeps K sessions actively running per user until entire catalog queue is drained!
+              let taskIndex = 0
+              while (true) {
+                const traj = popNextDrainTask()
+                if (!traj) break
+                if (taskIndex > 0 && args.refillJitterMs > 0) {
+                  await sleep(Math.round(args.refillJitterMs * (0.25 + rng())))
+                }
+                const res = await runSingleSessionTask({
+                  gatewayUrl: args.url,
+                  username: plan.user.username,
+                  token,
+                  workspaceId,
+                  sessionSlot,
+                  taskIndex,
+                  trajectory: traj,
+                  mockModel: args.mockModel,
+                  timeoutMs: args.taskTimeoutMs,
+                  max503Retries: effectiveMax503Retries,
+                  rng,
+                  onSessionActiveDelta: (d) => {
+                    liveConcurrentSessions += d
+                    if (liveConcurrentSessions > peakConcurrentSessions) {
+                      peakConcurrentSessions = liveConcurrentSessions
+                    }
+                  },
+                  onGateway503: () => {
+                    totalGateway503Events++
+                  },
+                })
+                allResults.push(res)
+                taskIndex++
+              }
+              return
+            }
 
             for (let taskIndex = 0; taskIndex < taskSeq.length; taskIndex++) {
               if (taskIndex > 0 && args.thinkMs > 0) {
@@ -1007,11 +1191,16 @@ async function main() {
                 trajectory: traj,
                 mockModel: args.mockModel,
                 timeoutMs: args.taskTimeoutMs,
+                max503Retries: effectiveMax503Retries,
+                rng,
                 onSessionActiveDelta: (d) => {
                   liveConcurrentSessions += d
                   if (liveConcurrentSessions > peakConcurrentSessions) {
                     peakConcurrentSessions = liveConcurrentSessions
                   }
+                },
+                onGateway503: () => {
+                  totalGateway503Events++
                 },
               })
               allResults.push(res)
@@ -1057,6 +1246,7 @@ async function main() {
     wallTimeSec > 0 ? Math.round((deltaCompletionTokens / wallTimeSec) * 10) / 10 : 0
 
   const passed = allResults.filter((r) => r.passed)
+  const firstAttemptPassed = allResults.filter((r) => r.passed && r.gateway503Retries === 0)
   const failed = allResults.filter((r) => !r.passed)
   const uniqueTasksRun = [...new Set(allResults.map((r) => r.taskId))].sort()
   const uniqueSuitesRun = [...new Set(allResults.map((r) => r.suite))].sort()
@@ -1109,6 +1299,8 @@ async function main() {
     catalogTotalTasks: TBENCH_TRAJECTORIES.length,
     config: {
       url: args.url,
+      mode: args.mode,
+      drainRounds: args.drainRounds,
       suite: args.suite,
       users: args.users,
       sessionsPerUser: args.sessionsPerUser,
@@ -1118,16 +1310,25 @@ async function main() {
       userStaggerMs: args.userStaggerMs,
       sessionStaggerMs: args.sessionStaggerMs,
       thinkMs: args.thinkMs,
+      refillJitterMs: args.refillJitterMs,
+      max503Retries: effectiveMax503Retries,
       configuredTokPerSec: mockAfter?.configuredTokPerSec ?? 200,
       configuredTtftMs: mockAfter?.configuredTtftMs ?? 320,
     },
     outcome: {
       totalTasks: allResults.length,
       passedTasks: passed.length,
+      firstAttemptPassedTasks: firstAttemptPassed.length,
       failedTasks: failed.length,
       passRatePct: Math.round((passed.length / Math.max(1, allResults.length)) * 1000) / 10,
+      firstAttemptPassRatePct: Math.round((firstAttemptPassed.length / Math.max(1, allResults.length)) * 1000) / 10,
+      gateway503Events: totalGateway503Events,
+      tasksRetriedOn503: allResults.filter((r) => r.gateway503Retries > 0).length,
+      userInitErrors,
       wallTimeSec,
       peakConcurrentSessions,
+      steadyStateConcurrencyP50: percentile(steadyStateConcurrencySamples, 50),
+      steadyStateConcurrencyP95: percentile(steadyStateConcurrencySamples, 95),
       uniqueTasksSampled: uniqueTasksRun.length,
       uniqueSuitesCovered: uniqueSuitesRun.length,
       uniqueCategoriesCovered: uniqueCategoriesRun.length,
@@ -1185,7 +1386,7 @@ async function main() {
 
   console.log('\n=== REALISTIC MULTI-BENCHMARK SIMULATION SUMMARY ===')
   console.log(
-    `Result: ${summary.outcome.passedTasks}/${summary.outcome.totalTasks} PASSED (${summary.outcome.passRatePct}%) in ${summary.outcome.wallTimeSec}s | Peak Concurrent Sessions=${summary.outcome.peakConcurrentSessions}/${targetConcurrentSessions}`,
+    `Result [${args.mode}]: ${summary.outcome.passedTasks}/${summary.outcome.totalTasks} PASSED (${summary.outcome.passRatePct}%) | First-Attempt=${summary.outcome.firstAttemptPassedTasks}/${summary.outcome.totalTasks} (${summary.outcome.firstAttemptPassRatePct}%) | 503Backoffs=${summary.outcome.gateway503Events} (${summary.outcome.tasksRetriedOn503} tasks) | Wall=${summary.outcome.wallTimeSec}s | Concurrency p50/p95/Peak=${summary.outcome.steadyStateConcurrencyP50}/${summary.outcome.steadyStateConcurrencyP95}/${summary.outcome.peakConcurrentSessions} (target=${targetConcurrentSessions})`,
   )
   console.log(
     `Dataset Coverage: ${summary.outcome.uniqueTasksSampled}/${TBENCH_TRAJECTORIES.length} distinct verified-native tasks across ${summary.outcome.uniqueSuitesCovered}/${Object.keys(VERIFIED_SUITE_COUNTS).length} suites & ${summary.outcome.uniqueCategoriesCovered} categories (Total Official Indexed: ${UNIFIED_MANIFEST.totalOfficialTasks})`,
@@ -1204,19 +1405,21 @@ async function main() {
     `Latencies: login p50/p95=${summary.latencyMs.loginP50}/${summary.latencyMs.loginP95}ms | create p50/p95=${summary.latencyMs.sessionCreateP50}/${summary.latencyMs.sessionCreateP95}ms | TTFT p50/p95=${summary.latencyMs.ttftP50}/${summary.latencyMs.ttftP95}ms | E2E p50/p95=${summary.latencyMs.taskE2eP50}/${summary.latencyMs.taskE2eP95}ms`,
   )
   console.log(
-    `Cluster Peak: CPU=${telemetry.peakCpuPct}% | RAM=${telemetry.peakMemPct}% | WorkerRSS=${telemetry.peakWorkerRssMb}MB (${JSON.stringify(telemetry.workerRssByNode)}) | SandboxRSS=${telemetry.peakSandboxRssMb}MB | ELp99=${telemetry.peakEventLoopP99Ms}ms | WS=${telemetry.peakActiveWs} | SbxRun=${telemetry.peakRunningSandboxes} Q=${telemetry.peakQueuedSandboxes} | Workers=${JSON.stringify(workerDist)}`,
+    `Cluster Peak: HostCPU=${telemetry.peakCpuPct}% | RAM=${telemetry.peakMemPct}% | ProtectedTier(GW Cpu=${telemetry.peakGatewayContainerCpuPct}%/${telemetry.peakGatewayContainerCpuCores}c EL99=${telemetry.peakGatewayElP99Ms}ms RSS=${telemetry.peakGatewayRssMb}MB; CP Cpu=${telemetry.peakControlPlaneContainerCpuPct}% EL99=${telemetry.peakControlPlaneElP99Ms}ms) | WorkerRSS=${telemetry.peakWorkerRssMb}MB (${JSON.stringify(telemetry.workerRssByNode)}) | WorkerEL99=${telemetry.peakEventLoopP99Ms}ms | SandboxRSS=${telemetry.peakSandboxRssMb}MB | WS=${telemetry.peakActiveWs} | SbxRun=${telemetry.peakRunningSandboxes} Q=${telemetry.peakQueuedSandboxes} | Workers=${JSON.stringify(workerDist)}`,
   )
   console.log('\n| User | Worker | Pass | Sampled Official Benchmark Tasks |')
   console.log('|---|---|---:|---|')
   for (const [uname, info] of Object.entries(perUserSummary).sort(([a], [b]) => a.localeCompare(b))) {
-    console.log(`| ${uname} | ${info.worker} | ${info.passed}/${info.total} | ${info.tasks.join(', ')} |`)
+    const taskPreview =
+      info.tasks.length > 6 ? `${info.tasks.slice(0, 6).join(', ')} ... (+${info.tasks.length - 6})` : info.tasks.join(', ')
+    console.log(`| ${uname} | ${info.worker} | ${info.passed}/${info.total} | ${taskPreview} |`)
   }
   if (summary.errors.length > 0) {
     console.log('\nErrors:')
     for (const e of summary.errors) console.log(`  - ${e}`)
   }
 
-  if (summary.outcome.failedTasks > 0) {
+  if (summary.outcome.failedTasks > 0 || userInitErrors.length > 0) {
     process.exitCode = 1
   }
 }
