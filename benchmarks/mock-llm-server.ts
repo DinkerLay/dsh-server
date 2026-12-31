@@ -38,6 +38,11 @@ import {
   UNIFIED_MANIFEST,
   VERIFIED_SUITE_COUNTS,
 } from './tbench-trajectories.ts'
+import {
+  getRealisticWorkloadById,
+  REALISTIC_BY_CATEGORY,
+  REALISTIC_WORKLOADS,
+} from './realistic-workloads.ts'
 
 export interface MockLlmServerOptions {
   host: string
@@ -87,22 +92,37 @@ function extractText(content: unknown): string {
   return ''
 }
 
+const WORK_TAG_RE = /\[WORK\|([^|\]]+)\|([a-zA-Z0-9_-]+)\|([a-zA-Z0-9_-]+)\|(\d+)\]/
 const UNIFIED_TAG_RE = /\[BENCH\|([^|\]]+)\|([a-zA-Z0-9_-]+)\|([a-zA-Z0-9_-]+)\]/
 const LEGACY_TBENCH_TAG_RE = /\[TBENCH:([a-zA-Z0-9._-]+):([a-zA-Z0-9_-]+):([a-zA-Z0-9_-]+)\]/
 
-function matchBenchTag(txt: string): { taskId: string; runId: string; userTag: string } | null {
+type ParsedTag =
+  | { kind: 'work'; scenarioId: string; runId: string; userTag: string; turnIdx: number }
+  | { kind: 'bench'; taskId: string; runId: string; userTag: string }
+
+function matchBenchTag(txt: string): ParsedTag | null {
+  const mWork = WORK_TAG_RE.exec(txt)
+  if (mWork) {
+    return {
+      kind: 'work',
+      scenarioId: mWork[1]!,
+      runId: mWork[2]!,
+      userTag: mWork[3]!,
+      turnIdx: Math.max(0, Number(mWork[4]) || 0),
+    }
+  }
   const mUnified = UNIFIED_TAG_RE.exec(txt)
   if (mUnified) {
-    return { taskId: mUnified[1]!, runId: mUnified[2]!, userTag: mUnified[3]! }
+    return { kind: 'bench', taskId: mUnified[1]!, runId: mUnified[2]!, userTag: mUnified[3]! }
   }
   const mLegacy = LEGACY_TBENCH_TAG_RE.exec(txt)
   if (mLegacy) {
-    return { taskId: mLegacy[1]!, runId: mLegacy[2]!, userTag: mLegacy[3]! }
+    return { kind: 'bench', taskId: mLegacy[1]!, runId: mLegacy[2]!, userTag: mLegacy[3]! }
   }
   return null
 }
 
-function parseTbenchTag(messages: ChatMessage[]): { taskId: string; runId: string; userTag: string } | null {
+function parseTbenchTag(messages: ChatMessage[]): ParsedTag | null {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]
     if (!m || m.role !== 'user') continue
@@ -251,6 +271,10 @@ export async function startMockLlmServer(opts: MockLlmServerOptions) {
               heavySandboxTasks: UNIFIED_MANIFEST.totalRequiresHeavySandbox,
               verifiedBySuite: VERIFIED_SUITE_COUNTS,
               catalogTotalTasks: TBENCH_TRAJECTORIES.length,
+              realisticWorkloadsCount: REALISTIC_WORKLOADS.length,
+              realisticByCategory: Object.fromEntries(
+                Object.entries(REALISTIC_BY_CATEGORY).map(([k, v]) => [k, v.length]),
+              ),
               liveExecTasks: TBENCH_TRAJECTORIES.length,
               configuredTtftMs: opts.ttftMs,
               configuredTokPerSec: opts.tokPerSec,
@@ -356,13 +380,46 @@ export async function startMockLlmServer(opts: MockLlmServerOptions) {
             return
           }
 
-          // 3. Official Multi-Benchmark coding agent turn
-          const traj = getTrajectoryById(tag.taskId) ?? TBENCH_TRAJECTORIES[0]!
-          uniqueTasksSeen.add(traj.id)
-          uniqueSuitesSeen.add(traj.suite)
-          const steps = traj.buildSteps(tag.runId, tag.userTag)
+          // 3. Official Multi-Benchmark or Realistic Multi-Turn coding agent turn
+          let activeTaskId: string
+          let activeSuite: string
+          let activeOfficialId = ''
+          let steps: readonly {
+            readonly reasoning: string
+            readonly assistantLead: string
+            readonly toolName: string
+            readonly args: Record<string, unknown>
+            readonly paceArgs?: boolean
+          }[]
+          let expectedMarkerFn: (runId: string) => string
+          let buildFinalResponseFn: (
+            runId: string,
+            verified: boolean,
+            toolSummary: string,
+          ) => { reasoning: string; content: string }
 
-          // Count tool responses AFTER the latest user message containing [BENCH|...] or [TBENCH:...]
+          if (tag.kind === 'work') {
+            const workload = getRealisticWorkloadById(tag.scenarioId) ?? REALISTIC_WORKLOADS[0]!
+            const turn = workload.turns[Math.min(tag.turnIdx, workload.turns.length - 1)]!
+            activeTaskId = `${workload.id}#T${turn.turnIndex}`
+            activeSuite = workload.category
+            steps = turn.buildSteps(tag.runId, tag.userTag)
+            expectedMarkerFn = turn.expectedMarker
+            buildFinalResponseFn = turn.buildFinalResponse
+          } else {
+            const traj = getTrajectoryById(tag.taskId) ?? TBENCH_TRAJECTORIES[0]!
+            activeTaskId = traj.id
+            activeSuite = traj.suite
+            activeOfficialId = traj.officialId
+            steps = traj.buildSteps(tag.runId, tag.userTag)
+            expectedMarkerFn = traj.expectedMarker
+            buildFinalResponseFn = traj.buildFinalResponse
+          }
+
+          uniqueTasksSeen.add(activeTaskId)
+          uniqueSuitesSeen.add(activeSuite)
+
+          // Count tool responses AFTER the latest user message containing [WORK|...], [BENCH|...], or [TBENCH:...]
           let lastUserIdx = -1
           for (let i = messages.length - 1; i >= 0; i--) {
             if (messages[i]?.role === 'user' && matchBenchTag(extractText(messages[i]?.content)) !== null) {
@@ -389,7 +446,8 @@ export async function startMockLlmServer(opts: MockLlmServerOptions) {
 
             if (stepIdx < steps.length) {
               const step = steps[stepIdx]!
-              const callId = `call_${tag.runId}_${stepIdx}`
+              const turnSuffix = tag.kind === 'work' ? `t${tag.turnIdx}_` : ''
+              const callId = `call_${tag.runId}_${turnSuffix}${stepIdx}`
               const argsJson = JSON.stringify(step.args)
               const groundedReasoning = prevToolSnippet
                 ? `Previous tool output observed: "${prevToolSnippet}". ${step.reasoning}`
@@ -414,16 +472,16 @@ export async function startMockLlmServer(opts: MockLlmServerOptions) {
             } else {
               // Strictly verify golden marker from REAL tool outputs returned by the user's bwrap sandbox!
               const allToolText = toolMessages.map((m) => extractText(m.content)).join('\n')
-              const expected = traj.expectedMarker(tag.runId)
+              const expected = expectedMarkerFn(tag.runId)
               const hasMarker = allToolText.includes(expected)
               const extraGrepOk =
-                traj.officialId !== 'constraints-scheduling' || allToolText.includes('DTSTART:20240116T110000')
+                activeOfficialId !== 'constraints-scheduling' || allToolText.includes('DTSTART:20240116T110000')
               const verified = hasMarker && extraGrepOk
               if (verified) verifiedPassCount++
               else verifiedFailCount++
 
               const tailSnippet = allToolText.replace(/\s+/g, ' ').trim().slice(-240)
-              const finalResp = traj.buildFinalResponse(tag.runId, verified, tailSnippet)
+              const finalResp = buildFinalResponseFn(tag.runId, verified, tailSnippet)
 
               const stats = await sendTextCompletion({
                 res,

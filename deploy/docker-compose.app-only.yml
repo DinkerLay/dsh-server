@@ -45,3 +45,11 @@ services:
         condition: service_healthy
       worker-1:
         condition: service_healthy
+
+  # In split-VM mode, Sandboxes run on a dedicated 8C16G VPC compute host (VM-2)
+  # rather than sharing VM-1's elastic slice, so preserve high heavy-sandbox slot budgets.
+  control-plane:
+    environment:
+      DSH_AUTOSCALE_SBX_MIN_SLOTS: ${DSH_AUTOSCALE_SBX_MIN_SLOTS:-8}
+      DSH_AUTOSCALE_SBX_BASE_SLOTS: ${DSH_AUTOSCALE_SBX_BASE_SLOTS:-12}
+      DSH_AUTOSCALE_SBX_MAX_SLOTS: ${DSH_AUTOSCALE_SBX_MAX_SLOTS:-16}

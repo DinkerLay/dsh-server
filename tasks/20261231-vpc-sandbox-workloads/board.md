@@ -23,8 +23,7 @@
 
 ## 3. 进行中
 
-- **Step 1**：创建 `dsh-sandbox-vm`（8C16G, `us-west2-b`）并配置 VPC 内网 NFSv4 与 Redis 互通。
-- **Batch 1~3**：双机 Compose 与重型沙盒镜像 → `L-6` 修复与 C1 单测 → 真实“做事”多轮长会话压测套件 → 独立 L2 Review → 双机部署与 500 并发实测。
+- **Batch 3 收尾与独立 L2 Review**：全量单测验证后提交 Batch 3，并派发独立只读 Review Subagent（按 `dev-rules-v2` E2 复核 `VPC-1..VPC-6`），获得 `PASS` 后执行双机 VPC 部署与 500 并发“真实做事”压测。
 
 ---
 
@@ -32,7 +31,7 @@
 
 | 编号 | 问题描述 | 当前状态 | 去向 |
 | :--- | :--- | :--- | :--- |
-| L-6 | `softRebalanceIdle` 缺少近期活跃宽限期与在途 HTTP RPC 保护，导致新 Worker 上线时误驱逐 5 名热用户 | 待 Batch 2 修复 | `UserHostManager.softRebalanceIdle()` + C1 单测 |
+| L-6 | `softRebalanceIdle` 缺少近期活跃宽限期与在途 HTTP RPC 保护，导致新 Worker 上线时误驱逐 5 名热用户 | **已在 Batch 2 (`6248eaf`) 修复并通过 C1 改前必红→改后必绿验证** | 待双机 500 并发实测确认 `userInitErrors=0` |
 | N-1 | VPC 内网 NFSv4 适合现阶段共享工作区零改造拆机；未来若需海量 `npm install` 并发小文件 IO，应升级 Remote-FS Seam + 本地 NVMe | 架构演进记录 | 后续 L2 任务 |
 
 ---
@@ -40,6 +39,10 @@
 ## 5. 完成
 
 - 任务包初始化：`README.md`、`plan.md`、`board.md` 已创建。
+- **Infra Prep（已完成）**：在 `avid-stratum-455413-m8 / us-west2-b` 创建 `dsh-sandbox-vm`（8C16G `e2-custom-8-16384`, 60GB PD-SSD, VPC `10.168.0.10`），完成 Docker 29.10.2 (systemd cgroup v2)、VPC 内网 NFSv4.2 双向同步验证（`0.267ms` ping / `VPC_NFS_BIDIRECTIONAL_SYNC_OK`）及 VM-1/VM-2 `iptables` `/32` 内网隔离加固。
+- **Batch 1 (`892f706` + VPC 槽位/基准配置补齐)**：完成 `deploy/Dockerfile.sandbox-heavy`、`deploy/docker-compose.app-only.yml`、`deploy/docker-compose.sandbox-vm.yml`、`deploy/docker-compose.bench.vpc.yml` 及全部 `docker compose config` 静态校验。
+- **Batch 2 (`6248eaf`)**：完成 `L-6`（`UserHostManager.beginHttpRequest()` + `rebalanceIdleGraceMs=15_000`）修复及 C1 先红后绿单元测试。
+- **Batch 3**：完成 5 类 108 个“真实用户做事”多轮长会话套件（`benchmarks/realistic-workloads.ts`）、`mock-llm-server.ts` 多轮 `[WORK|...]` 支持、`cluster-e2e-load.ts` 多轮会话驱动与双机独立指标统计。
 
 ---
 
