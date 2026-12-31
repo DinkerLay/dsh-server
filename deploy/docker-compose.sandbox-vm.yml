@@ -160,7 +160,7 @@ services:
     image: ${DSH_MOCK_LLM_IMAGE:-dinkerlay/mock-llm:latest}
     restart: unless-stopped
     cpu_shares: 1024
-    mem_limit: 1g
+    mem_limit: 1536m
     oom_score_adj: 300
     pids_limit: 256
     ulimits:
@@ -176,15 +176,18 @@ services:
       MOCK_LLM_MODEL: ${DSH_MOCK_LLM_MODEL:-mock-llm-v1}
       MOCK_LLM_TTFT_MS: ${MOCK_LLM_TTFT_MS:-320}
       MOCK_LLM_TOK_PER_SEC: ${MOCK_LLM_TOK_PER_SEC:-200}
-      MOCK_LLM_REASONING_EFFORT: ${MOCK_LLM_REASONING_EFFORT:-short}
+      MOCK_LLM_REASONING_EFFORT: ${MOCK_LLM_REASONING_EFFORT:-recorded}
       MOCK_LLM_REASONING_MIN_TOKENS: ${MOCK_LLM_REASONING_MIN_TOKENS:-}
       MOCK_LLM_REASONING_MAX_TOKENS: ${MOCK_LLM_REASONING_MAX_TOKENS:-}
       MOCK_LLM_PROFILE: ${MOCK_LLM_PROFILE:-balanced}
       MOCK_LLM_DATASETS: ${MOCK_LLM_DATASETS:-}
       MOCK_LLM_CATEGORIES: ${MOCK_LLM_CATEGORIES:-}
       MOCK_LLM_WEIGHTS: ${MOCK_LLM_WEIGHTS:-}
+      MOCK_LLM_MAX_SESSIONS: ${MOCK_LLM_MAX_SESSIONS:-10000}
+      MOCK_LLM_SESSION_TTL_MS: ${MOCK_LLM_SESSION_TTL_MS:-1800000}
+      MOCK_LLM_MAX_JOB_WAIT_POLLS: ${MOCK_LLM_MAX_JOB_WAIT_POLLS:-8}
       MOCK_LLM_CATALOG_DIR: /app/data/catalog
-      NODE_OPTIONS: "--max-old-space-size=768"
+      NODE_OPTIONS: "--max-old-space-size=1152"
     volumes:
       - ${DSH_MOCK_LLM_DATA_DIR:-/opt/mock-llm/data}:/app/data:ro
     healthcheck:

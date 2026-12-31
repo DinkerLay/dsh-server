@@ -228,6 +228,28 @@ function buildSharedShellPatches(trustedHosts: string[], port: number): CordisPa
   ]
 }
 
+function parsePositiveIntEnv(raw: string | undefined, fallback: number, min: number, max: number): number {
+  const trimmed = (raw ?? '').trim()
+  if (!trimmed) return fallback
+  const n = Number(trimmed)
+  if (!Number.isInteger(n) || n < min || n > max) return fallback
+  return n
+}
+
+export function resolveMockLlmModelConfig(env: NodeJS.ProcessEnv = process.env): {
+  id: string
+  name: string
+  contextWindow: number
+  maxTokens: number
+} {
+  return {
+    id: env.DSH_MOCK_LLM_MODEL?.trim() || 'mock-llm-v1',
+    name: 'Mock LLM Replay',
+    contextWindow: parsePositiveIntEnv(env.DSH_MOCK_LLM_CONTEXT_WINDOW, 1_000_000, 16_384, 10_000_000),
+    maxTokens: parsePositiveIntEnv(env.DSH_MOCK_LLM_MAX_TOKENS, 32_768, 1_024, 262_144),
+  }
+}
+
 /** Patch layer for each isolated Per-User `UserHost` Cordis instance (Branch 3 dynamic traffic). */
 function buildUserHostPatches(opts: {
   trustedHosts: string[]
@@ -349,14 +371,7 @@ function buildUserHostPatches(opts: {
                 api: 'openai-completions',
                 baseURL: process.env.DSH_MOCK_LLM_URL.trim().replace(/\/+$/, ''),
                 apiKeyEnv: 'OPENAI_COMPAT_API_KEY',
-                models: [
-                  {
-                    id: process.env.DSH_MOCK_LLM_MODEL?.trim() || 'mock-llm-v1',
-                    name: 'Mock LLM Replay',
-                    contextWindow: 128_000,
-                    maxTokens: 8_192,
-                  },
-                ],
+                models: [resolveMockLlmModelConfig(process.env)],
               },
             },
           }),

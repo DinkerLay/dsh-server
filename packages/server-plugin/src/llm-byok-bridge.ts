@@ -782,13 +782,42 @@ export function installLlmByokBridge(
     injectFn.call(ctx, ['auxiliaryModel'], installAuxiliaryModelHook)
   }
 
-  // ── 3. Hook `llm/stream` waterfall for authorization, budget gate & real token accounting ──
+  // ── 3. Hook `llm-pi-ai/request-headers` (Bench Mock-LLM stateful cursor) & `llm/stream` waterfall ──
   const on = (
     ctx as unknown as {
       on?: (event: string, listener: (...args: any[]) => any, opts?: { prepend?: boolean }) => () => void
     }
   ).on
   if (typeof on !== 'function') return
+
+  const sanitizeHeaderValue = (raw: unknown): string => {
+    if (typeof raw !== 'string') return ''
+    return raw
+      .replace(/[\r\n\u0000-\u001f\u007f]+/g, ' ')
+      .trim()
+      .slice(0, 256)
+  }
+
+  // INV-8: Only forward session/purpose headers to our internal Mock-LLM when `DSH_MOCK_LLM_URL`
+  // is explicitly active AND the target provider is `openai-compatible` (never external providers).
+  on.call(
+    ctx,
+    'llm-pi-ai/request-headers',
+    (
+      request: { provider?: string; model?: string; sessionId?: string; purpose?: string } | undefined,
+      headers: Headers,
+      next: () => Headers,
+    ): Headers => {
+      const benchMockUrl = (process.env.DSH_MOCK_LLM_URL ?? '').trim()
+      if (benchMockUrl && request?.provider === 'openai-compatible' && headers instanceof Headers) {
+        const sid = sanitizeHeaderValue(request.sessionId)
+        if (sid) headers.set('x-session-id', sid)
+        const purpose = sanitizeHeaderValue(request.purpose)
+        if (purpose) headers.set('x-dsh-purpose', purpose)
+      }
+      return next()
+    },
+  )
 
   on.call(
     ctx,
