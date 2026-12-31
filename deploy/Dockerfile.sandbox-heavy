@@ -47,7 +47,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     util-linux \
     zip \
   && rm -rf /var/lib/apt/lists/* \
-  && pip3 install --break-system-packages --no-cache-dir faker
+  && pip3 install --break-system-packages --no-cache-dir faker \
+  && mkdir -p /usr/local/lib \
+  && printf '#define CATCH_CONFIG_MAIN\n#include <catch2/catch.hpp>\n' | g++ -std=c++17 -O2 -x c++ -c - -o /usr/local/lib/catch2_main.o
 
 # Global frontend build/typecheck tools accessible read-only inside bwrap (/usr/local/bin)
 RUN npm install -g pnpm@12.21.0 typescript esbuild vite
