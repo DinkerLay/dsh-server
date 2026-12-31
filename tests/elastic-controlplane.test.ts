@@ -5,9 +5,11 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
+  ClusterNodeReporter,
   countCpusetSpec,
   parseCgroupV2CpuStatUsageUsec,
   parseCgroupV2EffectiveCpus,
+  parseProcSelfCgroupV2Path,
   RedisClusterBus,
   type LiveNodeHeartbeat,
 } from '@dsh-server/cluster-core'
@@ -982,9 +984,12 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
   })
 
   it('6. ISO-5 cgroup v2 container CPU parsers and /api/ops/cluster alert separation prevent false Gateway HIGH_CPU alerts', async () => {
-    // Pure cgroup v2 parsers
+    // Pure cgroup v2 & /proc/self/cgroup parsers (ISO-5 + P1-5)
     expect(parseCgroupV2CpuStatUsageUsec('usage_usec 12345678\nuser_usec 9000000\nsystem_usec 3345678\n')).toBe(12345678)
     expect(parseCgroupV2CpuStatUsageUsec('user_usec 100\n')).toBeNull()
+    expect(parseProcSelfCgroupV2Path('0::/dsh-protected.slice/docker-abc.scope\n')).toBe('/dsh-protected.slice/docker-abc.scope')
+    expect(parseProcSelfCgroupV2Path('0::/\n')).toBe('/')
+    expect(parseProcSelfCgroupV2Path('0::/../etc\n')).toBeNull()
 
     expect(countCpusetSpec('0,4')).toBe(2)
     expect(countCpusetSpec('1-3,5-7')).toBe(6)
@@ -997,6 +1002,117 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
     expect(parseCgroupV2EffectiveCpus('max 100000\n', '1-3,5-7\n', 8)).toBe(6)
     expect(parseCgroupV2EffectiveCpus(null, null, 8)).toBe(8)
 
+    // P1-5 C5 Regression: idle ClusterNodeReporter on non-container Linux host MUST use process.cpuUsage() fallback
+    // (NOT host root /sys/fs/cgroup/cpu.stat), staying low (<30%) when idle!
+    const idleReporter = new ClusterNodeReporter({
+      nodeId: `idle-rep-${crypto.randomBytes(3).toString('hex')}`,
+      nodeRole: 'gateway',
+      endpointUrl: 'http://127.0.0.1:3080',
+      getLiveCounts: () => ({}),
+    })
+    await idleReporter.pushHeartbeat()
+    await new Promise((r) => setTimeout(r, 550))
+    const hb2 = await idleReporter.pushHeartbeat()
+    await idleReporter.stop()
+    expect(hb2.containerCpuPct).toBeDefined()
+    expect(hb2.containerCpuPct!).toBeLessThan(40)
+
+    // P2-3 C5 Regression: MemoryReservation omitted when workerMemoryLimitBytes <= template reservation,
+    // Init propagated, and CgroupParent/CpusetCpus drift detected by listEnvDriftedWorkers()
+    const p23Sock = path.join(tmpDir, 'fake-docker-p23.sock')
+    let p23CreatedHostConfig: { Memory?: number; MemoryReservation?: number; Init?: boolean } | undefined
+    const p23Docker = http.createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (c: Buffer) => chunks.push(c))
+      req.on('end', () => {
+        if (req.url === '/_ping') {
+          res.writeHead(200)
+          res.end('OK')
+          return
+        }
+        if (req.url?.includes('/containers/json')) {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(
+            JSON.stringify([
+              {
+                Id: 'tpl_w1',
+                Names: ['/deploy-worker-1-1'],
+                Labels: { 'com.docker.compose.service': 'worker-1', 'com.docker.compose.oneoff': 'False' },
+                State: 'running',
+              },
+              {
+                Id: 'drifted_w3',
+                Names: ['/deploy-worker-3-elastic'],
+                Labels: { 'dsh.autoscaled': 'true', 'dsh.node_id': 'worker-3', 'dsh.node_role': 'worker' },
+                State: 'running',
+              },
+            ]),
+          )
+          return
+        }
+        if (req.url === '/containers/tpl_w1/json') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              Id: 'tpl_w1',
+              Config: { Image: 'dsh-server:v2', Cmd: ['node', 'apps/worker/dist/server.js'], Env: ['DSH_NODE_ID=worker-1'] },
+              HostConfig: {
+                NetworkMode: 'deploy_default',
+                Memory: 1932735283,
+                MemoryReservation: 536870912,
+                CgroupParent: 'dsh-elastic.slice',
+                CpusetCpus: '1-3,5-7',
+                Init: true,
+              },
+              NetworkSettings: { Networks: { deploy_default: { NetworkID: 'n1' } } },
+            }),
+          )
+          return
+        }
+        if (req.url === '/containers/drifted_w3/json') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              Id: 'drifted_w3',
+              Config: { Env: ['DSH_NODE_ID=worker-3'] },
+              HostConfig: { CgroupParent: '', CpusetCpus: '' }, // escaped slice!
+            }),
+          )
+          return
+        }
+        if (req.method === 'POST' && req.url?.startsWith('/containers/create')) {
+          p23CreatedHostConfig = (JSON.parse(Buffer.concat(chunks).toString('utf8')) as { HostConfig?: typeof p23CreatedHostConfig }).HostConfig
+          res.writeHead(201, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ Id: 'new_w4' }))
+          return
+        }
+        if (req.method === 'POST' && req.url === '/containers/new_w4/start') {
+          res.writeHead(204)
+          res.end()
+          return
+        }
+        res.writeHead(404)
+        res.end()
+      })
+    })
+    await new Promise<void>((resolve) => p23Docker.listen(p23Sock, () => resolve()))
+    try {
+      const smallMemScaler = new DockerSocketNodeScaler({
+        socketPath: p23Sock,
+        workerMemoryLimitBytes: 256 * 1024 * 1024, // smaller than template's 512M reservation!
+      })
+      const up = await smallMemScaler.scaleUpWorker(4)
+      expect(up.ok).toBe(true)
+      expect(p23CreatedHostConfig?.Memory).toBe(256 * 1024 * 1024)
+      expect(p23CreatedHostConfig?.MemoryReservation).toBeUndefined()
+      expect(p23CreatedHostConfig?.Init).toBe(true)
+
+      const drifted = await smallMemScaler.listEnvDriftedWorkers()
+      expect(drifted).toContain('worker-3')
+    } finally {
+      await new Promise<void>((resolve) => p23Docker.close(() => resolve()))
+    }
+
     // End-to-end /api/ops/cluster check: hostCpu=96% from busy elastic sandbox, while gateway-1 containerCpuPct=14% ->
     // MUST emit deduplicated HOST_HIGH_CPU + sandbox HIGH_CPU, and MUST NOT fire false HIGH_CPU on gateway-1!
     const cpPort = await freePort()
@@ -1004,6 +1120,7 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
     const gwId = `gw-iso5-${crypto.randomBytes(3).toString('hex')}`
     const sbxId = `sbx-iso5-${crypto.randomBytes(3).toString('hex')}`
     const wId = `worker-iso5-${crypto.randomBytes(3).toString('hex')}`
+    const legacyId = `worker-legacy-${crypto.randomBytes(3).toString('hex')}`
     const cpNodeId = `cp-iso5-${crypto.randomBytes(3).toString('hex')}`
 
     const stubScaler: ElasticNodeScaler = {
@@ -1051,6 +1168,15 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
       )
       await bus.publishHeartbeat(
         makeHb({
+          nodeId: legacyId,
+          nodeRole: 'worker',
+          cpuPct: 96.4,
+          memPct: 38,
+        }),
+        20,
+      )
+      await bus.publishHeartbeat(
+        makeHb({
           nodeId: sbxId,
           nodeRole: 'sandbox',
           cpuPct: 96.4,
@@ -1079,17 +1205,19 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
       expect(body.alerts.some((a) => a.code === 'HIGH_CPU' && a.message.includes(sbxId))).toBe(true)
       expect(body.alerts.some((a) => a.code === 'HIGH_CPU' && a.message.includes(gwId))).toBe(false)
 
-      // Verify Prometheus /metrics includes valid container CPU families
+      // Verify Prometheus /metrics includes valid container CPU families AND omits legacy nodes without containerCpuPct (P2-4)
       const metricsRes = await fetch(`http://127.0.0.1:${cpPort}/metrics`)
       expect(metricsRes.status).toBe(200)
       const promText = await metricsRes.text()
       assertValidPrometheus004(promText)
       expect(promText).toContain(`dsh_node_container_cpu_percent{node="${gwId}",role="gateway"} 14.2`)
       expect(promText).toContain(`dsh_node_container_cpu_cores{node="${gwId}",role="gateway"} 0.28`)
+      expect(promText).not.toContain(`dsh_node_container_cpu_percent{node="${legacyId}"`)
     } finally {
       await cp.close()
       await bus.removeNode(gwId)
       await bus.removeNode(wId)
+      await bus.removeNode(legacyId)
       await bus.removeNode(sbxId)
       await bus.removeNode(cpNodeId)
       await bus.close()

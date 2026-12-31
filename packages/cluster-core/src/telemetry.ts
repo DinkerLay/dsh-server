@@ -89,20 +89,75 @@ export function parseCgroupV2EffectiveCpus(
   return Math.max(0.05, round2(effective))
 }
 
-async function readCgroupV2CpuUsageUsec(): Promise<number | null> {
+/** Parse unified cgroup v2 relative path (`0::<relPath>`) from `/proc/self/cgroup`. */
+export function parseProcSelfCgroupV2Path(raw: string): string | null {
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed.startsWith('0::')) continue
+    const rel = trimmed.slice(3).trim()
+    if (!rel || !rel.startsWith('/')) return '/'
+    // Reject path traversal segments
+    if (rel.split('/').some((seg) => seg === '..')) return null
+    return rel
+  }
+  return null
+}
+
+/**
+ * Determine whether the current process is inside a dedicated container cgroup (private or host cgroupns)
+ * and return the exact cgroup v2 directory to read (`cpu.stat`, `cpu.max`, `cpuset.cpus.effective`).
+ * Returns `null` on bare-metal/VM non-container Linux hosts so `ClusterNodeReporter` falls back to
+ * `process.cpuUsage()` instead of leaking the shared host root cgroup CPU (P1-5).
+ */
+async function resolveContainerCgroupV2Dir(): Promise<string | null> {
+  const [procCgroup, hasDockerEnv, hasContainerEnv] = await Promise.all([
+    fs.readFile('/proc/self/cgroup', 'utf8').catch(() => null),
+    fs
+      .access('/.dockerenv')
+      .then(() => true)
+      .catch(() => false),
+    fs
+      .access('/run/.containerenv')
+      .then(() => true)
+      .catch(() => false),
+  ])
+  if (!procCgroup) return null
+  const rel = parseProcSelfCgroupV2Path(procCgroup)
+  if (!rel) return null
+
+  const looksLikeContainerCgroup =
+    hasDockerEnv ||
+    hasContainerEnv ||
+    /(?:^|\/)(?:docker[-/]|containerd|kubepods|libpod|crio|dsh-protected\.slice|dsh-elastic\.slice)/.test(rel)
+  if (!looksLikeContainerCgroup) return null
+
+  // Under Docker `cgroupns=private`, rel is `/` and `/sys/fs/cgroup` IS the container's own cgroup root.
+  // Under Docker `cgroupns=host`, rel is e.g. `/dsh-protected.slice/docker-<id>.scope` -> `/sys/fs/cgroup${rel}`.
+  const targetDir = rel === '/' ? '/sys/fs/cgroup' : `/sys/fs/cgroup${rel}`
   try {
-    const raw = await fs.readFile('/sys/fs/cgroup/cpu.stat', 'utf8')
+    await fs.access(`${targetDir}/cpu.stat`)
+    return targetDir
+  } catch {
+    return null
+  }
+}
+
+async function readCgroupV2CpuUsageUsec(cgroupDir: string | null): Promise<number | null> {
+  if (!cgroupDir) return null
+  try {
+    const raw = await fs.readFile(`${cgroupDir}/cpu.stat`, 'utf8')
     return parseCgroupV2CpuStatUsageUsec(raw)
   } catch {
     return null
   }
 }
 
-async function readCgroupV2EffectiveCpus(fallbackCores: number): Promise<number> {
+async function readCgroupV2EffectiveCpus(cgroupDir: string | null, fallbackCores: number): Promise<number> {
+  if (!cgroupDir) return Number.isFinite(fallbackCores) && fallbackCores > 0 ? fallbackCores : 1
   const [cpuMaxRaw, cpusetEffRaw, cpusetRaw] = await Promise.all([
-    fs.readFile('/sys/fs/cgroup/cpu.max', 'utf8').catch(() => null),
-    fs.readFile('/sys/fs/cgroup/cpuset.cpus.effective', 'utf8').catch(() => null),
-    fs.readFile('/sys/fs/cgroup/cpuset.cpus', 'utf8').catch(() => null),
+    fs.readFile(`${cgroupDir}/cpu.max`, 'utf8').catch(() => null),
+    fs.readFile(`${cgroupDir}/cpuset.cpus.effective`, 'utf8').catch(() => null),
+    fs.readFile(`${cgroupDir}/cpuset.cpus`, 'utf8').catch(() => null),
   ])
   return parseCgroupV2EffectiveCpus(cpuMaxRaw, cpusetEffRaw?.trim() ? cpusetEffRaw : cpusetRaw, fallbackCores)
 }
@@ -229,10 +284,17 @@ export class ClusterNodeReporter {
     return this.latestSample
   }
 
+  private resolvedCgroupDir: string | null | undefined = undefined
+
   private async sampleContainerCpu(fallbackCores: number): Promise<{ pct: number; cores: number }> {
     const nowNs = process.hrtime.bigint()
-    const cgUsec = await readCgroupV2CpuUsageUsec()
-    const effectiveCpus = await readCgroupV2EffectiveCpus(fallbackCores)
+    if (this.resolvedCgroupDir === undefined) {
+      this.resolvedCgroupDir = await resolveContainerCgroupV2Dir()
+    }
+    const [cgUsec, effectiveCpus] = await Promise.all([
+      readCgroupV2CpuUsageUsec(this.resolvedCgroupDir),
+      readCgroupV2EffectiveCpus(this.resolvedCgroupDir, fallbackCores),
+    ])
 
     if (cgUsec !== null) {
       if (this.prevContainerUsageUsec !== null && this.prevContainerWallNs !== null) {

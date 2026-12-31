@@ -412,6 +412,10 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
     })
   }
 
+  // Exceeds Gateway upstreamAgent idle eviction (25s) to eliminate 5s Node default Keep-Alive FIN-in-flight races (P1-1)
+  server.keepAliveTimeout = 65_000
+  server.headersTimeout = 66_000
+
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)
     server.listen(opts.port, opts.host, () => resolve())

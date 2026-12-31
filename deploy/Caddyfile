@@ -12,6 +12,9 @@
 	@ops path /ops /ops/* /api/ops/* /admin /admin/*
 	handle @ops {
 		reverse_proxy control-plane:3090 {
+			transport http {
+				keepalive 55s
+			}
 			header_up Host {host}
 			header_up X-Real-IP {header.CF-Connecting-IP}
 			header_up X-Forwarded-For {remote_host}
@@ -21,6 +24,9 @@
 
 	handle {
 		reverse_proxy gateway:3080 {
+			transport http {
+				keepalive 55s
+			}
 			header_up Host {host}
 			header_up X-Real-IP {header.CF-Connecting-IP}
 			header_up X-Forwarded-For {remote_host}

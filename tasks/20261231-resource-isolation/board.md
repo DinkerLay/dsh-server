@@ -24,10 +24,12 @@
 
 ## 3. 进行中
 
-- **`Batch 1`（进行中）**：systemd slice 硬隔离 (`deploy/setup-cgroups.sh`) + `deploy/docker-compose.yml` & `deploy/docker-compose.isolation.yml` + `docker-scaler.ts` 强制继承弹性 slice + Sandbox `init: true` & `pids_limit: 512`。
-- **`Batch 2`（待开始）**：Gateway `nofile`/Keep-Alive 连接池 + PG `max_connections=400` / Worker `PG_POOL_MAX=12`。
-- **`Batch 3`（待开始）**：`telemetry.ts` 分离 `containerCpuPct` vs `hostCpuPct` + `/ops` 展示修正。
-- **`Batch 4`（待开始）**：`benchmarks/cluster-e2e-load.ts` 新增 `--mode=drain-pool`（50u×10 持续补位）+ 独立 Review + LA 8C16G 破坏性证伪与终验。
+- **独立 Review Round 2 复查**：Round 1 独立审查报告 `history/findings/review-round-1.md` 检出 1 P0 + 5 P1 + 6 P2，全部 12 项已完成修复并通过本地全量回归（5/5 文件、42/42 单测 + `P0-1`/`P1-4` 实跑证伪 + 全套 Compose/TS 校验），待同一独立 Reviewer Subagent Round 2 复验签发 `PASS`。
+- **LA 8C16G 实机部署与破坏性证伪（待 Round 2 PASS 后执行）**：
+  1. 部署 `setup-cgroups.sh` + `docker-compose.isolation.yml` + `bench.isolation.yml`
+  2. 执行弹性池 OOM 隔离证伪、6 核 100% CPU 满载隔离证伪、动态扩缩容零逃逸核查
+  3. 执行 `50u × 10` 全题库 960 题 `--mode=drain-pool` 持续补位压测 + 0 僵尸 `bwrap` 核查
+  4. 卸载 `mock-llm` 恢复 9 容器隔离生产态并归档报告
 
 ---
 
@@ -35,16 +37,22 @@
 
 | 编号 | 问题描述 | 当前状态 | 去向 |
 | :--- | :--- | :--- | :--- |
-| R-1 | `sandbox-1/2` 线上各累积 ~795 个僵尸 `bwrap` 进程（缺 `init: true`） | 已定位 | 本 Task Batch 1 根治（`ISO-4`） |
-| R-2 | `gateway-1` 与弹性池共抢 8 核且 PG 总连接峰值达 215/250 | 已定位 | 本 Task Batch 1 & 2 根治（`ISO-1/2/3`） |
-| R-3 | `/ops` 上报整机 CPU 导致 `gateway-1` 在 Worker 满载时误报 99.6% 告警 | 已定位 | 本 Task Batch 3 根治（`ISO-5`） |
+| R-1 | `sandbox-1/2` 线上各累积 ~795 个僵尸 `bwrap` 进程（缺 `init: true`） | 代码已修（待 LA 实机复核） | Batch 1 (`f604fe2`) 根治（`ISO-4`） |
+| R-2 | `gateway-1` 与弹性池共抢 8 核且 PG 总连接峰值达 215/250 | 代码已修（待 LA 实机复核） | Batch 1 & 2 (`f604fe2`, `b8bcbab`) 根治（`ISO-1/2/3`） |
+| R-3 | `/ops` 上报整机 CPU 导致 `gateway-1` 在 Worker 满载时误报 99.6% 告警 | 代码已修（待 LA 实机复核） | Batch 3 (`749d605`) + Round-1 修复根治（`ISO-5`） |
 | R-4 | 若未来持续并发冲破 1,000+，单颗物理核承载全部 5 个固定容器将偏紧 | 架构边界记录 | 后续升 16 vCPU 或拆机实现 `gateway+caddy` 双活独立物理核 |
+| R-5 | Review Round 1 检出 1 P0 + 5 P1 + 6 P2（见 `history/findings/review-round-1.md`） | 全部 12 项已修复并自验（待 Round 2 签发） | Round-1 Remediation Commit |
 
 ---
 
 ## 5. 完成
 
 - 任务包初始化完成：`README.md`、`plan.md`、`board.md` 已落盘（`2026-12-31`）。
+- **Batch 1 (`f604fe2`)**：`deploy/setup-cgroups.sh` + `deploy/docker-compose.isolation.yml` + `deploy/docker-compose.yml` 零超卖 / `init: true` / `oom_score_adj` / `pids_limit` + `docker-scaler.ts` 完整隔离继承 + C1 单测。
+- **Batch 2 (`b8bcbab`)**：Gateway Keep-Alive `upstreamAgent` 连接池 + 剥离 hop-by-hop 头 + `backlog=1024` + `nofile=65535` + PG `max_connections=400` / Worker `PG_POOL_MAX=12` + WS `1500/20`。
+- **Batch 3 (`749d605`)**：`telemetry.ts` 分离 `containerCpuPct` / `containerCpuCores` 与 `hostCpuPct` + `/api/ops/cluster` 告警去重防误报 + `/ops` 与 Prometheus 暴露。
+- **Batch 4 (`73473a6`)**：`benchmarks/cluster-e2e-load.ts` 实现 `--mode=drain-pool`（50u×10 持续补位跑完 960 题 + `503 Retry-After` 退避重试 + 受保护层隔离遥测）。
+- **Round-1 Remediation**：完成全部 12 项审查发现（`P0-1`、`P1-1`~`P1-5`、`P2-1`~`P2-6`）修复并通过 `pnpm run build && pnpm run typecheck && pnpm test`（42/42 全绿）及 `P0-1`/`P1-4` 实跑证伪。
 
 ---
 

@@ -1049,6 +1049,10 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
     }),
   })
 
+  // Exceeds both Caddy 2 default upstream keepalive (120s) and Gateway upstreamAgent idle eviction (25s) (P1-1)
+  server.keepAliveTimeout = 130_000
+  server.headersTimeout = 131_000
+
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)
     server.listen(opts.port, opts.host, () => resolve())

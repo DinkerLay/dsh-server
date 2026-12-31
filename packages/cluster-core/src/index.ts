@@ -21,5 +21,6 @@ export {
   countCpusetSpec,
   parseCgroupV2CpuStatUsageUsec,
   parseCgroupV2EffectiveCpus,
+  parseProcSelfCgroupV2Path,
 } from './telemetry.js'
 export type { ClusterNodeReporterOptions, NodeLiveCounts } from './telemetry.js'

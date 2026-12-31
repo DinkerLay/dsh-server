@@ -83,6 +83,7 @@ interface DockerContainerInspect {
     PidsLimit?: number
     CpuShares?: number
     NanoCpus?: number
+    Init?: boolean
     Ulimits?: Array<{
       Name: string
       Soft: number
@@ -303,7 +304,11 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
       const projectName = template.Config?.Labels?.['com.docker.compose.project'] ?? 'deploy'
       const containerName = `${projectName}-${nodeId}-elastic`
 
-      // Clean up any exited leftover container with the same elastic name (ONLY if labeled dsh.autoscaled=true!)
+      const tplHost = template.HostConfig
+      const tplCgroupParent = tplHost?.CgroupParent ?? ''
+      const tplCpusetCpus = tplHost?.CpusetCpus ?? ''
+
+      // Clean up any exited or isolation-drifted leftover container with the same elastic name (ONLY if labeled dsh.autoscaled=true!)
       const existing = (await this.listAllContainers()).find((c) =>
         (c.Names ?? []).some((n) => n === `/${containerName}`),
       )
@@ -316,7 +321,18 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
           }
         }
         if (existing.State === 'running') {
-          return { ok: true, nodeId, containerId: existing.Id, port }
+          const exInsp = await this.requestJson<DockerContainerInspect>(
+            'GET',
+            `/containers/${encodeURIComponent(existing.Id)}/json`,
+          ).catch(() => null)
+          const exHost = exInsp && exInsp.status >= 200 && exInsp.status < 300 ? exInsp.data.HostConfig : undefined
+          const isolationMatches =
+            !exHost ||
+            ((exHost.CgroupParent ?? '') === tplCgroupParent && (exHost.CpusetCpus ?? '') === tplCpusetCpus)
+          if (isolationMatches) {
+            return { ok: true, nodeId, containerId: existing.Id, port }
+          }
+          await this.requestJson('POST', `/containers/${encodeURIComponent(existing.Id)}/stop?t=10`).catch(() => {})
         }
         await this.requestJson('DELETE', `/containers/${encodeURIComponent(existing.Id)}?force=1`)
       }
@@ -333,8 +349,15 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
             }))
           : undefined
 
-      const tplHost = template.HostConfig
       const tplMem = typeof tplHost?.Memory === 'number' && tplHost.Memory > 0 ? tplHost.Memory : undefined
+      const finalMemory = this.explicitWorkerMemoryLimitBytes ?? tplMem ?? this.defaultWorkerMemoryLimitBytes
+      const tplMemRes =
+        typeof tplHost?.MemoryReservation === 'number' && tplHost.MemoryReservation > 0
+          ? tplHost.MemoryReservation
+          : undefined
+      // Docker Engine rejects HTTP 400 if MemoryReservation >= Memory; clamp/omit safely when overridden lower!
+      const finalMemReservation =
+        tplMemRes !== undefined && tplMemRes < finalMemory ? tplMemRes : undefined
       const tplCpuShares =
         typeof tplHost?.CpuShares === 'number' && tplHost.CpuShares > 0 ? tplHost.CpuShares : undefined
       const tplUlimits =
@@ -366,19 +389,17 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
           NetworkMode: primaryNet,
           Binds: hostBinds.length > 0 ? hostBinds : undefined,
           Mounts: hostMounts,
-          Memory: this.explicitWorkerMemoryLimitBytes ?? tplMem ?? this.defaultWorkerMemoryLimitBytes,
-          MemoryReservation:
-            typeof tplHost?.MemoryReservation === 'number' && tplHost.MemoryReservation > 0
-              ? tplHost.MemoryReservation
-              : undefined,
+          Memory: finalMemory,
+          MemoryReservation: finalMemReservation,
           CpuShares: this.explicitWorkerCpuShares ?? tplCpuShares ?? this.defaultWorkerCpuShares,
           NanoCpus:
             typeof tplHost?.NanoCpus === 'number' && tplHost.NanoCpus > 0 ? tplHost.NanoCpus : undefined,
-          CgroupParent: tplHost?.CgroupParent ? tplHost.CgroupParent : undefined,
-          CpusetCpus: tplHost?.CpusetCpus ? tplHost.CpusetCpus : undefined,
+          CgroupParent: tplCgroupParent || undefined,
+          CpusetCpus: tplCpusetCpus || undefined,
           OomScoreAdj: typeof tplHost?.OomScoreAdj === 'number' ? tplHost.OomScoreAdj : undefined,
           PidsLimit:
             typeof tplHost?.PidsLimit === 'number' && tplHost.PidsLimit > 0 ? tplHost.PidsLimit : undefined,
+          Init: typeof tplHost?.Init === 'boolean' ? tplHost.Init : undefined,
           Ulimits: tplUlimits,
           RestartPolicy: { Name: 'unless-stopped' },
         },
@@ -433,8 +454,8 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
 
   /**
    * Detect autoscaled workers whose critical security/bench env (`DSH_MOCK_LLM_URL` or
-   * `DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS`) drifted from the current template worker (e.g.
-   * bench overlay torn down without removing bench-era autoscaled containers).
+   * `DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS`) or cgroup/cpuset isolation (`CgroupParent` / `CpusetCpus`)
+   * drifted from the current template worker.
    */
   async listEnvDriftedWorkers(): Promise<string[]> {
     const avail = await this.isAvailable()
@@ -452,6 +473,8 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
       const tplEnv = parseEnv(template.Config?.Env)
       const tplMock = (tplEnv.get('DSH_MOCK_LLM_URL') ?? '').trim()
       const tplPrivate = tplEnv.get('DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS') ?? ''
+      const tplCgroup = template.HostConfig?.CgroupParent ?? ''
+      const tplCpuset = template.HostConfig?.CpusetCpus ?? ''
 
       const autoscaled = await this.listAutoscaledWorkers()
       const drifted: string[] = []
@@ -464,7 +487,9 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
         const wEnv = parseEnv(insp.data.Config?.Env)
         const wMock = (wEnv.get('DSH_MOCK_LLM_URL') ?? '').trim()
         const wPrivate = wEnv.get('DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS') ?? ''
-        if (wMock !== tplMock || wPrivate !== tplPrivate) {
+        const wCgroup = insp.data.HostConfig?.CgroupParent ?? ''
+        const wCpuset = insp.data.HostConfig?.CpusetCpus ?? ''
+        if (wMock !== tplMock || wPrivate !== tplPrivate || wCgroup !== tplCgroup || wCpuset !== tplCpuset) {
           drifted.push(w.nodeId)
         }
       }

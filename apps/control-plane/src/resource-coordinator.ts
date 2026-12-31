@@ -1127,12 +1127,14 @@ export function renderPrometheusMetrics(
     const id = promLabel(n.nodeId)
     const role = promLabel(n.nodeRole)
     nodeCpu.push(`dsh_node_cpu_percent{node="${id}",role="${role}"} ${promNum(n.cpuPct)}`)
-    nodeContainerCpu.push(
-      `dsh_node_container_cpu_percent{node="${id}",role="${role}"} ${promNum(n.containerCpuPct ?? n.cpuPct)}`,
-    )
-    nodeContainerCores.push(
-      `dsh_node_container_cpu_cores{node="${id}",role="${role}"} ${promNum(n.containerCpuCores ?? 0)}`,
-    )
+    if (typeof n.containerCpuPct === 'number' && Number.isFinite(n.containerCpuPct)) {
+      nodeContainerCpu.push(
+        `dsh_node_container_cpu_percent{node="${id}",role="${role}"} ${promNum(n.containerCpuPct)}`,
+      )
+      nodeContainerCores.push(
+        `dsh_node_container_cpu_cores{node="${id}",role="${role}"} ${promNum(n.containerCpuCores ?? 0)}`,
+      )
+    }
     nodeMem.push(`dsh_node_memory_percent{node="${id}",role="${role}"} ${promNum(n.memPct)}`)
     nodeRss.push(`dsh_node_rss_megabytes{node="${id}",role="${role}"} ${promNum(n.nodeRssMb)}`)
 

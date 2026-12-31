@@ -546,14 +546,29 @@ describe('Block 1 Data-Plane Dynamic Controls & Round-1 C5 Regressions', () => {
     const gwNodeId = `gw-b1-${crypto.randomBytes(3).toString('hex')}`
 
     let upstreamConnections = 0
+    const workerSockets = new Set<net.Socket>()
     const stubWorker = http.createServer((req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ ok: true, path: req.url }))
     })
-    stubWorker.on('connection', () => {
+    stubWorker.on('connection', (sock) => {
       upstreamConnections++
+      workerSockets.add(sock)
+      sock.once('close', () => workerSockets.delete(sock))
     })
     await new Promise<void>((resolve) => stubWorker.listen(stubWorkerPort, '127.0.0.1', () => resolve()))
+
+    const stubCpPort = await freePort()
+    const cpSockets = new Set<net.Socket>()
+    const stubCp = http.createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, cpPath: req.url }))
+    })
+    stubCp.on('connection', (sock) => {
+      cpSockets.add(sock)
+      sock.once('close', () => cpSockets.delete(sock))
+    })
+    await new Promise<void>((resolve) => stubCp.listen(stubCpPort, '127.0.0.1', () => resolve()))
 
     const bus = new RedisClusterBus(REDIS_URL)
     const publishWorkerState = async (elP99: number, cpuPct = 30, memPct = 30) => {
@@ -593,6 +608,7 @@ describe('Block 1 Data-Plane Dynamic Controls & Round-1 C5 Regressions', () => {
       advertiseUrl: `http://127.0.0.1:${gwPort}`,
       databaseUrl: DATABASE_URL,
       redisUrl: REDIS_URL,
+      controlPlaneUrl: `http://127.0.0.1:${stubCpPort}`,
       fallbackWorkers: [`http://127.0.0.1:${stubWorkerPort}`],
       loginBurstLimit: 2,
       loginGlobalBurstLimit: 10,
@@ -631,6 +647,46 @@ describe('Block 1 Data-Plane Dynamic Controls & Round-1 C5 Regressions', () => {
         expect(r).toBe(200)
       }
       expect(upstreamConnections - connsBefore).toBeLessThanOrEqual(2)
+
+      // P1-1 C5 Regression:
+      // 1. Gateway server keepAliveTimeout MUST strictly exceed Caddy 2 default (120s)
+      expect(gw.server.keepAliveTimeout).toBeGreaterThan(120_000)
+      expect(gw.server.headersTimeout).toBeGreaterThan(gw.server.keepAliveTimeout)
+
+      // 2. Idempotent GET FIN-in-flight (`socket.end()` right as Gateway writes on reused socket)
+      //    MUST recover on the SAME healthy upstream (200) with ZERO spurious failover!
+      const healthBeforeFin = (await (await fetch(`http://127.0.0.1:${gwPort}/health`)).json()) as {
+        totalFailovers: number
+      }
+      for (const s of workerSockets) s.end()
+      const getRecovered = await fetch(`http://127.0.0.1:${gwPort}/api/dsh-server/auth/me`, {
+        headers: { cookie: `dsh_session=${encodeURIComponent(adminToken)}` },
+      })
+      expect(getRecovered.status).toBe(200)
+      const healthAfterFin = (await (await fetch(`http://127.0.0.1:${gwPort}/health`)).json()) as {
+        totalFailovers: number
+      }
+      expect(healthAfterFin.totalFailovers).toBe(healthBeforeFin.totalFailovers)
+
+      // 3. Control Plane GET FIN-in-flight MUST recover with 200 (not 503!)
+      expect((await fetch(`http://127.0.0.1:${gwPort}/api/ops/probe`)).status).toBe(200)
+      for (const s of cpSockets) s.end()
+      const cpRecovered = await fetch(`http://127.0.0.1:${gwPort}/api/ops/probe`)
+      expect(cpRecovered.status).toBe(200)
+
+      // 4. Non-idempotent POST after an idle upstream socket receives FIN evicts the closed socket cleanly
+      //    and dials a fresh socket (200) without violating RFC 9112 post-connect replay prohibition!
+      for (const s of workerSockets) s.end()
+      await new Promise((r) => setTimeout(r, 30))
+      const postFresh = await fetch(`http://127.0.0.1:${gwPort}/api/session/prompt`, {
+        method: 'POST',
+        headers: {
+          cookie: `dsh_session=${encodeURIComponent(adminToken)}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ test: 'post-after-idle-fin' }),
+      })
+      expect(postFresh.status).toBe(200)
 
       // Probe 9A (P1-4 C5 Regression): IP A exhausts per-IP quota (200, 200, 429),
       // while innocent IP B MUST STILL get 200! Also verify /register is covered.
@@ -711,6 +767,7 @@ describe('Block 1 Data-Plane Dynamic Controls & Round-1 C5 Regressions', () => {
       await bus.removeNode(gwNodeId)
       await bus.close()
       await new Promise<void>((resolve) => stubWorker.close(() => resolve()))
+      await new Promise<void>((resolve) => stubCp.close(() => resolve()))
     }
   })
 

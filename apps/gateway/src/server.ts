@@ -98,6 +98,7 @@ export interface GatewayServerOptions {
   overloadElP99Ms?: number
   overloadMemPct?: number
   overloadCpuPct?: number
+  upstreamIdleTimeoutMs?: number
 }
 
 const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
@@ -156,9 +157,11 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
   const pool = createPgPool({ connectionString: opts.databaseUrl, max: 16 })
   const store = new DshServerStore(pool, process.env.DSH_USERS_ROOT ?? '/var/lib/dsh-server/users')
   const bus = new RedisClusterBus(opts.redisUrl)
+  const upstreamIdleTimeoutMs = Math.floor(parseFiniteBound(opts.upstreamIdleTimeoutMs, 25_000, 100))
   const upstreamAgent = new http.Agent({
     keepAlive: true,
-    keepAliveMsecs: 30_000,
+    keepAliveMsecs: 15_000,
+    timeout: upstreamIdleTimeoutMs,
     maxSockets: 512,
     maxFreeSockets: 64,
     scheduling: 'lifo',
@@ -331,6 +334,7 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
     ok: boolean
     retryable?: boolean
     preConnectError?: boolean
+    staleReusedSocket?: boolean
     statusCode?: number
     payloadTooLarge?: boolean
   }
@@ -371,6 +375,7 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
       let settled = false
       let socketConnected = false
       let overflowed = false
+      let responseStarted = false
       const finish = (result: ProxyAttemptResult) => {
         if (settled) return
         settled = true
@@ -388,6 +393,7 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
           timeout: 120_000,
         },
         (proxyRes) => {
+          responseStarted = true
           const status = proxyRes.statusCode ?? 502
           // ONLY idempotent methods may transparently retry on upstream 502/503; mutating requests NEVER replay!
           if (isIdempotent && (status === 502 || status === 503)) {
@@ -429,8 +435,23 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
         }
         const code = (err as NodeJS.ErrnoException).code ?? ''
         const preConnectError = !socketConnected && PRE_CONNECT_ERROR_CODES.has(code)
-        logWarn('gateway', `Upstream HTTP proxy error (${targetBase}${parsedReq.url.pathname}, preConnect=${preConnectError})`, err)
-        finish({ ok: false, retryable: isIdempotent || preConnectError, preConnectError })
+        // RFC 9112 / Keep-Alive FIN-in-flight race: a reused pooled socket closed by upstream idle timeout
+        // before processing the request produces ECONNRESET/EPIPE with zero response bytes received.
+        const staleReusedSocket =
+          Boolean(proxyReq.reusedSocket) &&
+          !responseStarted &&
+          (code === 'ECONNRESET' || code === 'EPIPE' || code === 'ERR_SOCKET_CLOSED')
+        logWarn(
+          'gateway',
+          `Upstream HTTP proxy error (${targetBase}${parsedReq.url.pathname}, preConnect=${preConnectError}, staleReused=${staleReusedSocket})`,
+          err,
+        )
+        finish({
+          ok: false,
+          retryable: isIdempotent || preConnectError,
+          preConnectError,
+          staleReusedSocket,
+        })
       })
 
       if (bodyBuf !== null) {
@@ -636,7 +657,7 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
         // Optional direct pass-through to Control Plane if `/ops` or `/api/ops` hits Gateway
         if (opts.controlPlaneUrl && (pathname === '/ops' || pathname.startsWith('/ops/') || pathname.startsWith('/api/ops/'))) {
           const bodyBuf = await prepareRequestBody(req, isIdempotent)
-          const r = await proxyHttpOnce(
+          let r = await proxyHttpOnce(
             req,
             res,
             opts.controlPlaneUrl,
@@ -645,6 +666,17 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
             { 'x-dsh-gateway-node': opts.nodeId },
             isIdempotent,
           )
+          if (!r.ok && isIdempotent && r.staleReusedSocket && bodyBuf !== null && !res.headersSent) {
+            r = await proxyHttpOnce(
+              req,
+              res,
+              opts.controlPlaneUrl,
+              {},
+              bodyBuf,
+              { 'x-dsh-gateway-node': opts.nodeId },
+              isIdempotent,
+            )
+          }
           if (!r.ok && !r.payloadTooLarge && !res.headersSent) {
             sendJson(res, 503, { error: 'Control Plane unavailable' })
           }
@@ -744,6 +776,27 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
           },
           isIdempotent,
         )
+
+        // Same-node stale Keep-Alive FIN-in-flight recovery (P1-1):
+        // - Idempotent (GET/HEAD/OPTIONS): retry ONCE on the same healthy Worker with a fresh socket
+        //   before triggering sticky failover.
+        // - Non-idempotent (POST/PUT/PATCH/DELETE): NEVER replay after writing bytes on a connected socket
+        //   (RFC 9112; upstream idle FIN races are prevented by upstreamAgent 25s eviction << Worker 65s keepAliveTimeout).
+        if (!attempt.ok && isIdempotent && attempt.staleReusedSocket && bodyBuf !== null && !res.headersSent) {
+          attempt = await proxyHttpOnce(
+            req,
+            res,
+            target.endpointUrl,
+            extraHeaders,
+            bodyBuf,
+            {
+              'x-dsh-gateway-node': opts.nodeId,
+              'x-dsh-routed-worker': target.nodeId,
+              ...(target.failoverFrom ? { 'x-dsh-failover-from': target.failoverFrom } : {}),
+            },
+            isIdempotent,
+          )
+        }
 
         // Safe failover retry:
         // - Idempotent (GET/HEAD/OPTIONS): retry once on network error or upstream 502/503
@@ -920,8 +973,9 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
     }),
   })
 
-  server.keepAliveTimeout = 65_000
-  server.headersTimeout = 66_000
+  // Keep-Alive timeout strictly exceeds Caddy 2 default upstream keepalive (120s) to prevent edge FIN-in-flight races
+  server.keepAliveTimeout = 130_000
+  server.headersTimeout = 131_000
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)

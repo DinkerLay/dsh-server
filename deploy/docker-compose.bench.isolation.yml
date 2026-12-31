@@ -1,0 +1,9 @@
+# Hard cgroup v2 Isolation Companion for `deploy/docker-compose.bench.yml` (P1-2 / ISO-1 / ISO-2)
+#
+# Pins `mock-llm` strictly inside `dsh-elastic.slice` and `${DSH_ELASTIC_CPUS:-1-3,5-7}` so 500-stream
+# mock SSE generation NEVER intrudes on Physical Core 0 (`dsh-protected.slice`) or unbudgeted OS RAM.
+
+services:
+  mock-llm:
+    cgroup_parent: dsh-elastic.slice
+    cpuset: "${DSH_ELASTIC_CPUS:-1-3,5-7}"

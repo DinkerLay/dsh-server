@@ -2,15 +2,15 @@
 #
 # Canonical single-source deployment manifest (9-container HA baseline on 8C16G +
 # elastic worker-3..worker-5 managed dynamically by Control Plane via Docker socket):
-#   1. postgres       — PostgreSQL 16 primary store (cpu_shares: 2048 protected base)
-#   2. redis          — Redis 7 dynamic sticky router, heartbeats, sandbox registry & control Pub/Sub bus (cpu_shares: 2048)
-#   3. sandbox-1      — HA Allowlist-bwrap Sandbox Runner 1 (mem_limit: 6g, dynamic 3~12 slots)
-#   4. sandbox-2      — HA Allowlist-bwrap Sandbox Runner 2 (mem_limit: 6g, dynamic 3~12 slots, zero-downtime failover)
-#   5. worker-1       — Protected Base Shared Worker 1 (Per-User Cordis + ScopedWebServer, zero bwrap privs, mem_limit: 2g)
-#   6. worker-2       — Protected Base Shared Worker 2 (live sticky routing + failover target, mem_limit: 2g)
-#   7. gateway        — Stateless Layer-1 Auth, Sticky Router & Overload Shedding Gateway (cpu_shares: 2048)
-#   8. control-plane  — DSH-independent Ops Console (/ops), Bidirectional Resource Coordinator & Prometheus /metrics (cpu_shares: 2048)
-#   9. caddy          — TLS edge reverse proxy routing /ops -> control-plane and /* -> gateway (cpu_shares: 2048)
+#   1. postgres       — PostgreSQL 16 primary store (mem: 2g, cpus: 1.2, oom: -800, max_connections: 400)
+#   2. redis          — Redis 7 dynamic sticky router, heartbeats, sandbox registry & Pub/Sub bus (mem: 512m, oom: -800)
+#   3. sandbox-1      — HA Allowlist-bwrap Sandbox Runner 1 (mem: 4g, init: true, pids: 512, oom: +500, dynamic 3~12 slots)
+#   4. sandbox-2      — HA Allowlist-bwrap Sandbox Runner 2 (mem: 4g, init: true, pids: 512, oom: +500, zero-downtime failover)
+#   5. worker-1       — HA Elastic Shared Worker 1 (Per-User Cordis + ScopedWebServer, zero bwrap privs, mem: 1843m, PG_POOL_MAX=12)
+#   6. worker-2       — HA Elastic Shared Worker 2 (live sticky routing + failover target, mem: 1843m, PG_POOL_MAX=12)
+#   7. gateway        — Stateless Layer-1 Auth, Sticky Router & Overload Shedding Gateway (mem: 1g, cpu_shares: 2560, oom: -800, nofile: 65535)
+#   8. control-plane  — DSH-independent Ops Console (/ops), Bidirectional Resource Coordinator & /metrics (mem: 640m, oom: -700, nofile: 65535)
+#   9. caddy          — TLS edge reverse proxy routing /ops -> control-plane and /* -> gateway (mem: 384m, oom: -800, nofile: 65535)
 
 x-dsh-common-env: &dsh-common-env
   NODE_ENV: production
