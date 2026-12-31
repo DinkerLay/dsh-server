@@ -829,10 +829,15 @@ export class UserHostManager {
     return inst
   }
 
-  async evict(userId: string, clearRedisRoute = true, onlyIfIdle = false): Promise<boolean> {
+  async evict(
+    userId: string,
+    clearRedisRoute = true,
+    onlyIfIdle = false,
+    requireZeroWs = false,
+  ): Promise<boolean> {
     const inst = this.hosts.get(userId)
     if (onlyIfIdle) {
-      if (!inst || inst.activeTurns > 0) return false
+      if (!inst || inst.activeTurns > 0 || (requireZeroWs && inst.getWsCount() > 0)) return false
     }
     // Synchronously detach from live map BEFORE any await so no concurrent turn can attach
     // and so `inst.dispose()` flushes/releases PG owner_fence BEFORE deleting the Redis route (fixes P0-4 TOCTOU).
@@ -853,7 +858,7 @@ export class UserHostManager {
     let evicted = 0
     for (const [uid, inst] of [...this.hosts.entries()]) {
       if (inst.getWsCount() === 0 && inst.activeTurns === 0 && now - inst.lastActivityAt >= this.idleTtlMs) {
-        const ok = await this.evict(uid, true, true)
+        const ok = await this.evict(uid, true, true, true)
         if (ok) evicted++
       }
     }
@@ -861,11 +866,12 @@ export class UserHostManager {
   }
 
   /**
-   * Soft Rebalance Idle Users (INV-1):
-   * Evicts up to `maxUsers` loaded UserHosts that currently have `activeTurns === 0`,
-   * preferring truly idle (`wsCount === 0`) and oldest-activity users first so active
-   * streaming turns are NEVER interrupted. Disposes & releases PG fences BEFORE clearing
-   * Redis sticky routes so subsequent requests land cleanly on newly scaled / least-loaded Workers.
+   * Soft Rebalance Idle Users (INV-1 + L-5):
+   * Evicts up to `maxUsers` loaded UserHosts that are strictly offline & idle
+   * (`activeTurns === 0 && wsCount === 0`), oldest-activity first, so neither active
+   * streaming turns nor connected WebSocket tabs (e.g., mid `session/create -> session/prompt`)
+   * are EVER disrupted during horizontal Worker scale-out. Disposes & releases PG fences
+   * BEFORE clearing Redis sticky routes so subsequent visits land cleanly on least-loaded Workers.
    */
   async softRebalanceIdle(maxUsers: number, reason = 'soft_rebalance_idle'): Promise<string[]> {
     if (!Number.isFinite(maxUsers) || maxUsers <= 0) return []
@@ -873,17 +879,13 @@ export class UserHostManager {
     if (cap <= 0) return []
 
     const candidates = [...this.hosts.values()]
-      .filter((h) => h.activeTurns === 0)
-      .sort((a, b) => {
-        const wsDiff = a.getWsCount() - b.getWsCount()
-        if (wsDiff !== 0) return wsDiff
-        return a.lastActivityAt - b.lastActivityAt
-      })
+      .filter((h) => h.activeTurns === 0 && h.getWsCount() === 0)
+      .sort((a, b) => a.lastActivityAt - b.lastActivityAt)
 
     const evicted: string[] = []
     for (const host of candidates) {
       if (evicted.length >= cap) break
-      const ok = await this.evict(host.userId, true, true)
+      const ok = await this.evict(host.userId, true, true, true)
       if (ok) evicted.push(host.userId)
     }
     if (evicted.length > 0) {

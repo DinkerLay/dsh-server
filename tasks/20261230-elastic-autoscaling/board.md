@@ -35,11 +35,12 @@
 | 编号 | 问题描述 | 当前状态 | 去向 |
 | :--- | :--- | :--- | :--- |
 | L-3 | 1,819 道依赖重型 Python 科学计算库（pandas/scipy/torch）、Go/Java/Rust 编译或 SWE-bench 独立容器的官方题无法在当前轻沙箱原生通过 | 已完整归类索引至 `benchmarks/datasets/heavy-sandbox-index.json.gz` | 后续建设独立重型沙箱节点池时直接启用 |
-| L-5 | 500 并发极限压测中，`soft_rebalance_idle` 在新 Worker 上线瞬间迁移了刚 `session/create` 尚未 `session/prompt`（`activeTurns === 0` 但 `wsCount > 0`）的少数用户，引发 43/500 中约半数 `permissionPresets/set: no live session` | 已精确归因（0 崩溃 / 0 OOM） | v2.1 优化：`softRebalanceIdle` 严格仅迁 `wsCount === 0 && activeTurns === 0` 的离线预热用户 |
 
 ---
 
 ## 5. 完成
+
+- **L-5 & 压测日配额自动解除恢复**：已收紧 [`softRebalanceIdle`](../../apps/worker/src/user-host-manager.ts) 仅迁 `wsCount === 0 && activeTurns === 0` 离线预热用户（不打断在线 WS 与 `session/create → prompt` 窗口），并在 `tests/elastic-dataplane.test.ts` 新增回归验证；同步升级 `benchmarks/cluster-e2e-load.ts` 在压测期间自动临时解除并退出恢复 `dailyRequestLimit` / `dailyTokenLimit`。
 
 - **Block 0（跨层契约 `Contract-Change:`）**：完成 Redis 控制平面新事件与心跳指标契约，`tests/elastic-contracts.test.ts` 双跑（改前红 → 改后绿）留档（`history/log/block-0-double-run.log`）。
 - **Block 1（数据面动态执行器）**：Sandbox Runner 并发槽位热更新 + 滑窗 `queueWaitP95Ms` + 512 KiB `maxHeaderSize`；Worker `maxConcurrentBoots` 信号量交接 + TOCTOU 安全 `softRebalanceIdle` + 非破坏性 `drainAll`；Gateway 单 IP/全局登录 429 + 过载 503 卸压 + 管理端豁免；Bench 模式三层 INV-6 隔离（`L-1` 已闭环），`tests/elastic-dataplane.test.ts` 通过。

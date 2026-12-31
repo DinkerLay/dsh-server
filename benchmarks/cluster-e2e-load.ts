@@ -650,6 +650,7 @@ async function main() {
       maxActiveSessions?: number
       maxTotalActiveAgents?: number
       maxSubagentsPerTree?: number
+      dailyRequestLimit?: number
       dailyTokenLimit?: number
     }
   }
@@ -657,7 +658,20 @@ async function main() {
   const byName = new Map(allUsersResp.users.map((u) => [u.username, u]))
   const testUsers: Array<{ id: string; username: string; password: string; ephemeral: boolean }> = []
   const ephemeralUserIds: string[] = []
-  const originalQuotas = new Map<string, { maxActiveSessions: number; maxTotalActiveAgents: number }>()
+  const originalQuotas = new Map<
+    string,
+    {
+      maxActiveSessions: number
+      maxTotalActiveAgents: number
+      dailyRequestLimit: number
+      dailyTokenLimit: number
+    }
+  >()
+
+  const requiredActiveSessions = Math.max(3, args.sessionsPerUser + 1)
+  const requiredTotalAgents = Math.max(6, args.sessionsPerUser * 2 + 2)
+  const requiredDailyRequests = 100_000
+  const requiredDailyTokens = 500_000_000
 
   for (let i = 0; i < args.users; i++) {
     const uname = `${args.userPrefix}${i}`
@@ -666,8 +680,20 @@ async function main() {
       testUsers.push({ id: found.id, username: found.username, password: args.userPass, ephemeral: false })
       const origActive = found.quota?.maxActiveSessions ?? 2
       const origTotal = found.quota?.maxTotalActiveAgents ?? 4
-      if (origActive < args.sessionsPerUser || origTotal < args.sessionsPerUser + 2) {
-        originalQuotas.set(found.id, { maxActiveSessions: origActive, maxTotalActiveAgents: origTotal })
+      const origDailyReq = found.quota?.dailyRequestLimit ?? 500
+      const origDailyTok = found.quota?.dailyTokenLimit ?? 2_000_000
+      if (
+        origActive < requiredActiveSessions ||
+        origTotal < requiredTotalAgents ||
+        origDailyReq < requiredDailyRequests ||
+        origDailyTok < requiredDailyTokens
+      ) {
+        originalQuotas.set(found.id, {
+          maxActiveSessions: origActive,
+          maxTotalActiveAgents: origTotal,
+          dailyRequestLimit: origDailyReq,
+          dailyTokenLimit: origDailyTok,
+        })
       }
     } else {
       const eName = `sim_u_${Date.now().toString(36).slice(-4)}_${i}`
@@ -682,27 +708,32 @@ async function main() {
       })
       ephemeralUserIds.push(created.user.id)
       testUsers.push({ id: created.user.id, username: eName, password: args.userPass, ephemeral: true })
-      originalQuotas.set(created.user.id, { maxActiveSessions: 2, maxTotalActiveAgents: 4 })
+      originalQuotas.set(created.user.id, {
+        maxActiveSessions: 2,
+        maxTotalActiveAgents: 4,
+        dailyRequestLimit: 500,
+        dailyTokenLimit: 2_000_000,
+      })
     }
   }
 
-  // Temporarily raise per-user concurrency quota when testing >=3 concurrent sessions/user
-  const requiredActiveSessions = Math.max(3, args.sessionsPerUser + 1)
-  const requiredTotalAgents = Math.max(6, args.sessionsPerUser * 2 + 2)
+  // Temporarily lift per-user concurrency & daily billing caps during benchmark runs (restored verbatim in finally)
   if (originalQuotas.size > 0) {
-    for (const [uid] of originalQuotas) {
+    for (const [uid, orig] of originalQuotas) {
       await opsApi(args.opsUrl, adminToken, `users/${encodeURIComponent(uid)}`, {
         method: 'PATCH',
         body: JSON.stringify({
           quota: {
-            maxActiveSessions: requiredActiveSessions,
-            maxTotalActiveAgents: requiredTotalAgents,
+            maxActiveSessions: Math.max(orig.maxActiveSessions, requiredActiveSessions),
+            maxTotalActiveAgents: Math.max(orig.maxTotalActiveAgents, requiredTotalAgents),
+            dailyRequestLimit: Math.max(orig.dailyRequestLimit, requiredDailyRequests),
+            dailyTokenLimit: Math.max(orig.dailyTokenLimit, requiredDailyTokens),
           },
         }),
       })
     }
     console.log(
-      `[setup] Temporarily raised maxActiveSessions=${requiredActiveSessions}, maxTotalActiveAgents=${requiredTotalAgents} for ${originalQuotas.size} users (will restore on cleanup)`,
+      `[setup] Temporarily lifted concurrency (S=${requiredActiveSessions}, A=${requiredTotalAgents}) & daily budget (req=${requiredDailyRequests}, tok=${requiredDailyTokens}) for ${originalQuotas.size} users (will restore on cleanup)`,
     )
   }
 

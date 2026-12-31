@@ -443,17 +443,22 @@ describe('Block 1 Data-Plane Dynamic Controls & Round-1 C5 Regressions', () => {
       expect(await mgr.softRebalanceIdle(0, 'zero_probe')).toEqual([])
       expect(mgr.getStats().activeUsers).toBe(3)
 
-      // P0-4 Probe 2A (TOCTOU): even if deleteUserRoute tries to activate a turn, dispose MUST already have run synchronously with turnsAtDispose===0
+      // P0-4 Probe 2A (TOCTOU) + L-5 C5 Regression:
+      // - u-idle-old (wsCount=0, activeTurns=0) IS evicted and disposed synchronously with turnsAtDispose===0
+      // - u-idle-ws (wsCount=1, activeTurns=0, e.g. mid session/create -> session/prompt) MUST NOT be evicted!
+      // - u-active (activeTurns=2) MUST NOT be evicted!
       deleteRouteHook = (uid) => {
         turnControllers.get(uid)?.setTurns(1)
       }
       const evicted = await mgr.softRebalanceIdle(3, 'scale_out_rebalance')
       deleteRouteHook = null
 
-      expect(evicted).toEqual(['u-idle-old', 'u-idle-ws'])
-      expect(disposedEvents.map((e) => e.userId)).toEqual(['u-idle-old', 'u-idle-ws'])
+      expect(evicted).toEqual(['u-idle-old'])
+      expect(disposedEvents.map((e) => e.userId)).toEqual(['u-idle-old'])
       expect(disposedEvents.every((e) => e.turnsAtDispose === 0)).toBe(true)
+      expect(mgr.getIfLoaded('u-idle-ws')).toBeDefined()
       expect(mgr.getIfLoaded('u-active')).toBeDefined()
+      await mgr.evict('u-idle-ws', false)
 
       // Verify internal HTTP routes `/internal/boot-limit` & `/internal/rebalance-idle` including P2-1 400 checks
       const routePort = await freePort()
