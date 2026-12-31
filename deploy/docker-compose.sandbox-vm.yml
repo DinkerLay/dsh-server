@@ -1,0 +1,124 @@
+# Dedicated Heavy Shared Sandbox Compute Node Compose (VM-2: `dsh-sandbox-vm`, 8 vCPU / 16 GiB RAM)
+#
+# Runs two HA heavy allowlist-bwrap Sandbox Runners (`sandbox-heavy-1` & `sandbox-heavy-2`)
+# connected to VM-1's Redis cluster bus over GCP VPC internal networking (<0.3ms RTT), sharing
+# user workspaces over VPC-internal NFSv4 (`/var/lib/dsh-server`).
+#
+# Security & Zero-Overcommit Memory Budget (8C 16G VM-2):
+#   - OS + NFS Page Cache reserve : ~4.0 GiB
+#   - sandbox-heavy-1             : 6.0 GiB hard cap, init=true, pids=512, oom=+500, dynamic 4~12 slots
+#   - sandbox-heavy-2             : 6.0 GiB hard cap, init=true, pids=512, oom=+500, dynamic 4~12 slots
+#   - Every published port binds STRICTLY to `${DSH_SANDBOX_VPC_IP}` (VPC internal IP, ZERO public bind!),
+#     paired with `DOCKER-USER` iptables restricting TCP 4100-4110 & 4900 strictly to `${DSH_APP_VPC_IP}/32`.
+#   - Optional `bench` profile runs `mock-llm` (200 tok/s) on VM-2 so benchmarking puts ZERO CPU/RAM
+#     load on VM-1's Gateway/Worker cores!
+#
+# Production Usage on VM-2:
+#   docker compose -p dsh-sandbox -f deploy/docker-compose.sandbox-vm.yml --env-file /opt/dsh-server/.env.sandbox up -d
+#
+# Benchmark Usage on VM-2 (adds VPC-internal mock-llm at http://${DSH_SANDBOX_VPC_IP}:4900):
+#   docker compose -p dsh-sandbox -f deploy/docker-compose.sandbox-vm.yml --profile bench --env-file /opt/dsh-server/.env.sandbox up -d
+
+x-sandbox-heavy-common: &sandbox-heavy-common
+  image: dsh-sandbox-heavy:v2
+  restart: unless-stopped
+  init: true
+  command: ["node", "apps/sandbox-runner/dist/server.js"]
+  cpu_shares: 1024
+  mem_limit: 6g
+  oom_score_adj: 500
+  pids_limit: 512
+  security_opt:
+    - apparmor=unconfined
+    - seccomp=unconfined
+    - systempaths=unconfined
+  cap_add:
+    - SYS_ADMIN
+    - NET_ADMIN
+  ulimits:
+    nofile:
+      soft: 65535
+      hard: 65535
+  volumes:
+    - /var/lib/dsh-server:/var/lib/dsh-server
+
+services:
+  sandbox-heavy-1:
+    <<: *sandbox-heavy-common
+    ports:
+      - "${DSH_SANDBOX_VPC_IP:?Set DSH_SANDBOX_VPC_IP in .env.sandbox}:4101:4101"
+    environment:
+      NODE_ENV: production
+      REDIS_URL: redis://${DSH_APP_VPC_IP:?Set DSH_APP_VPC_IP in .env.sandbox}:6379
+      DSH_INTERNAL_SECRET: ${DSH_INTERNAL_SECRET:?Set DSH_INTERNAL_SECRET in .env.sandbox}
+      DSH_HOME: /var/lib/dsh-server
+      DSH_USERS_ROOT: /var/lib/dsh-server/users
+      DSH_NODE_ID: sandbox-heavy-1
+      SANDBOX_RUNNER_HOST: 0.0.0.0
+      SANDBOX_RUNNER_PORT: 4101
+      DSH_NODE_ENDPOINT_URL: http://${DSH_SANDBOX_VPC_IP}:4101
+      DSH_SANDBOX_ALLOW_NETWORK: ${DSH_SANDBOX_ALLOW_NETWORK:-false}
+      DSH_SANDBOX_MAX_CONCURRENT_EXEC: ${DSH_SANDBOX_MAX_CONCURRENT_EXEC:-12}
+      DSH_SANDBOX_MAX_CONCURRENT_PER_USER: ${DSH_SANDBOX_MAX_CONCURRENT_PER_USER:-6}
+      NODE_OPTIONS: "--max-old-space-size=512"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4101/health >/dev/null"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+
+  sandbox-heavy-2:
+    <<: *sandbox-heavy-common
+    ports:
+      - "${DSH_SANDBOX_VPC_IP:?Set DSH_SANDBOX_VPC_IP in .env.sandbox}:4102:4102"
+    environment:
+      NODE_ENV: production
+      REDIS_URL: redis://${DSH_APP_VPC_IP:?Set DSH_APP_VPC_IP in .env.sandbox}:6379
+      DSH_INTERNAL_SECRET: ${DSH_INTERNAL_SECRET:?Set DSH_INTERNAL_SECRET in .env.sandbox}
+      DSH_HOME: /var/lib/dsh-server
+      DSH_USERS_ROOT: /var/lib/dsh-server/users
+      DSH_NODE_ID: sandbox-heavy-2
+      SANDBOX_RUNNER_HOST: 0.0.0.0
+      SANDBOX_RUNNER_PORT: 4102
+      DSH_NODE_ENDPOINT_URL: http://${DSH_SANDBOX_VPC_IP}:4102
+      DSH_SANDBOX_ALLOW_NETWORK: ${DSH_SANDBOX_ALLOW_NETWORK:-false}
+      DSH_SANDBOX_MAX_CONCURRENT_EXEC: ${DSH_SANDBOX_MAX_CONCURRENT_EXEC:-12}
+      DSH_SANDBOX_MAX_CONCURRENT_PER_USER: ${DSH_SANDBOX_MAX_CONCURRENT_PER_USER:-6}
+      NODE_OPTIONS: "--max-old-space-size=512"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4102/health >/dev/null"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+
+  # Offloaded 200 tok/s Mock LLM Server (ONLY started with `--profile bench`, zero load on VM-1!)
+  mock-llm:
+    profiles: ["bench"]
+    image: dsh-sandbox-heavy:v2
+    restart: unless-stopped
+    command: ["./node_modules/.bin/tsx", "benchmarks/mock-llm-server.ts"]
+    cpu_shares: 1024
+    mem_limit: 768m
+    oom_score_adj: 300
+    pids_limit: 256
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    ports:
+      - "${DSH_SANDBOX_VPC_IP:?Set DSH_SANDBOX_VPC_IP in .env.sandbox}:4900:4900"
+    environment:
+      NODE_ENV: production
+      MOCK_LLM_HOST: 0.0.0.0
+      MOCK_LLM_PORT: 4900
+      MOCK_LLM_MODEL: tbench-replay-v1
+      MOCK_LLM_TTFT_MS: ${MOCK_LLM_TTFT_MS:-320}
+      MOCK_LLM_TOK_PER_SEC: ${MOCK_LLM_TOK_PER_SEC:-200}
+      NODE_OPTIONS: "--max-old-space-size=512"
+    volumes:
+      - ../benchmarks:/app/benchmarks:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4900/health >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 10

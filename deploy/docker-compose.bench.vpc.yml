@@ -1,0 +1,39 @@
+# Opt-In Dual-VM VPC Benchmark Overlay for VM-1 (`dsh-server-vm`)
+#
+# Points Workers (`worker-1`, `worker-2`, and autoscaled `worker-3..5`) to the offloaded
+# 200 tok/s Mock LLM running on VM-2 (`http://${DSH_SANDBOX_VPC_IP}:4900/v1`), putting
+# ZERO Mock LLM or benchmark-driver CPU/RAM overhead on VM-1's Gateway/Worker cores.
+#
+# Usage on VM-1 (with VM-2 running `docker-compose.sandbox-vm.yml --profile bench`):
+#   docker compose -p deploy \
+#     -f deploy/docker-compose.yml \
+#     -f deploy/docker-compose.isolation.yml \
+#     -f deploy/docker-compose.app-only.yml \
+#     -f deploy/docker-compose.bench.vpc.yml \
+#     --profile tls --env-file /opt/dsh-server/.env up -d --remove-orphans
+
+services:
+  gateway:
+    environment:
+      DSH_GLOBAL_MAX_WS_CONNECTIONS: ${DSH_BENCH_MAX_WS:-1500}
+      DSH_MAX_WS_PER_USER: ${DSH_BENCH_MAX_WS_PER_USER:-20}
+      DSH_GATEWAY_LOGIN_BURST_PER_5S: ${DSH_BENCH_LOGIN_BURST_PER_IP:-200}
+      DSH_GATEWAY_LOGIN_GLOBAL_BURST_PER_5S: ${DSH_BENCH_LOGIN_BURST_GLOBAL:-300}
+
+  worker-1:
+    environment:
+      DSH_MOCK_LLM_URL: http://${DSH_SANDBOX_VPC_IP:?Set DSH_SANDBOX_VPC_IP in .env}:4900/v1
+      DSH_MOCK_LLM_MODEL: ${DSH_MOCK_LLM_MODEL:-tbench-replay-v1}
+      DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS: "true"
+      DSH_GLOBAL_MAX_ACTIVE_AGENTS: ${DSH_BENCH_MAX_AGENTS:-500}
+      DSH_GLOBAL_MAX_WS_CONNECTIONS: ${DSH_BENCH_MAX_WS:-1500}
+      DSH_MAX_WS_PER_USER: ${DSH_BENCH_MAX_WS_PER_USER:-20}
+
+  worker-2:
+    environment:
+      DSH_MOCK_LLM_URL: http://${DSH_SANDBOX_VPC_IP:?Set DSH_SANDBOX_VPC_IP in .env}:4900/v1
+      DSH_MOCK_LLM_MODEL: ${DSH_MOCK_LLM_MODEL:-tbench-replay-v1}
+      DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS: "true"
+      DSH_GLOBAL_MAX_ACTIVE_AGENTS: ${DSH_BENCH_MAX_AGENTS:-500}
+      DSH_GLOBAL_MAX_WS_CONNECTIONS: ${DSH_BENCH_MAX_WS:-1500}
+      DSH_MAX_WS_PER_USER: ${DSH_BENCH_MAX_WS_PER_USER:-20}

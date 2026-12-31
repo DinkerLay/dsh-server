@@ -1,0 +1,47 @@
+# App-Only Split-VM Overlay for VM-1 (`dsh-server-vm`, Gateway + Control Plane + PG + Redis + Pure Workers)
+#
+# Removes local `sandbox-1` & `sandbox-2` containers so 100% of VM-1's elastic slice CPU/RAM
+# (`dsh-elastic.slice`, 6 vCPU / 9.5 GiB) is dedicated exclusively to Workers (`worker-1..5`),
+# while remote heavy Sandbox nodes on VM-2 (`dsh-sandbox-vm`) register over VPC internal Redis.
+#
+# Security:
+#   - Binds Redis strictly to `${DSH_VPC_INTERNAL_IP}` (NEVER 0.0.0.0!), paired with host
+#     `DOCKER-USER` iptables allowing TCP 6379 strictly from VM-2's `/32` VPC IP.
+#   - User workspaces (`/var/lib/docker/volumes/deploy_dsh_data/_data`) are exported via
+#     VPC-internal NFSv4 strictly to VM-2's `/32` VPC IP.
+#
+# Usage (VM-1 production with hard cgroup v2 isolation + remote VPC sandbox pool):
+#   docker compose -p deploy \
+#     -f deploy/docker-compose.yml \
+#     -f deploy/docker-compose.isolation.yml \
+#     -f deploy/docker-compose.app-only.yml \
+#     --profile tls --env-file /opt/dsh-server/.env up -d --remove-orphans
+
+services:
+  redis:
+    ports:
+      - "${DSH_VPC_INTERNAL_IP:-127.0.0.1}:6379:6379"
+
+  # Move local sandboxes behind an inactive opt-in profile so `--remove-orphans` removes them cleanly
+  sandbox-1:
+    profiles: ["local-sandbox"]
+
+  sandbox-2:
+    profiles: ["local-sandbox"]
+
+  # Workers discover remote VPC sandboxes dynamically from Redis — no local sandbox-1 dependency
+  worker-1:
+    depends_on: !reset
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker-2:
+    depends_on: !reset
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      worker-1:
+        condition: service_healthy

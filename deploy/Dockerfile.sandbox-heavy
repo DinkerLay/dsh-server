@@ -1,0 +1,63 @@
+# Dedicated Heavy Shared Sandbox Image for VPC Compute Node (VM-2: dsh-sandbox-vm)
+#
+# Extends the standard allowlist-bwrap runtime with full-stack toolchains so
+# multi-tenant realistic workloads run natively inside isolated `bwrap` sandboxes:
+#   - Frontend / Web: Node 24, pnpm, TypeScript (`tsc`), `esbuild`, `vite`
+#   - Data Science / Analytics: Python 3, `numpy`, `pandas`, `scipy`, `matplotlib`, `pytest`, `cryptography`, `pyyaml`
+#   - Systems / TerminalBench: `gcc`, `g++`, `cmake`, `make`, `gdb`, `sqlite3`, `jq`, `git`, `ripgrep`, `zip`, `unzip`, `bc`
+#
+# All tools reside under `/usr` and `/usr/local`, which `bwrap-runner.sh` mounts
+# read-only while isolating each user strictly under `/var/lib/dsh-server/users/<uid>/workspace`.
+FROM node:24-bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bc \
+    bubblewrap \
+    ca-certificates \
+    cmake \
+    curl \
+    g++ \
+    gcc \
+    gdb \
+    git \
+    jq \
+    libc6-dev \
+    make \
+    python-is-python3 \
+    python3 \
+    python3-cryptography \
+    python3-matplotlib \
+    python3-numpy \
+    python3-pandas \
+    python3-pip \
+    python3-pytest \
+    python3-scipy \
+    python3-yaml \
+    ripgrep \
+    sqlite3 \
+    unzip \
+    util-linux \
+    zip \
+  && rm -rf /var/lib/apt/lists/*
+
+# Global frontend build/typecheck tools accessible read-only inside bwrap (/usr/local/bin)
+RUN npm install -g pnpm@12.21.0 typescript esbuild vite
+
+WORKDIR /app
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
+COPY apps/ ./apps/
+COPY packages/ ./packages/
+COPY plugins/ ./plugins/
+COPY sql/ ./sql/
+
+RUN chmod +x packages/sandbox/scripts/bwrap-runner.sh && pnpm install --frozen-lockfile && pnpm run build
+
+ENV NODE_ENV=production \
+    DSH_HOME=/var/lib/dsh-server \
+    DSH_USERS_ROOT=/var/lib/dsh-server/users \
+    MPLBACKEND=Agg \
+    NODE_OPTIONS="--max-old-space-size=512"
+
+VOLUME ["/var/lib/dsh-server"]
+
+CMD ["node", "apps/sandbox-runner/dist/server.js"]
