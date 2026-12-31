@@ -3,17 +3,19 @@
 # Extends the standard allowlist-bwrap runtime with full-stack toolchains so
 # multi-tenant realistic workloads run natively inside isolated `bwrap` sandboxes:
 #   - Frontend / Web: Node 24, pnpm, TypeScript (`tsc`), `esbuild`, `vite`
-#   - Data Science / Analytics: Python 3, `numpy`, `pandas`, `scipy`, `matplotlib`, `pytest`, `cryptography`, `pyyaml`
-#   - Systems / TerminalBench: `gcc`, `g++`, `cmake`, `make`, `gdb`, `sqlite3`, `jq`, `git`, `ripgrep`, `zip`, `unzip`, `bc`
+#   - Data Science / Analytics: Python 3, `numpy`, `pandas`, `scipy`, `matplotlib`, `seaborn`, `scikit-learn`, `requests`, `beautifulsoup4`, `pillow`, `pytz`, `faker`, `pytest`, `cryptography`, `pyyaml`
+#   - Systems / TerminalBench / Polyglot: `gcc`, `g++`, `catch2`, `cmake`, `make`, `gdb`, `sqlite3`, `jq`, `git`, `ripgrep`, `zip`, `unzip`, `bc`
 #
 # All tools reside under `/usr` and `/usr/local`, which `bwrap-runner.sh` mounts
 # read-only while isolating each user strictly under `/var/lib/dsh-server/users/<uid>/workspace`.
+# Pure-Python SWE-bench bare git mirrors may optionally be mounted read-only at `/opt/swe-repos`.
 FROM node:24-bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bc \
     bubblewrap \
     ca-certificates \
+    catch2 \
     cmake \
     curl \
     g++ \
@@ -25,20 +27,27 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     make \
     python-is-python3 \
     python3 \
+    python3-bs4 \
     python3-cryptography \
     python3-matplotlib \
     python3-numpy \
     python3-pandas \
+    python3-pil \
     python3-pip \
     python3-pytest \
+    python3-requests \
     python3-scipy \
+    python3-seaborn \
+    python3-sklearn \
+    python3-tz \
     python3-yaml \
     ripgrep \
     sqlite3 \
     unzip \
     util-linux \
     zip \
-  && rm -rf /var/lib/apt/lists/*
+  && rm -rf /var/lib/apt/lists/* \
+  && pip3 install --break-system-packages --no-cache-dir faker
 
 # Global frontend build/typecheck tools accessible read-only inside bwrap (/usr/local/bin)
 RUN npm install -g pnpm@12.21.0 typescript esbuild vite

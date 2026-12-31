@@ -60,8 +60,11 @@ interface CliArgs {
   sessionsPerUser: number
   tasksPerSession: number
   mode: 'fixed' | 'drain-pool'
-  workload: 'catalog' | 'realistic'
+  workload: 'catalog' | 'realistic' | 'mock-llm'
   realisticCategory: 'all' | RealisticCategory
+  mockCategories: string
+  mockDatasets: string
+  mockSampleMode: 'weighted' | 'drain-all'
   turnThinkMs: number
   drainRounds: number
   drainTasks?: number
@@ -95,6 +98,9 @@ function parseArgs(): CliArgs {
     mode: 'fixed',
     workload: 'catalog',
     realisticCategory: 'all',
+    mockCategories: '',
+    mockDatasets: '',
+    mockSampleMode: 'weighted',
     turnThinkMs: 3_500,
     drainRounds: 1,
     drainTasks: undefined,
@@ -134,7 +140,10 @@ function parseArgs(): CliArgs {
     else if (k === '--sessions-per-user') args.sessionsPerUser = Math.max(1, Number(v) || 3)
     else if (k === '--tasks-per-session') args.tasksPerSession = Math.max(1, Number(v) || 1)
     else if (k === '--mode' && (v === 'fixed' || v === 'drain-pool')) args.mode = v
-    else if (k === '--workload' && (v === 'catalog' || v === 'realistic')) args.workload = v
+    else if (k === '--workload' && (v === 'catalog' || v === 'realistic' || v === 'mock-llm')) args.workload = v
+    else if (k === '--mock-categories') args.mockCategories = v.trim()
+    else if (k === '--mock-datasets') args.mockDatasets = v.trim()
+    else if (k === '--mock-sample-mode' && (v === 'weighted' || v === 'drain-all')) args.mockSampleMode = v
     else if (
       k === '--realistic-category' &&
       (v === 'all' ||
@@ -161,7 +170,7 @@ function parseArgs(): CliArgs {
     else if (k === '--exec-filter' && (v === 'all' || v === 'live-exec' || v === 'script-verify')) args.execFilter = v
     else if (k === '--report-out') args.reportOut = v
   }
-  if (args.workload === 'realistic' && !explicitTimeout) {
+  if ((args.workload === 'realistic' || args.workload === 'mock-llm') && !explicitTimeout) {
     args.taskTimeoutMs = 180_000
   }
   return args
@@ -645,6 +654,22 @@ async function runSingleSessionTask(opts: {
  * by human think time (`turnThinkMs`), accumulating real multi-turn context in Worker RAM and
  * PostgreSQL `session_events`, and verifying golden markers on EVERY turn.
  */
+interface MultiTurnWorkloadAdapter {
+  readonly id: string
+  readonly officialId?: string
+  readonly datasetId?: string
+  readonly category: string
+  readonly title: string
+  readonly language: string
+  readonly sourceUrl?: string
+  readonly turns: ReadonlyArray<{
+    readonly turnIndex: number
+    readonly title: string
+    readonly buildPrompt: (runId: string, userTag: string) => string
+    readonly expectedMarker: (runId: string) => string
+  }>
+}
+
 async function runRealisticMultiTurnSession(opts: {
   gatewayUrl: string
   username: string
@@ -652,7 +677,7 @@ async function runRealisticMultiTurnSession(opts: {
   workspaceId: string
   sessionSlot: number
   taskIndex: number
-  workload: RealisticWorkloadDefinition
+  workload: MultiTurnWorkloadAdapter
   mockModel: string
   timeoutMs: number
   turnThinkMs: number
@@ -1084,11 +1109,11 @@ async function runRealisticMultiTurnSession(opts: {
       sessionSlot: opts.sessionSlot,
       taskIndex: opts.taskIndex,
       taskId: opts.workload.id,
-      officialId: opts.workload.id,
+      officialId: opts.workload.officialId ?? opts.workload.id,
       suite: opts.workload.category,
       language: opts.workload.language,
-      verifierType: 'multi-turn-realistic',
-      sourceUrl: 'local://realistic-workloads',
+      verifierType: opts.workload.datasetId ? `mock-llm:${opts.workload.datasetId}` : 'multi-turn-realistic',
+      sourceUrl: opts.workload.sourceUrl ?? 'local://realistic-workloads',
       category: opts.workload.category,
       difficulty: `${turnsTotal}-turn`,
       execMode: 'live-exec',
@@ -1113,11 +1138,11 @@ async function runRealisticMultiTurnSession(opts: {
       sessionSlot: opts.sessionSlot,
       taskIndex: opts.taskIndex,
       taskId: opts.workload.id,
-      officialId: opts.workload.id,
+      officialId: opts.workload.officialId ?? opts.workload.id,
       suite: opts.workload.category,
       language: opts.workload.language,
-      verifierType: 'multi-turn-realistic',
-      sourceUrl: 'local://realistic-workloads',
+      verifierType: opts.workload.datasetId ? `mock-llm:${opts.workload.datasetId}` : 'multi-turn-realistic',
+      sourceUrl: opts.workload.sourceUrl ?? 'local://realistic-workloads',
       category: opts.workload.category,
       difficulty: `${turnsTotal}-turn`,
       execMode: 'live-exec',
@@ -1151,8 +1176,13 @@ async function runRealisticMultiTurnSession(opts: {
 
 interface MockHealth {
   ok?: boolean
+  service?: string
   model?: string
+  profile?: string
   dataset?: string
+  loadedScenariosTotal?: number
+  scenariosByCategory?: Record<string, number>
+  scenariosByDataset?: Record<string, number>
   repoUrl?: string
   commitSha?: string
   totalOfficialTasks?: number
@@ -1177,7 +1207,28 @@ interface MockHealth {
   verifiedPassCount?: number
   verifiedFailCount?: number
   uniqueTasksExecuted?: number
+  uniqueScenariosExecuted?: number
   uniqueSuitesExecuted?: string[]
+  uniqueCategoriesExecuted?: string[]
+}
+
+interface RemoteSampledPlan {
+  id: string
+  officialId: string
+  datasetId: string
+  category: string
+  domain: string
+  title: string
+  language: string
+  difficulty: string
+  sourceUrl: string
+  runId: string
+  turns: Array<{
+    turnIndex: number
+    title: string
+    prompt: string
+    expectedMarker: string
+  }>
 }
 
 async function fetchMockHealth(mockUrl: string): Promise<MockHealth | null> {
@@ -1185,6 +1236,56 @@ async function fetchMockHealth(mockUrl: string): Promise<MockHealth | null> {
   const res = await fetch(healthUrl).catch(() => null)
   if (!res || !res.ok) return null
   return (await res.json().catch(() => null)) as MockHealth | null
+}
+
+async function fetchRemoteMockScenarios(params: {
+  mockUrl: string
+  count: number
+  seed: number
+  mode: 'weighted' | 'drain-all'
+  categories?: string
+  datasets?: string
+}): Promise<MultiTurnWorkloadAdapter[]> {
+  const base = params.mockUrl.replace(/\/v1\/?$/, '')
+  const res = await fetch(`${base}/v1/scenarios/sample`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      count: params.count,
+      seed: params.seed,
+      mode: params.mode,
+      ...(params.categories ? { categories: params.categories } : {}),
+      ...(params.datasets ? { datasets: params.datasets } : {}),
+      userTag: '__USER_TAG__',
+    }),
+  })
+  if (!res.ok) {
+    const errTxt = await res.text().catch(() => '')
+    throw new Error(`POST ${base}/v1/scenarios/sample failed (${res.status}): ${errTxt.slice(0, 240)}`)
+  }
+  const json = (await res.json()) as { items?: RemoteSampledPlan[] }
+  const items = json.items ?? []
+  if (items.length === 0) {
+    throw new Error(`Remote mock-llm returned 0 scenarios from ${base}/v1/scenarios/sample`)
+  }
+  return items.map((plan) => ({
+    id: plan.id,
+    officialId: plan.officialId,
+    datasetId: plan.datasetId,
+    category: plan.category,
+    title: plan.title,
+    language: plan.language,
+    sourceUrl: plan.sourceUrl,
+    turns: plan.turns.map((t) => ({
+      turnIndex: t.turnIndex,
+      title: t.title,
+      buildPrompt: (sessionRunId: string, userTag: string) =>
+        t.prompt
+          .replaceAll(plan.runId, sessionRunId)
+          .replaceAll('__USER_TAG__', userTag),
+      expectedMarker: (sessionRunId: string) => t.expectedMarker.replaceAll(plan.runId, sessionRunId),
+    })),
+  }))
 }
 
 async function main() {
@@ -1218,18 +1319,37 @@ async function main() {
     Object.entries(REALISTIC_BY_CATEGORY).map(([k, v]) => [k, v.length]),
   )
 
+  const mockBefore = await fetchMockHealth(args.mockUrl)
   const targetConcurrentSessions = args.users * args.sessionsPerUser
   const defaultDrainCount =
-    args.workload === 'realistic'
-      ? Math.max(realisticPool.length, targetConcurrentSessions) * args.drainRounds
-      : candidatePool.length * args.drainRounds
+    args.workload === 'mock-llm'
+      ? Math.max(mockBefore?.loadedScenariosTotal ?? 100, targetConcurrentSessions) * args.drainRounds
+      : args.workload === 'realistic'
+        ? Math.max(realisticPool.length, targetConcurrentSessions) * args.drainRounds
+        : candidatePool.length * args.drainRounds
   const totalScheduledTasks =
     args.mode === 'drain-pool'
       ? (args.drainTasks ?? defaultDrainCount)
       : targetConcurrentSessions * args.tasksPerSession
 
+  let remoteMockPlans: MultiTurnWorkloadAdapter[] = []
+  if (args.workload === 'mock-llm') {
+    remoteMockPlans = await fetchRemoteMockScenarios({
+      mockUrl: args.mockUrl,
+      count: totalScheduledTasks,
+      seed: args.seed,
+      mode: args.mockSampleMode,
+      categories: args.mockCategories || undefined,
+      datasets: args.mockDatasets || undefined,
+    })
+  }
+
   console.log('=== DSH Server v2 Realistic Multi-User × Multi-Session Multi-Benchmark Simulator ===')
-  if (args.workload === 'realistic') {
+  if (args.workload === 'mock-llm') {
+    console.log(
+      `Standalone @dinkerlay/mock-llm Remote Catalog: profile=${mockBefore?.profile ?? 'unknown'} | loaded=${mockBefore?.loadedScenariosTotal ?? remoteMockPlans.length} | sampled=${remoteMockPlans.length} (mode=${args.mockSampleMode}, categories=${args.mockCategories || 'all'}, datasets=${args.mockDatasets || 'all'}) | ByCategory=${JSON.stringify(mockBefore?.scenariosByCategory ?? {})}`,
+    )
+  } else if (args.workload === 'realistic') {
     console.log(
       `Realistic Multi-Turn Workload Suite ("真实用户做事"): ${REALISTIC_WORKLOADS.length} multi-turn scenarios across 5 categories | CategoryFilter=--realistic-category=${args.realisticCategory} (Pool=${realisticPool.length}) | Breakdown=${JSON.stringify(realisticCategoryCounts)}`,
     )
@@ -1249,10 +1369,9 @@ async function main() {
     `Pacing: userStagger=${args.userStaggerMs}ms | sessionStagger=${args.sessionStaggerMs}ms | thinkTime=${args.thinkMs}ms | turnThinkTime=${args.turnThinkMs}ms | refillJitter=${args.refillJitterMs}ms | timeout=${args.taskTimeoutMs}ms | max503Retries=${resolvedMax503}`,
   )
 
-  const mockBefore = await fetchMockHealth(args.mockUrl)
   if (mockBefore) {
     console.log(
-      `Mock LLM: ${args.mockUrl} (model=${mockBefore.model}, speed=${mockBefore.configuredTokPerSec} tok/s, ttft=${mockBefore.configuredTtftMs}ms, realisticScenarios=${mockBefore.realisticWorkloadsCount ?? 0})`,
+      `Mock LLM: ${args.mockUrl} (service=${mockBefore.service ?? 'embedded'}, model=${mockBefore.model}, speed=${mockBefore.configuredTokPerSec} tok/s, ttft=${mockBefore.configuredTtftMs}ms, loaded=${mockBefore.loadedScenariosTotal ?? mockBefore.realisticWorkloadsCount ?? 0})`,
     )
   }
 
@@ -1450,10 +1569,10 @@ async function main() {
       )
     }
 
-    // 4. Stratified balanced sampling across selected benchmark suites OR weighted realistic multi-turn scenarios
+    // 4. Stratified balanced sampling across selected benchmark suites OR weighted realistic/mock-llm multi-turn scenarios
     type ScheduledWorkItem =
       | { kind: 'catalog'; traj: TrajectoryDefinition }
-      | { kind: 'realistic'; workload: RealisticWorkloadDefinition }
+      | { kind: 'realistic'; workload: MultiTurnWorkloadAdapter }
 
     const bySuitePool = new Map<string, TrajectoryDefinition[]>()
     for (const traj of candidatePool) {
@@ -1496,7 +1615,12 @@ async function main() {
       return candidatePool[Math.floor(rng() * candidatePool.length)]!
     }
 
+    let remoteFixedCursor = 0
     const drawNextWorkItem = (exclude: Set<string>): ScheduledWorkItem => {
+      if (args.workload === 'mock-llm') {
+        const wl = remoteMockPlans[remoteFixedCursor++ % remoteMockPlans.length]!
+        return { kind: 'realistic', workload: wl }
+      }
       if (args.workload === 'realistic') {
         const wl = sampleRealisticWorkload(rng, args.realisticCategory)
         return { kind: 'realistic', workload: wl }
@@ -1509,7 +1633,12 @@ async function main() {
     // Build either per-user fixed task plans OR one shared queue for continuous refill (`drain-pool`)
     const drainQueue: ScheduledWorkItem[] = []
     if (args.mode === 'drain-pool') {
-      if (args.workload === 'realistic') {
+      if (args.workload === 'mock-llm') {
+        for (const wl of remoteMockPlans) {
+          if (drainQueue.length >= totalScheduledTasks) break
+          drainQueue.push({ kind: 'realistic', workload: wl })
+        }
+      } else if (args.workload === 'realistic') {
         // Ensure all 5 realistic categories are represented first when running `all`, then fill by realistic weights
         if (args.realisticCategory === 'all') {
           const seedCategories: RealisticCategory[] = [
@@ -2047,7 +2176,12 @@ async function main() {
 
   const summary = {
     generatedAt: new Date().toISOString(),
-    dataset: args.workload === 'realistic' ? 'realistic-multiturn-workloads-v1' : 'unified-8-benchmark-suite-v2',
+    dataset:
+      args.workload === 'mock-llm'
+        ? `mock-llm:${mockBefore?.profile ?? 'remote'}`
+        : args.workload === 'realistic'
+          ? 'realistic-multiturn-workloads-v1'
+          : 'unified-8-benchmark-suite-v2',
     catalog: {
       totalOfficialTasks: UNIFIED_MANIFEST.totalOfficialTasks,
       verifiedNativeTasks: TBENCH_TRAJECTORIES.length,
@@ -2055,13 +2189,24 @@ async function main() {
       verifiedBySuite: VERIFIED_SUITE_COUNTS,
       realisticWorkloadsCount: REALISTIC_WORKLOADS.length,
       realisticByCategory: realisticCategoryCounts,
+      remoteMockLoadedTotal: mockBefore?.loadedScenariosTotal ?? 0,
+      remoteMockByCategory: mockBefore?.scenariosByCategory ?? {},
+      remoteMockByDataset: mockBefore?.scenariosByDataset ?? {},
       sources: UNIFIED_MANIFEST.sources,
     },
-    catalogTotalTasks: args.workload === 'realistic' ? REALISTIC_WORKLOADS.length : TBENCH_TRAJECTORIES.length,
+    catalogTotalTasks:
+      args.workload === 'mock-llm'
+        ? (mockBefore?.loadedScenariosTotal ?? remoteMockPlans.length)
+        : args.workload === 'realistic'
+          ? REALISTIC_WORKLOADS.length
+          : TBENCH_TRAJECTORIES.length,
     config: {
       url: args.url,
       workload: args.workload,
       realisticCategory: args.realisticCategory,
+      mockCategories: args.mockCategories || 'all',
+      mockDatasets: args.mockDatasets || 'all',
+      mockSampleMode: args.mockSampleMode,
       mode: args.mode,
       drainRounds: args.drainRounds,
       drainTasks: args.drainTasks,
@@ -2157,15 +2302,20 @@ async function main() {
   console.log(
     `Result [${args.workload}/${args.mode}]: ${summary.outcome.passedTasks}/${summary.outcome.totalTasks} PASSED (${summary.outcome.passRatePct}%) | Turns=${totalTurnsCompleted}/${totalTurnsScheduled} | First-Attempt=${summary.outcome.firstAttemptPassedTasks}/${summary.outcome.totalTasks} (${summary.outcome.firstAttemptPassRatePct}%) | 503Backoffs=${summary.outcome.gateway503Events} (${summary.outcome.tasksRetriedOn503} sessions) | Wall=${summary.outcome.wallTimeSec}s | Concurrency p50/p95/Peak=${summary.outcome.steadyStateConcurrencyP50}/${summary.outcome.steadyStateConcurrencyP95}/${summary.outcome.peakConcurrentSessions} (target=${targetConcurrentSessions})`,
   )
-  if (args.workload === 'realistic') {
+  if (args.workload === 'realistic' || args.workload === 'mock-llm') {
+    const poolMap = args.workload === 'mock-llm' ? (mockBefore?.scenariosByCategory ?? {}) : realisticCategoryCounts
+    const totalPool =
+      args.workload === 'mock-llm'
+        ? (mockBefore?.loadedScenariosTotal ?? remoteMockPlans.length)
+        : REALISTIC_WORKLOADS.length
     console.log(
-      `Realistic Coverage: ${summary.outcome.uniqueTasksSampled}/${REALISTIC_WORKLOADS.length} distinct scenarios across ${summary.outcome.uniqueSuitesCovered}/5 categories`,
+      `Multi-Turn Coverage: ${summary.outcome.uniqueTasksSampled}/${totalPool} distinct scenarios across ${summary.outcome.uniqueSuitesCovered} categories`,
     )
-    console.log('\n| Realistic Category | Pass | Total | Pass Rate | Turns | Pool |')
+    console.log('\n| Category | Pass | Total | Pass Rate | Turns | Pool |')
     console.log('|---|---:|---:|---:|---:|---:|')
     for (const [catName, st] of Object.entries(bySuite).sort(([a], [b]) => a.localeCompare(b))) {
       console.log(
-        `| ${catName} | ${st.passed} | ${st.total} | ${st.passRatePct}% | ${st.turnsPassed}/${st.turnsTotal} | ${realisticCategoryCounts[catName] ?? 0} |`,
+        `| ${catName} | ${st.passed} | ${st.total} | ${st.passRatePct}% | ${st.turnsPassed}/${st.turnsTotal} | ${poolMap[catName] ?? 0} |`,
       )
     }
   } else {

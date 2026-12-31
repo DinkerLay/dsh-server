@@ -199,6 +199,7 @@ run_bwrap() {
   set -- \
     --ro-bind /usr /usr \
     --ro-bind-try /usr/local /usr/local \
+    --ro-bind-try /opt/swe-repos /opt/swe-repos \
     "$@"
 
   # Network isolation unless explicitly enabled

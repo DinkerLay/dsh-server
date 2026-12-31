@@ -44,6 +44,7 @@ x-sandbox-heavy-common: &sandbox-heavy-common
       hard: 65535
   volumes:
     - /var/lib/dsh-server:/var/lib/dsh-server
+    - ${DSH_SWE_REPOS_DIR:-/opt/swe-repos}:/opt/swe-repos:ro
 
 services:
   sandbox-heavy-1:
@@ -94,14 +95,13 @@ services:
       timeout: 4s
       retries: 6
 
-  # Offloaded 200 tok/s Mock LLM Server (ONLY started with `--profile bench`, zero load on VM-1!)
+  # Offloaded 200 tok/s Standalone `@dinkerlay/mock-llm` Server (ONLY started with `--profile bench`, zero load on VM-1!)
   mock-llm:
     profiles: ["bench"]
-    image: dsh-sandbox-heavy:v2
+    image: ${DSH_MOCK_LLM_IMAGE:-dinkerlay/mock-llm:latest}
     restart: unless-stopped
-    command: ["./node_modules/.bin/tsx", "benchmarks/mock-llm-server.ts"]
     cpu_shares: 1024
-    mem_limit: 768m
+    mem_limit: 1g
     oom_score_adj: 300
     pids_limit: 256
     ulimits:
@@ -114,14 +114,19 @@ services:
       NODE_ENV: production
       MOCK_LLM_HOST: 0.0.0.0
       MOCK_LLM_PORT: 4900
-      MOCK_LLM_MODEL: ${DSH_MOCK_LLM_MODEL:-tbench-replay-v1}
+      MOCK_LLM_MODEL: ${DSH_MOCK_LLM_MODEL:-mock-llm-v1}
       MOCK_LLM_TTFT_MS: ${MOCK_LLM_TTFT_MS:-320}
       MOCK_LLM_TOK_PER_SEC: ${MOCK_LLM_TOK_PER_SEC:-200}
-      NODE_OPTIONS: "--max-old-space-size=512"
+      MOCK_LLM_PROFILE: ${MOCK_LLM_PROFILE:-balanced}
+      MOCK_LLM_DATASETS: ${MOCK_LLM_DATASETS:-}
+      MOCK_LLM_CATEGORIES: ${MOCK_LLM_CATEGORIES:-}
+      MOCK_LLM_WEIGHTS: ${MOCK_LLM_WEIGHTS:-}
+      MOCK_LLM_CATALOG_DIR: /app/data/catalog
+      NODE_OPTIONS: "--max-old-space-size=768"
     volumes:
-      - ../benchmarks:/app/benchmarks:ro
+      - ${DSH_MOCK_LLM_DATA_DIR:-/opt/mock-llm/data}:/app/data:ro
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4900/health >/dev/null"]
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:4900/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
       interval: 5s
       timeout: 3s
       retries: 10
