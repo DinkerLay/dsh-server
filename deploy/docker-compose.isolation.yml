@@ -1,0 +1,56 @@
+# Production Linux systemd cgroup v2 Hard Resource Isolation Overlay (ISO-1, ISO-2, ISO-3)
+#
+# Prerequisite (run once on Linux host with Docker CgroupDriver=systemd + cgroup2fs):
+#   sudo bash deploy/setup-cgroups.sh
+#
+# Guarantees zero memory overcommit & zero SMT physical-core interference on 8 vCPU / 15.6 GiB RAM:
+#   - OS + Kernel + Docker reserve : ~1.6 GiB
+#   - dsh-protected.slice          : Physical Core 0 (0,4), MemoryMax=4.5 GiB
+#       postgres (2g, cpus=1.2) + gateway (1g) + control-plane (640m) + redis (512m) + caddy (384m) = 4.50 GiB
+#   - dsh-elastic.slice            : Physical Cores 1-3 (1-3,5-7), MemoryMax=9.5 GiB, TasksMax=2048
+#       worker-1/2 + autoscaled worker-3..5 (1.8g each) + sandbox-1/2 (4g each, init=true, oom=+500)
+#   - Autoscaled workers spawned by DockerSocketNodeScaler automatically inherit `cgroup_parent` & `cpuset`
+#     from `worker-1`, ensuring zero escape from `dsh-elastic.slice`.
+#
+# Usage:
+#   docker compose -p deploy \
+#     -f deploy/docker-compose.yml \
+#     -f deploy/docker-compose.isolation.yml \
+#     --profile tls --env-file /opt/dsh-server/.env up -d
+
+services:
+  postgres:
+    cgroup_parent: dsh-protected.slice
+    cpuset: "${DSH_PROTECTED_CPUS:-0,4}"
+
+  redis:
+    cgroup_parent: dsh-protected.slice
+    cpuset: "${DSH_PROTECTED_CPUS:-0,4}"
+
+  gateway:
+    cgroup_parent: dsh-protected.slice
+    cpuset: "${DSH_PROTECTED_CPUS:-0,4}"
+
+  control-plane:
+    cgroup_parent: dsh-protected.slice
+    cpuset: "${DSH_PROTECTED_CPUS:-0,4}"
+
+  caddy:
+    cgroup_parent: dsh-protected.slice
+    cpuset: "${DSH_PROTECTED_CPUS:-0,4}"
+
+  worker-1:
+    cgroup_parent: dsh-elastic.slice
+    cpuset: "${DSH_ELASTIC_CPUS:-1-3,5-7}"
+
+  worker-2:
+    cgroup_parent: dsh-elastic.slice
+    cpuset: "${DSH_ELASTIC_CPUS:-1-3,5-7}"
+
+  sandbox-1:
+    cgroup_parent: dsh-elastic.slice
+    cpuset: "${DSH_ELASTIC_CPUS:-1-3,5-7}"
+
+  sandbox-2:
+    cgroup_parent: dsh-elastic.slice
+    cpuset: "${DSH_ELASTIC_CPUS:-1-3,5-7}"

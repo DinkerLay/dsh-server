@@ -75,6 +75,19 @@ interface DockerContainerInspect {
       Target?: string
       ReadOnly?: boolean
     }>
+    CgroupParent?: string
+    CpusetCpus?: string
+    Memory?: number
+    MemoryReservation?: number
+    OomScoreAdj?: number
+    PidsLimit?: number
+    CpuShares?: number
+    NanoCpus?: number
+    Ulimits?: Array<{
+      Name: string
+      Soft: number
+      Hard: number
+    }>
   }
   NetworkSettings?: {
     Networks?: Record<string, { NetworkID?: string; Aliases?: string[] }>
@@ -85,20 +98,28 @@ interface DockerContainerInspect {
  * Zero-dependency Docker Engine Unix Socket Autoscaler for single-host elastic Worker scale-out/scale-in.
  *
  * Enforces INV-2 (NEVER touches protected base HA nodes `worker-1`, `worker-2`, `sandbox-1`, `sandbox-2`
- * or any container missing `dsh.autoscaled=true`) and INV-8 (explicit degraded reporting if socket is unavailable).
+ * or any container missing `dsh.autoscaled=true`), INV-8 (explicit degraded reporting if socket is unavailable),
+ * and ISO-3 (autoscaled workers strictly inherit template cgroup/cpuset/memory/OOM/pids/ulimits isolation).
  */
 export class DockerSocketNodeScaler implements ElasticNodeScaler {
   private readonly socketPath: string
   private readonly templateService: string
-  private readonly workerMemoryLimitBytes: number
-  private readonly workerCpuShares: number
+  private readonly explicitWorkerMemoryLimitBytes?: number
+  private readonly defaultWorkerMemoryLimitBytes: number
+  private readonly explicitWorkerCpuShares?: number
+  private readonly defaultWorkerCpuShares: number
 
   constructor(opts: DockerSocketNodeScalerOptions = {}) {
     this.socketPath = opts.socketPath ?? process.env.DSH_DOCKER_SOCKET_PATH ?? '/var/run/docker.sock'
     this.templateService = opts.templateService ?? process.env.DSH_AUTOSCALE_TEMPLATE_SERVICE ?? 'worker-1'
-    this.workerMemoryLimitBytes =
-      opts.workerMemoryLimitBytes ?? Number(process.env.DSH_AUTOSCALE_WORKER_MEM_BYTES ?? 2 * 1024 * 1024 * 1024)
-    this.workerCpuShares = opts.workerCpuShares ?? 1024
+    const envMem = process.env.DSH_AUTOSCALE_WORKER_MEM_BYTES
+      ? Number(process.env.DSH_AUTOSCALE_WORKER_MEM_BYTES)
+      : undefined
+    this.explicitWorkerMemoryLimitBytes =
+      opts.workerMemoryLimitBytes ?? (envMem && Number.isFinite(envMem) && envMem > 0 ? envMem : undefined)
+    this.defaultWorkerMemoryLimitBytes = Math.round(1.8 * 1024 * 1024 * 1024)
+    this.explicitWorkerCpuShares = opts.workerCpuShares
+    this.defaultWorkerCpuShares = 1024
   }
 
   private requestJson<T>(
@@ -312,6 +333,15 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
             }))
           : undefined
 
+      const tplHost = template.HostConfig
+      const tplMem = typeof tplHost?.Memory === 'number' && tplHost.Memory > 0 ? tplHost.Memory : undefined
+      const tplCpuShares =
+        typeof tplHost?.CpuShares === 'number' && tplHost.CpuShares > 0 ? tplHost.CpuShares : undefined
+      const tplUlimits =
+        Array.isArray(tplHost?.Ulimits) && tplHost.Ulimits.length > 0
+          ? tplHost.Ulimits.map((u) => ({ Name: u.Name, Soft: u.Soft, Hard: u.Hard }))
+          : undefined
+
       const createBody = {
         Image: image,
         Cmd: cmd,
@@ -336,8 +366,20 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
           NetworkMode: primaryNet,
           Binds: hostBinds.length > 0 ? hostBinds : undefined,
           Mounts: hostMounts,
-          Memory: this.workerMemoryLimitBytes,
-          CpuShares: this.workerCpuShares,
+          Memory: this.explicitWorkerMemoryLimitBytes ?? tplMem ?? this.defaultWorkerMemoryLimitBytes,
+          MemoryReservation:
+            typeof tplHost?.MemoryReservation === 'number' && tplHost.MemoryReservation > 0
+              ? tplHost.MemoryReservation
+              : undefined,
+          CpuShares: this.explicitWorkerCpuShares ?? tplCpuShares ?? this.defaultWorkerCpuShares,
+          NanoCpus:
+            typeof tplHost?.NanoCpus === 'number' && tplHost.NanoCpus > 0 ? tplHost.NanoCpus : undefined,
+          CgroupParent: tplHost?.CgroupParent ? tplHost.CgroupParent : undefined,
+          CpusetCpus: tplHost?.CpusetCpus ? tplHost.CpusetCpus : undefined,
+          OomScoreAdj: typeof tplHost?.OomScoreAdj === 'number' ? tplHost.OomScoreAdj : undefined,
+          PidsLimit:
+            typeof tplHost?.PidsLimit === 'number' && tplHost.PidsLimit > 0 ? tplHost.PidsLimit : undefined,
+          Ulimits: tplUlimits,
           RestartPolicy: { Name: 'unless-stopped' },
         },
         NetworkingConfig:

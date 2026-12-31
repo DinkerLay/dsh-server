@@ -396,7 +396,19 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
     const capturedCreateBodies: Array<{
       Healthcheck?: { Test?: string[] }
       Labels?: Record<string, string>
-      HostConfig?: { Binds?: string[]; Mounts?: Array<{ Source?: string; Target?: string }> }
+      HostConfig?: {
+        Binds?: string[]
+        Mounts?: Array<{ Source?: string; Target?: string }>
+        CgroupParent?: string
+        CpusetCpus?: string
+        Memory?: number
+        MemoryReservation?: number
+        OomScoreAdj?: number
+        PidsLimit?: number
+        CpuShares?: number
+        NanoCpus?: number
+        Ulimits?: Array<{ Name: string; Soft: number; Hard: number }>
+      }
     }> = []
 
     const fakeDocker = http.createServer((req, res) => {
@@ -457,6 +469,14 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
                 NetworkMode: 'deploy_default',
                 Binds: ['/host/extra:/extra:ro'],
                 Mounts: [{ Type: 'volume', Source: 'deploy_dsh_data', Target: '/var/lib/dsh-server', ReadOnly: false }],
+                CgroupParent: 'dsh-elastic.slice',
+                CpusetCpus: '1-3,5-7',
+                Memory: 1932735283,
+                MemoryReservation: 536870912,
+                OomScoreAdj: 0,
+                PidsLimit: 512,
+                CpuShares: 1024,
+                Ulimits: [{ Name: 'nofile', Soft: 65535, Hard: 65535 }],
               },
               NetworkSettings: { Networks: { deploy_default: { NetworkID: 'net1' } } },
             }),
@@ -492,7 +512,8 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
     try {
       const fakeScaler = new DockerSocketNodeScaler({ socketPath: fakeSock })
 
-      // Probe 7: scaleUpWorker(5) preserves BOTH Binds AND Mounts and configures Healthcheck
+      // Probe 7 & ISO-3: scaleUpWorker(5) preserves BOTH Binds AND Mounts, Healthcheck,
+      // AND hard resource isolation (CgroupParent, CpusetCpus, Memory, MemoryReservation, OomScoreAdj, PidsLimit, Ulimits)!
       const upRes = await fakeScaler.scaleUpWorker(5)
       expect(upRes.ok).toBe(true)
       expect(upRes.nodeId).toBe('worker-5')
@@ -500,6 +521,13 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
       const capturedCreateBody = capturedCreateBodies[0]
       expect(capturedCreateBody?.HostConfig?.Binds).toEqual(['/host/extra:/extra:ro'])
       expect(capturedCreateBody?.HostConfig?.Mounts?.[0]?.Target).toBe('/var/lib/dsh-server')
+      expect(capturedCreateBody?.HostConfig?.CgroupParent).toBe('dsh-elastic.slice')
+      expect(capturedCreateBody?.HostConfig?.CpusetCpus).toBe('1-3,5-7')
+      expect(capturedCreateBody?.HostConfig?.Memory).toBe(1932735283)
+      expect(capturedCreateBody?.HostConfig?.MemoryReservation).toBe(536870912)
+      expect(capturedCreateBody?.HostConfig?.OomScoreAdj).toBe(0)
+      expect(capturedCreateBody?.HostConfig?.PidsLimit).toBe(512)
+      expect(capturedCreateBody?.HostConfig?.Ulimits).toEqual([{ Name: 'nofile', Soft: 65535, Hard: 65535 }])
       expect(capturedCreateBody?.Healthcheck?.Test?.join(' ')).toContain('3085/health')
       expect(capturedCreateBody?.Labels?.['dsh.autoscaled']).toBe('true')
 
