@@ -11,6 +11,8 @@ export type ResourceRegime = 'balanced' | 'sandbox_pressure' | 'worker_pressure'
 
 export interface AutoscalerConfig {
   enabled: boolean
+  /** True when Sandbox nodes run on a separate host/VM (split-VM VPC mode) rather than sharing Worker CPU/RAM. */
+  separateSandboxHost: boolean
   tickIntervalMs: number
   minWorkers: number
   maxWorkers: number
@@ -58,6 +60,7 @@ export function readDefaultAutoscaleConfig(env: NodeJS.ProcessEnv = process.env)
   )
   return {
     enabled: env.DSH_AUTOSCALE_ENABLED !== 'false',
+    separateSandboxHost: env.DSH_AUTOSCALE_SEPARATE_SANDBOX_HOST === 'true',
     tickIntervalMs: Math.floor(finiteNum(env.DSH_AUTOSCALE_TICK_MS, 5_000, 2_000, 60_000)),
     minWorkers,
     maxWorkers,
@@ -119,6 +122,8 @@ export interface PolicyDecision {
   metrics: {
     hostCpuPct: number
     hostMemPct: number
+    sandboxHostCpuPct?: number
+    sandboxHostMemPct?: number
     onlineWorkers: number
     onlineSandboxes: number
     maxWorkerElP99Ms: number
@@ -158,9 +163,13 @@ function readSandboxWaitP95(n: LiveNodeHeartbeat): number {
  *   1. `contention`       — Host CPU >= 82% or RAM >= 80%: clamp Sandbox -> min slots & bootLimit -> 1 first;
  *                           strictly obeys INV-3 (never scales Workers when Worker EL p99 is calm!) and
  *                           emits `null` once all nodes are already clamped to avoid 5s audit storms.
- *   2. `worker_pressure`  — Workers saturated (high EL p99 / high agents / high users): reclaim Sandbox -> base,
- *                           scale Worker UP after sustained ticks + cooldown, and trigger INV-1 soft_rebalance_idle.
- *   3. `sandbox_pressure` — Workers calm while Sandboxes actively running/queued: step Sandbox slots UP toward max (INV-4)
+ *                           In split-VM mode (`separateSandboxHost=true`), App-host (VM-1) and Sandbox-host (VM-2)
+ *                           CPU/RAM are evaluated independently so heavy VM-2 sandbox/bench load NEVER blocks
+ *                           VM-1 Worker scaling or throttles VM-1 boot concurrency (P1-4).
+ *   2. `worker_pressure`  — Workers saturated (high EL p99 / high agents / high users): reclaim Sandbox -> base
+ *                           (only on single-VM shared host), scale Worker UP after sustained ticks + cooldown,
+ *                           and trigger INV-1 soft_rebalance_idle.
+ *   3. `sandbox_pressure` — Sandboxes actively running/queued: step Sandbox slots UP toward max (INV-4)
  *                           without falsely scaling Workers (INV-3).
  *   4. `balanced`         — Restore normal bootLimit, converge all idle Sandboxes (min & max) back to base, and scale down
  *                           excess idle (`activeAgents === 0`) autoscaled Workers (`dsh.autoscaled=true` only!).
@@ -171,13 +180,33 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
 
   const workers = nodes.filter((n) => n.nodeRole === 'worker' && n.status === 'online' && n.tier === 'shared')
   const sandboxes = nodes.filter((n) => n.nodeRole === 'sandbox' && n.status === 'online')
+  const appNodes = nodes.filter((n) => n.nodeRole !== 'sandbox')
   const autoscaledSet = new Set(input.autoscaledWorkerIds)
   // Count both online workers AND recently spawned autoscaled containers not yet heartbeating toward maxWorkers
   const effectiveWorkerCount = new Set([...workers.map((w) => w.nodeId), ...input.autoscaledWorkerIds]).size
 
-  const hostCpuPct = nodes.length > 0 ? Math.max(...nodes.map((n) => finiteNum(n.cpuPct, 0))) : 0
-  const hostMemPct = nodes.length > 0 ? Math.max(...nodes.map((n) => finiteNum(n.memPct, 0))) : 0
-  const hostCores = nodes.length > 0 ? Math.max(...nodes.map((n) => finiteNum(n.cpuCores, 2, 1))) : 4
+  const allHostCpuPct = nodes.length > 0 ? Math.max(...nodes.map((n) => finiteNum(n.cpuPct, 0))) : 0
+  const allHostMemPct = nodes.length > 0 ? Math.max(...nodes.map((n) => finiteNum(n.memPct, 0))) : 0
+  const appHostCpuPct = appNodes.length > 0 ? Math.max(...appNodes.map((n) => finiteNum(n.cpuPct, 0))) : allHostCpuPct
+  const appHostMemPct = appNodes.length > 0 ? Math.max(...appNodes.map((n) => finiteNum(n.memPct, 0))) : allHostMemPct
+  const sandboxHostCpuPct =
+    sandboxes.length > 0 ? Math.max(...sandboxes.map((n) => finiteNum(n.cpuPct, 0))) : 0
+  const sandboxHostMemPct =
+    sandboxes.length > 0 ? Math.max(...sandboxes.map((n) => finiteNum(n.memPct, 0))) : 0
+
+  // In split-VM mode (`separateSandboxHost`), App-host (VM-1) metrics govern Worker scaling/bootLimit
+  // while Sandbox-host (VM-2) metrics govern Sandbox slot clamping/expansion independently (P1-4).
+  const hostCpuPct = config.separateSandboxHost ? appHostCpuPct : allHostCpuPct
+  const hostMemPct = config.separateSandboxHost ? appHostMemPct : allHostMemPct
+  const sbxHostCpu = config.separateSandboxHost ? sandboxHostCpuPct : allHostCpuPct
+  const sbxHostMem = config.separateSandboxHost ? sandboxHostMemPct : allHostMemPct
+  const hostCoresSource = config.separateSandboxHost && appNodes.length > 0 ? appNodes : nodes
+  const hostCores = hostCoresSource.length > 0 ? Math.max(...hostCoresSource.map((n) => finiteNum(n.cpuCores, 2, 1))) : 4
+
+  const sandboxPerUserBase = Math.max(
+    config.sandboxPerUserMin,
+    Math.min(config.sandboxPerUserMax, Math.ceil((config.sandboxPerUserMin + config.sandboxPerUserMax) / 2)),
+  )
 
   const maxWorkerElP99Ms = workers.length > 0 ? Math.max(...workers.map((w) => finiteNum(w.eventLoopP99Ms, 0))) : 0
   const totalAgents = workers.reduce((s, w) => s + finiteNum(w.activeAgents, 0, 0), 0)
@@ -206,6 +235,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
   const metrics = {
     hostCpuPct,
     hostMemPct,
+    ...(config.separateSandboxHost ? { sandboxHostCpuPct, sandboxHostMemPct } : {}),
     onlineWorkers: workers.length,
     onlineSandboxes: sandboxes.length,
     maxWorkerElP99Ms,
@@ -256,18 +286,40 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     return { id: busiest.nodeId, maxUsers: Math.max(1, Math.floor(busiest.activeUsers / 3)) }
   }
 
-  // ── REGIME 1: HOST CONTENTION (CPU >= 82% or RAM >= 80%) ──
+  const sandboxHostInContention =
+    sandboxes.length > 0 &&
+    (sbxHostCpu >= config.hostContentionCpuPct || sbxHostMem >= config.hostContentionMemPct)
+
+  // Compute independent remote-sandbox target when split-VM mode is active
+  const splitVmSandboxClampTarget = (): { global: number | null; perUser: number | null } => {
+    if (!config.separateSandboxHost) return { global: null, perUser: null }
+    if (sandboxHostInContention) {
+      const nextSbx = Math.max(config.sandboxMinSlots, Math.min(config.sandboxBaseSlots, currentSandboxMaxGlobal - 2))
+      const emit = sandboxNeedsGlobalTarget(nextSbx)
+      return { global: emit ? nextSbx : null, perUser: emit ? config.sandboxPerUserMin : null }
+    }
+    if (sandboxNeedsMoreSlots && sbxHostCpu < 75 && sbxHostMem < 75) {
+      const nextSbx = Math.min(config.sandboxMaxSlots, currentSandboxMinGlobal + 2)
+      const emit = nextSbx > currentSandboxMinGlobal
+      if (emit) nextState.lastSandboxAdjustAt = now
+      return { global: emit ? nextSbx : null, perUser: emit ? config.sandboxPerUserMax : null }
+    }
+    return { global: null, perUser: null }
+  }
+
+  // ── REGIME 1: APP-HOST (OR SHARED-HOST) CONTENTION (CPU >= 82% or RAM >= 80%) ──
   if (hostCpuPct >= config.hostContentionCpuPct || hostMemPct >= config.hostContentionMemPct) {
     nextState.lowWorkerTicks = 0
     const nextSbxSlots = Math.max(
       config.sandboxMinSlots,
       Math.min(config.sandboxBaseSlots, currentSandboxMaxGlobal - 2),
     )
+    const shouldClampSbx = !config.separateSandboxHost || sandboxHostInContention
 
     // INV-3 HARD GUARD: High host CPU caused by Sandbox while Worker EL p99 is calm -> NEVER scale Workers!
     if (!workerGenuinelyBusy) {
       nextState.highWorkerTicks = 0
-      const emitSbx = sandboxNeedsGlobalTarget(nextSbxSlots)
+      const emitSbx = shouldClampSbx && sandboxNeedsGlobalTarget(nextSbxSlots)
       const emitBoot = workerNeedsBootTarget(1)
       return {
         regime: 'contention',
@@ -275,7 +327,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
         sandboxTargetGlobal: emitSbx ? nextSbxSlots : null,
         sandboxTargetPerUser: emitSbx ? config.sandboxPerUserMin : null,
         workerBootLimit: emitBoot ? 1 : null,
-        reason: `Host contention (CPU=${hostCpuPct}% RAM=${hostMemPct}%) with calm Workers (elP99=${maxWorkerElP99Ms}ms): clamped Sandbox->${nextSbxSlots} & bootLimit=1 (INV-3 suppressed Worker scale-up)`,
+        reason: `Host contention (CPU=${hostCpuPct}% RAM=${hostMemPct}%) with calm Workers (elP99=${maxWorkerElP99Ms}ms): clamped ${shouldClampSbx ? `Sandbox->${nextSbxSlots} & ` : ''}bootLimit=1 (INV-3 suppressed Worker scale-up)`,
         metrics,
         nextState,
       }
@@ -289,7 +341,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
       nextState.highWorkerTicks >= config.workerScaleUpConsecutiveTicks &&
       now - nextState.lastWorkerScaleUpAt >= config.workerScaleUpCooldownMs
 
-    const emitMinSbx = sandboxNeedsGlobalTarget(config.sandboxMinSlots)
+    const emitMinSbx = shouldClampSbx && sandboxNeedsGlobalTarget(config.sandboxMinSlots)
     const emitBoot = workerNeedsBootTarget(1)
 
     if (canScaleUp) {
@@ -304,7 +356,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
         workerBootLimit: emitBoot ? 1 : null,
         rebalanceSourceNodeId: rebal?.id,
         rebalanceMaxUsers: rebal?.maxUsers,
-        reason: `Contention with genuine Worker saturation (elP99=${maxWorkerElP99Ms}ms, RAM=${hostMemPct}%<75%): clamped Sandbox->${config.sandboxMinSlots}, scaling Worker UP`,
+        reason: `Contention with genuine Worker saturation (elP99=${maxWorkerElP99Ms}ms, RAM=${hostMemPct}%<75%): ${shouldClampSbx ? `clamped Sandbox->${config.sandboxMinSlots}, ` : ''}scaling Worker UP`,
         metrics,
         nextState,
       }
@@ -316,7 +368,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
       sandboxTargetGlobal: emitMinSbx ? config.sandboxMinSlots : null,
       sandboxTargetPerUser: emitMinSbx ? config.sandboxPerUserMin : null,
       workerBootLimit: emitBoot ? 1 : null,
-      reason: `Host contention (CPU=${hostCpuPct}% RAM=${hostMemPct}%): clamped Sandbox->${config.sandboxMinSlots} & bootLimit=1 to protect live sessions`,
+      reason: `Host contention (CPU=${hostCpuPct}% RAM=${hostMemPct}%): clamped ${shouldClampSbx ? `Sandbox->${config.sandboxMinSlots} & ` : ''}bootLimit=1 to protect live sessions`,
       metrics,
       nextState,
     }
@@ -327,10 +379,17 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     nextState.highWorkerTicks += 1
     nextState.lowWorkerTicks = 0
 
-    // Reclaim excess Sandbox slots back to base when Workers need CPU
-    const reclaimSandbox =
-      sandboxes.length > 0 && currentSandboxMaxGlobal > config.sandboxBaseSlots
+    // Reclaim excess Sandbox slots back to base ONLY on shared single-VM host; in split-VM mode, tune VM-2 independently
+    const splitSbx = splitVmSandboxClampTarget()
+    const reclaimSandbox = config.separateSandboxHost
+      ? splitSbx.global
+      : sandboxes.length > 0 && currentSandboxMaxGlobal > config.sandboxBaseSlots
         ? config.sandboxBaseSlots
+        : null
+    const reclaimPerUser = config.separateSandboxHost
+      ? splitSbx.perUser
+      : reclaimSandbox !== null
+        ? sandboxPerUserBase
         : null
 
     const canScaleUp =
@@ -347,7 +406,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
         regime: 'worker_pressure',
         scaleWorker: 'up',
         sandboxTargetGlobal: reclaimSandbox,
-        sandboxTargetPerUser: reclaimSandbox !== null ? Math.min(config.sandboxPerUserMax, 3) : null,
+        sandboxTargetPerUser: reclaimPerUser,
         workerBootLimit: null,
         rebalanceSourceNodeId: rebal?.id,
         rebalanceMaxUsers: rebal?.maxUsers,
@@ -361,7 +420,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
       regime: 'worker_pressure',
       scaleWorker: 'none',
       sandboxTargetGlobal: reclaimSandbox,
-      sandboxTargetPerUser: reclaimSandbox !== null ? Math.min(config.sandboxPerUserMax, 3) : null,
+      sandboxTargetPerUser: reclaimPerUser,
       workerBootLimit: null,
       reason: `Worker pressure tick ${nextState.highWorkerTicks}/${config.workerScaleUpConsecutiveTicks} (elP99=${maxWorkerElP99Ms}ms, avgAgents=${avgAgentsPerWorker})`,
       metrics,
@@ -369,8 +428,34 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     }
   }
 
-  // ── REGIME 3: SANDBOX PRESSURE (Workers calm -> yield idle CPU to Sandbox!) ──
-  if (workerCalmForSandboxYield && sandboxNeedsMoreSlots && hostCpuPct < 75 && hostMemPct < 75) {
+  // ── REGIME 2.5 (SPLIT-VM ONLY): REMOTE SANDBOX-HOST CONTENTION WHILE APP-HOST IS CALM ──
+  if (config.separateSandboxHost && sandboxHostInContention) {
+    nextState.highWorkerTicks = 0
+    nextState.lowWorkerTicks = 0
+    const nextSbxSlots = Math.max(
+      config.sandboxMinSlots,
+      Math.min(config.sandboxBaseSlots, currentSandboxMaxGlobal - 2),
+    )
+    const emitSbx = sandboxNeedsGlobalTarget(nextSbxSlots)
+    return {
+      regime: 'sandbox_pressure',
+      scaleWorker: 'none',
+      sandboxTargetGlobal: emitSbx ? nextSbxSlots : null,
+      sandboxTargetPerUser: emitSbx ? config.sandboxPerUserMin : null,
+      workerBootLimit: null,
+      reason: `Remote Sandbox host contention (CPU=${sbxHostCpu}% RAM=${sbxHostMem}%) while App host calm (CPU=${hostCpuPct}%): clamped remote Sandbox->${nextSbxSlots}`,
+      metrics,
+      nextState,
+    }
+  }
+
+  // ── REGIME 3: SANDBOX PRESSURE (Workers calm or separate Sandbox VM -> expand Sandbox slots!) ──
+  if (
+    (config.separateSandboxHost || workerCalmForSandboxYield) &&
+    sandboxNeedsMoreSlots &&
+    sbxHostCpu < 75 &&
+    sbxHostMem < 75
+  ) {
     nextState.highWorkerTicks = 0
     nextState.lowWorkerTicks = 0
     const nextSlots = Math.min(config.sandboxMaxSlots, currentSandboxMinGlobal + 2)
@@ -407,7 +492,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
       sandboxTargetGlobal = Math.min(config.sandboxBaseSlots, currentSandboxMinGlobal + 2)
     }
     if (sandboxTargetGlobal !== null) {
-      sandboxTargetPerUser = Math.min(config.sandboxPerUserMax, 3)
+      sandboxTargetPerUser = sandboxPerUserBase
     }
   }
 
@@ -607,6 +692,9 @@ export class ClusterResourceCoordinator {
   updateConfig(patch: Partial<AutoscalerConfig>): AutoscalerConfig {
     const prevTick = this.config.tickIntervalMs
     if (typeof patch.enabled === 'boolean') this.config.enabled = patch.enabled
+    if (typeof patch.separateSandboxHost === 'boolean') {
+      this.config.separateSandboxHost = patch.separateSandboxHost
+    }
     if (typeof patch.minWorkers === 'number' && Number.isFinite(patch.minWorkers)) {
       this.config.minWorkers = Math.max(1, Math.min(8, Math.floor(patch.minWorkers)))
     }

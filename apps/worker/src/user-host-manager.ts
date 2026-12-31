@@ -510,7 +510,9 @@ export class UserHostManager {
 
   constructor(private readonly opts: UserHostManagerOptions) {
     this.idleTtlMs = opts.idleTtlMs ?? Number(process.env.DSH_USER_HOST_IDLE_MS ?? 10 * 60_000)
-    const rawGrace = opts.rebalanceIdleGraceMs ?? Number(process.env.DSH_REBALANCE_IDLE_GRACE_MS ?? 15_000)
+    const envGraceRaw = process.env.DSH_REBALANCE_IDLE_GRACE_MS?.trim()
+    const rawGrace =
+      opts.rebalanceIdleGraceMs ?? (envGraceRaw && envGraceRaw.length > 0 ? Number(envGraceRaw) : 15_000)
     this.rebalanceIdleGraceMs = Number.isFinite(rawGrace) && rawGrace >= 0 ? Math.floor(rawGrace) : 15_000
     const autoBoots = Math.max(1, Math.min(4, Math.floor(os.cpus().length / 2)))
     const rawBoots = Number(process.env.DSH_MAX_CONCURRENT_BOOTS ?? autoBoots)
@@ -784,6 +786,8 @@ export class UserHostManager {
     }
 
     let inFlightHttpRequests = 0
+    const readyAt = Date.now()
+    lastActivityAt = readyAt
 
     const inst: UserHostInstance = {
       userId: user.id,
@@ -797,7 +801,7 @@ export class UserHostManager {
         liveQuota = nextQuota
         bridgeUpdateQuota(nextQuota)
       },
-      createdAt: Date.now(),
+      createdAt: readyAt,
       get lastActivityAt() {
         return lastActivityAt
       },

@@ -1223,4 +1223,95 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
       await bus.close()
     }
   })
+
+  it('7. Split-VM separateSandboxHost isolates VM-2 Sandbox CPU/RAM from VM-1 Worker scaling gates and preserves remote per-user budgets (P1-4)', () => {
+    const splitCfg = readDefaultAutoscaleConfig({
+      DSH_AUTOSCALE_SEPARATE_SANDBOX_HOST: 'true',
+      DSH_AUTOSCALE_SBX_MIN_SLOTS: '8',
+      DSH_AUTOSCALE_SBX_BASE_SLOTS: '12',
+      DSH_AUTOSCALE_SBX_MAX_SLOTS: '16',
+      DSH_AUTOSCALE_SBX_PER_USER_MIN: '4',
+      DSH_AUTOSCALE_SBX_PER_USER_MAX: '6',
+      DSH_AUTOSCALE_UP_TICKS: '1',
+    })
+    expect(splitCfg.separateSandboxHost).toBe(true)
+    expect(splitCfg.sandboxPerUserMin).toBe(4)
+    expect(splitCfg.sandboxPerUserMax).toBe(6)
+
+    // Case A: VM-2 Sandboxes saturated (95% CPU / 88% RAM) while VM-1 App host has headroom (42% CPU / 48% RAM)
+    // and Workers need scale-up -> VM-1 MUST still scale Worker UP & NOT clamp VM-1 bootLimit, while independently clamping VM-2 Sandboxes!
+    const decA = evaluateResourcePolicy({
+      now: 100_000,
+      config: splitCfg,
+      state: createInitialPolicyState(),
+      autoscaledWorkerIds: [],
+      nodes: [
+        makeHb({ nodeId: 'gateway-1', nodeRole: 'gateway', cpuPct: 42, memPct: 48 }),
+        makeHb({ nodeId: 'worker-1', nodeRole: 'worker', cpuPct: 42, memPct: 48, eventLoopP99Ms: 115, activeAgents: 14, activeUsers: 12 }),
+        makeHb({ nodeId: 'worker-2', nodeRole: 'worker', cpuPct: 42, memPct: 48, eventLoopP99Ms: 105, activeAgents: 12, activeUsers: 10 }),
+        makeHb({
+          nodeId: 'sandbox-heavy-1',
+          nodeRole: 'sandbox',
+          cpuPct: 95,
+          memPct: 88,
+          activeSandboxes: 12,
+          metadata: { limits: { maxConcurrentGlobal: 12 } },
+        }),
+      ],
+    })
+    expect(decA.regime).toBe('worker_pressure')
+    expect(decA.scaleWorker).toBe('up')
+    expect(decA.workerBootLimit).toBeNull()
+    expect(decA.sandboxTargetGlobal).toBe(10)
+    expect(decA.sandboxTargetPerUser).toBe(4)
+    expect(decA.metrics.hostCpuPct).toBe(42)
+    expect(decA.metrics.sandboxHostCpuPct).toBe(95)
+
+    // Case B: VM-1 App host in contention (91% CPU / 65% RAM, Workers calm) while VM-2 Sandboxes are calm (25% CPU)
+    // -> VM-1 clamps workerBootLimit=1 WITHOUT throttling VM-2's dedicated Sandboxes!
+    const decB = evaluateResourcePolicy({
+      now: 100_000,
+      config: splitCfg,
+      state: createInitialPolicyState(),
+      autoscaledWorkerIds: [],
+      nodes: [
+        makeHb({ nodeId: 'worker-1', nodeRole: 'worker', cpuPct: 91, memPct: 65, eventLoopP99Ms: 18, activeAgents: 2, activeUsers: 2 }),
+        makeHb({
+          nodeId: 'sandbox-heavy-1',
+          nodeRole: 'sandbox',
+          cpuPct: 25,
+          memPct: 30,
+          activeSandboxes: 6,
+          metadata: { limits: { maxConcurrentGlobal: 12 } },
+        }),
+      ],
+    })
+    expect(decB.regime).toBe('contention')
+    expect(decB.scaleWorker).toBe('none')
+    expect(decB.workerBootLimit).toBe(1)
+    expect(decB.sandboxTargetGlobal).toBeNull()
+
+    // Case C: VM-1 Workers busy AND VM-2 Sandboxes queued with plenty of VM-2 headroom (38% CPU / 40% RAM)
+    // -> VM-2 expands Sandbox slots (12 -> 14, perUser=6) simultaneously without waiting on VM-1!
+    const decC = evaluateResourcePolicy({
+      now: 100_000,
+      config: splitCfg,
+      state: createInitialPolicyState(),
+      autoscaledWorkerIds: [],
+      nodes: [
+        makeHb({ nodeId: 'worker-1', nodeRole: 'worker', cpuPct: 50, memPct: 50, eventLoopP99Ms: 95, activeAgents: 12, activeUsers: 10 }),
+        makeHb({
+          nodeId: 'sandbox-heavy-1',
+          nodeRole: 'sandbox',
+          cpuPct: 38,
+          memPct: 40,
+          activeSandboxes: 10,
+          sandboxQueued: 4,
+          metadata: { limits: { maxConcurrentGlobal: 12 } },
+        }),
+      ],
+    })
+    expect(decC.sandboxTargetGlobal).toBe(14)
+    expect(decC.sandboxTargetPerUser).toBe(6)
+  })
 })

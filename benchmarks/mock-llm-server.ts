@@ -135,8 +135,18 @@ function parseTbenchTag(messages: ChatMessage[]): ParsedTag | null {
 function isAuxiliaryTitlePrompt(body: ChatCompletionRequest, messages: ChatMessage[]): boolean {
   const maxTok = body.max_tokens ?? body.max_completion_tokens
   if (typeof maxTok === 'number' && maxTok <= 80) return true
-  const combined = messages.map((m) => extractText(m.content)).join('\n')
-  return /generate a (concise |short )?title|session title|summarize.*title/i.test(combined)
+  const systemText = messages
+    .filter((m) => m.role === 'system')
+    .map((m) => extractText(m.content))
+    .join('\n')
+  if (/create a concise title for an ai coding-assistant session|generate a (concise |short )?title|summarize.*title/i.test(systemText)) {
+    return true
+  }
+  const userText = messages
+    .filter((m) => m.role === 'user')
+    .map((m) => extractText(m.content))
+    .join('\n')
+  return /^generate the session title from this json array/im.test(userText)
 }
 
 function readJsonBody<T>(req: IncomingMessage, maxBytes = 4 * 1024 * 1024): Promise<T> {
@@ -326,10 +336,9 @@ export async function startMockLlmServer(opts: MockLlmServerOptions) {
           const promptChars = messages.reduce((sum, m) => sum + extractText(m.content).length, 0)
           const promptTokens = Math.max(64, Math.round(promptChars / CHARS_PER_TOKEN))
 
-          const tag = parseTbenchTag(messages)
-
-          // 1. Background session auto-titling calls stay fast and lightweight
-          if (!tag && isAuxiliaryTitlePrompt(body, messages)) {
+          // 1. Background session auto-titling calls ALWAYS stay fast and text-only (P0-2),
+          //    even when the title prompt quotes a user's `[WORK|...]` or `[BENCH|...]` message!
+          if (isAuxiliaryTitlePrompt(body, messages)) {
             const titleText = 'Standard Benchmark Session'
             const stats = await sendTextCompletion({
               res,
@@ -346,6 +355,8 @@ export async function startMockLlmServer(opts: MockLlmServerOptions) {
             recordStreamCompletion(promptTokens, stats.completionTokens, stats.completionTokens, stats.streamSec, false)
             return
           }
+
+          const tag = parseTbenchTag(messages)
 
           // 2. Interactive non-benchmark prompt from Web UI -> behave like a realistic 200 tok/s coding LLM
           if (!tag) {

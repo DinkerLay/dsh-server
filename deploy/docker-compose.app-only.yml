@@ -31,14 +31,14 @@ services:
 
   # Workers discover remote VPC sandboxes dynamically from Redis — no local sandbox-1 dependency
   worker-1:
-    depends_on: !reset
+    depends_on: !override
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
 
   worker-2:
-    depends_on: !reset
+    depends_on: !override
       postgres:
         condition: service_healthy
       redis:
@@ -47,9 +47,13 @@ services:
         condition: service_healthy
 
   # In split-VM mode, Sandboxes run on a dedicated 8C16G VPC compute host (VM-2)
-  # rather than sharing VM-1's elastic slice, so preserve high heavy-sandbox slot budgets.
+  # rather than sharing VM-1's elastic slice, so separate App vs Sandbox host pressure
+  # and preserve high heavy-sandbox global & per-user slot budgets (P1-4).
   control-plane:
     environment:
+      DSH_AUTOSCALE_SEPARATE_SANDBOX_HOST: "true"
       DSH_AUTOSCALE_SBX_MIN_SLOTS: ${DSH_AUTOSCALE_SBX_MIN_SLOTS:-8}
       DSH_AUTOSCALE_SBX_BASE_SLOTS: ${DSH_AUTOSCALE_SBX_BASE_SLOTS:-12}
       DSH_AUTOSCALE_SBX_MAX_SLOTS: ${DSH_AUTOSCALE_SBX_MAX_SLOTS:-16}
+      DSH_AUTOSCALE_SBX_PER_USER_MIN: ${DSH_AUTOSCALE_SBX_PER_USER_MIN:-4}
+      DSH_AUTOSCALE_SBX_PER_USER_MAX: ${DSH_AUTOSCALE_SBX_PER_USER_MAX:-6}

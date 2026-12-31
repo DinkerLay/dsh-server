@@ -149,6 +149,10 @@ run_bwrap() {
     --setenv LC_ALL C.UTF-8 \
     --setenv TERM xterm-256color \
     --setenv DSH_SANDBOX_MODE "$MODE" \
+    --setenv MPLBACKEND Agg \
+    --setenv OPENBLAS_NUM_THREADS 1 \
+    --setenv OMP_NUM_THREADS 1 \
+    --setenv MKL_NUM_THREADS 1 \
     --setenv NODE_OPTIONS "--max-old-space-size=$NODE_HEAP_MB" \
     -- "$@"
 

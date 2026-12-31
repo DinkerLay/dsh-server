@@ -365,6 +365,7 @@ describe('Block 1 Data-Plane Dynamic Controls & Round-1 C5 Regressions', () => {
         const persistence = new TenantPgSessionPersistenceService(hostCtx, pool, user.id, 'worker-b1-test')
         let turns = 0
         let wsCount = 0
+        let inFlightHttp = 0
         let lastAct = Date.now()
         turnControllers.set(user.id, {
           setTurns: (n) => {
@@ -395,6 +396,20 @@ describe('Block 1 Data-Plane Dynamic Controls & Round-1 C5 Regressions', () => {
           },
           get activeTurns() {
             return turns
+          },
+          get inFlightHttpRequests() {
+            return inFlightHttp
+          },
+          beginHttpRequest: () => {
+            inFlightHttp++
+            lastAct = Date.now()
+            let released = false
+            return () => {
+              if (released) return
+              released = true
+              inFlightHttp = Math.max(0, inFlightHttp - 1)
+              lastAct = Date.now()
+            }
           },
           getWsCount: () => wsCount,
           dispose: async () => {
@@ -442,14 +457,24 @@ describe('Block 1 Data-Plane Dynamic Controls & Round-1 C5 Regressions', () => {
       turnControllers.get('u-idle-ws')?.setLastAct(now - 30_000)
       // L-6: u-hot-recent just finished session/create 1s ago (ws=0, turns=0, < 15s grace)
       turnControllers.get('u-hot-recent')?.setLastAct(now - 1_000)
-      // L-6: u-inflight-rpc is executing an HTTP RPC (e.g. workspace/initializeDefault) even if older
-      turnControllers.get('u-inflight-rpc')?.setLastAct(now - 30_000)
-      const inflightHost = mgr.getIfLoaded('u-inflight-rpc') as (UserHostInstance & { inFlightHttpRequests?: number }) | undefined
-      if (inflightHost) inflightHost.inFlightHttpRequests = 1
+      // L-6 / P2-3: acquire an in-flight HTTP lease via beginHttpRequest() & verify double-release idempotency
+      const inflightHost = mgr.getIfLoaded('u-inflight-rpc')
+      expect(inflightHost?.beginHttpRequest).toBeTypeOf('function')
+      const releaseInflightA = inflightHost!.beginHttpRequest!()
+      const releaseInflightB = inflightHost!.beginHttpRequest!()
+      expect(inflightHost!.inFlightHttpRequests).toBe(2)
+      releaseInflightB()
+      releaseInflightB() // double-release must be an idempotent no-op
+      expect(inflightHost!.inFlightHttpRequests).toBe(1)
+      // Age timestamp past idleTtlMs (600s) to prove inFlightHttpRequests alone protects host from reapIdleHosts() too!
+      turnControllers.get('u-inflight-rpc')?.setLastAct(now - 700_000)
 
       expect(await mgr.softRebalanceIdle(Number.NaN, 'nan_probe')).toEqual([])
       expect(await mgr.softRebalanceIdle(0, 'zero_probe')).toEqual([])
       expect(mgr.getStats().activeUsers).toBe(5)
+
+      await mgr.reapIdleHosts()
+      expect(mgr.getIfLoaded('u-inflight-rpc')).toBeDefined()
 
       // P0-4 Probe 2A (TOCTOU) + L-5 + L-6 C1/C5 Regression:
       // - u-idle-old (wsCount=0, activeTurns=0, inFlightHttpRequests=0, idle=30s >= 15s) IS evicted
@@ -470,7 +495,8 @@ describe('Block 1 Data-Plane Dynamic Controls & Round-1 C5 Regressions', () => {
       expect(mgr.getIfLoaded('u-hot-recent')).toBeDefined()
       expect(mgr.getIfLoaded('u-inflight-rpc')).toBeDefined()
       expect(mgr.getIfLoaded('u-active')).toBeDefined()
-      if (inflightHost) inflightHost.inFlightHttpRequests = 0
+      releaseInflightA()
+      expect(inflightHost!.inFlightHttpRequests).toBe(0)
       await mgr.evict('u-idle-ws', false)
       await mgr.evict('u-hot-recent', false)
       await mgr.evict('u-inflight-rpc', false)
@@ -530,13 +556,15 @@ describe('Block 1 Data-Plane Dynamic Controls & Round-1 C5 Regressions', () => {
         await new Promise<void>((resolve) => srv.close(() => resolve()))
       }
 
-      // P0-3: Two-phase drainAll(timeoutMs, forceAfterTimeout=false) evicts idle hosts with WS grace,
-      // is single-flight, and NEVER kills u-active while activeTurns > 0!
+      // P0-3 + P2-3: Two-phase drainAll(timeoutMs, forceAfterTimeout=false) evicts idle hosts with WS grace,
+      // is single-flight, and NEVER kills hosts with activeTurns > 0 OR inFlightHttpRequests > 0!
       disposedEvents.length = 0
       const t0 = Date.now()
       await mgr.acquire(makeTestUser('u-zero-ws'), regularQuota)
       await mgr.acquire(makeTestUser('u-idle-with-ws'), regularQuota)
+      await mgr.acquire(makeTestUser('u-inflight-drain'), regularQuota)
       turnControllers.get('u-idle-with-ws')?.setWs(2)
+      const releaseDrainHttp = mgr.getIfLoaded('u-inflight-drain')!.beginHttpRequest!()
 
       await Promise.all([mgr.drainAll(1_000, false), mgr.drainAll(1_000, false)])
       const zeroEv = disposedEvents.find((e) => e.userId === 'u-zero-ws')
@@ -545,8 +573,11 @@ describe('Block 1 Data-Plane Dynamic Controls & Round-1 C5 Regressions', () => {
       expect(wsEv).toBeDefined()
       expect((wsEv?.at ?? 0) - (zeroEv?.at ?? 0)).toBeGreaterThanOrEqual(200)
       expect(mgr.getIfLoaded('u-active')).toBeDefined()
+      expect(mgr.getIfLoaded('u-inflight-drain')).toBeDefined()
       expect(disposedEvents.some((e) => e.userId === 'u-active')).toBe(false)
+      expect(disposedEvents.some((e) => e.userId === 'u-inflight-drain')).toBe(false)
       expect(Date.now() - t0).toBeGreaterThanOrEqual(800)
+      releaseDrainHttp()
     } finally {
       mgr.resume()
       turnControllers.get('u-active')?.setTurns(0)

@@ -545,19 +545,77 @@ console.log("HTML_V2_LIGHT_CSV_OK workers=" + workers.length);
           },
         ],
       ),
+      makeTurn(
+        'frontend-ops-dashboard',
+        2,
+        'Add Fleet Capacity JSON Snapshot Report & Alert Threshold Filter (Turn 3)',
+        (_runId, _userTag, dir) =>
+          `In \`${dir}/index.html\`, add a \`buildFleetSnapshot(nodes, elThresholdMs)\` helper that returns JSON with total online count, per-slice averages, and any nodes exceeding \`elThresholdMs\`, then verify it outputs clean JSON in Node.`,
+        (_runId, _userTag, dir, marker) => [
+          {
+            reasoning: `Let me inspect the script section of "${dir}/index.html" to locate the module.exports hook before adding buildFleetSnapshot().`,
+            assistantLead: `Reading \`${dir}/index.html\` export block to add \`buildFleetSnapshot()\`.`,
+            toolName: 'grep',
+            args: { pattern: 'exportNodesCsv', path: `${dir}/index.html` },
+          },
+          {
+            reasoning: `Using edit to inject buildFleetSnapshot(nodes, elThresholdMs) into "${dir}/index.html" and export it cleanly alongside filterNodes and exportNodesCsv.`,
+            assistantLead: `Editing \`${dir}/index.html\` to add \`buildFleetSnapshot(nodes, elThresholdMs)\`.`,
+            toolName: 'edit',
+            args: {
+              file_path: `${dir}/index.html`,
+              old_string: 'if (typeof module !== "undefined") module.exports = { INITIAL_NODES, filterNodes, escapeCsvCell, exportNodesCsv };',
+              new_string:
+                'function buildFleetSnapshot(nodes, elThresholdMs = 15) {\n' +
+                '  const online = nodes.filter((n) => n.status === "online");\n' +
+                '  const hotNodes = online.filter((n) => Number(n.el99) >= elThresholdMs).map((n) => n.id);\n' +
+                '  const avgCpu = online.length ? Math.round((online.reduce((s, n) => s + Number(n.cpu), 0) / online.length) * 10) / 10 : 0;\n' +
+                '  return { totalNodes: nodes.length, onlineCount: online.length, avgCpuPct: avgCpu, hotNodes };\n' +
+                '}\n' +
+                'if (typeof module !== "undefined") module.exports = { INITIAL_NODES, filterNodes, escapeCsvCell, exportNodesCsv, buildFleetSnapshot };',
+            },
+          },
+          {
+            reasoning: `Verifying buildFleetSnapshot() extracts accurate fleet counts, averages, and threshold alerts from "${dir}/index.html" and writing fleet_snapshot.json.`,
+            assistantLead: `Verifying \`buildFleetSnapshot()\` and writing \`${dir}/fleet_snapshot.json\`.`,
+            toolName: 'bash',
+            args: {
+              description: 'Verify Turn 3 fleet snapshot JSON export helper',
+              command: [
+                'set -euo pipefail',
+                `cd "${dir}"`,
+                `node - <<'NODE'
+const fs = require("node:fs");
+const html = fs.readFileSync("index.html", "utf8");
+const m = /<script>([\\s\\S]*?)<\\/script>/.exec(html);
+fs.writeFileSync("verify_v3.cjs", m[1]);
+const mod = require("./verify_v3.cjs");
+const snap = mod.buildFleetSnapshot(mod.INITIAL_NODES, 10);
+if (snap.totalNodes !== 6 || snap.onlineCount !== 5 || !Array.isArray(snap.hotNodes) || snap.hotNodes.length < 2) {
+  throw new Error("Unexpected snapshot: " + JSON.stringify(snap));
+}
+fs.writeFileSync("fleet_snapshot.json", JSON.stringify(snap, null, 2));
+console.log("HTML_V3_SNAPSHOT_OK:", JSON.stringify(snap));
+NODE`,
+                `echo "${marker}"`,
+              ].join('\n'),
+            },
+          },
+        ],
+      ),
     ],
   }
 
   const tsEsbuildWidget: RealisticWorkloadDefinition = {
     id: 'frontend-ts-esbuild-widget',
     category: 'frontend-html',
-    title: 'Multi-File TypeScript + esbuild Interactive Capacity & Pricing SPA (with tsc Fix Loop)',
+    title: 'Multi-File TypeScript + esbuild Interactive Capacity & Pricing SPA (with tsc Check)',
     language: 'typescript+html',
     turns: [
       makeTurn(
         'frontend-ts-esbuild-widget',
         0,
-        'Scaffold TypeScript Pricing Calculator & Bundle with esbuild',
+        'Scaffold TypeScript Pricing Calculator, Typecheck with tsc & Bundle with esbuild',
         (_runId, _userTag, dir) =>
           `Create a multi-file TypeScript web calculator under \`${dir}/\` (\`src/calculator.ts\`, \`src/main.ts\`, \`index.html\`) ` +
           `for estimating DSH cluster node cost & capacity across App and VPC Sandbox VMs. Typecheck with \`tsc --noEmit\`, bundle with \`esbuild\`, and test calculations in Node.`,
@@ -598,7 +656,7 @@ console.log("HTML_V2_LIGHT_CSV_OK workers=" + workers.length);
             },
           },
           {
-            reasoning: `Now I will write the browser entry point "${dir}/src/main.ts" and companion "${dir}/index.html" so esbuild can bundle a standalone production widget.`,
+            reasoning: `Now I will write the browser entry point "${dir}/src/main.ts" and companion "${dir}/index.html" so tsc can typecheck and esbuild can bundle a standalone production widget.`,
             assistantLead: `Writing \`${dir}/src/main.ts\` and \`${dir}/index.html\`.`,
             toolName: 'write',
             args: {
@@ -619,8 +677,8 @@ console.log("HTML_V2_LIGHT_CSV_OK workers=" + workers.length);
             },
           },
           {
-            reasoning: `Writing "${dir}/index.html" referencing the esbuild bundle and then compiling with tsc + esbuild in VM-2's heavy bwrap sandbox.`,
-            assistantLead: `Writing \`${dir}/index.html\` and building the TypeScript bundle with \`esbuild\`.`,
+            reasoning: `Writing "${dir}/index.html" referencing the esbuild bundle and then typechecking with tsc + bundling with esbuild in VM-2's heavy bwrap sandbox.`,
+            assistantLead: `Writing \`${dir}/index.html\` and compiling with \`tsc --noEmit\` + \`esbuild\`.`,
             toolName: 'write',
             args: {
               file_path: `${dir}/index.html`,
@@ -628,22 +686,23 @@ console.log("HTML_V2_LIGHT_CSV_OK workers=" + workers.length);
             },
           },
           {
-            reasoning: `Let me run esbuild to bundle src/main.ts into dist/bundle.js (browser IIFE) and dist/bundle.cjs (Node verification) and verify the sizing math.`,
-            assistantLead: `Running \`esbuild\` bundling and verifying calculator outputs.`,
+            reasoning: `Let me run tsc --noEmit (strict typecheck) followed by esbuild bundling into dist/bundle.js (browser IIFE) and dist/bundle.cjs (Node verification) and verify the sizing math.`,
+            assistantLead: `Running \`tsc --noEmit\`, \`esbuild\` bundling, and verifying calculator outputs.`,
             toolName: 'bash',
             args: {
-              description: 'Bundle TypeScript SPA with esbuild and run assertions',
+              description: 'Typecheck with tsc, bundle TypeScript SPA with esbuild, and run assertions',
               command: [
                 'set -euo pipefail',
                 `cd "${dir}"`,
+                'tsc --noEmit --strict --target ES2022 --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --skipLibCheck src/main.ts',
                 'esbuild src/main.ts --bundle --minify --format=iife --outfile=dist/bundle.js',
                 'esbuild src/main.ts --bundle --format=cjs --outfile=dist/bundle.cjs',
-                `node -e '
+                `node - <<'NODE'
 const mod = require("./dist/bundle.cjs");
 const html = mod.renderSummaryCard({ concurrentSessions: 1000, appNodeCores: 8, sandboxNodeCores: 8, annualBilling: true });
 if (!html.includes("2 App + 3 Sandbox") || !html.includes("40 vCPU")) throw new Error("Unexpected card: " + html);
-console.log("ESBUILD_TS_OK:", html);
-'`,
+console.log("TSC_ESBUILD_TS_OK:", html);
+NODE`,
                 `echo "${marker}"`,
               ].join('\n'),
             },
@@ -930,6 +989,52 @@ assert len(waves) == 25 and sum(len(w) for w in waves) == 500
 assert critical_path_length(deps) == 25
 print("DAG_500_STRESS_OK waves=25 nodes=500")
 '`,
+                'PYTHONPATH=. pytest -q',
+                `echo "${marker}"`,
+              ].join('\n'),
+            },
+          },
+        ],
+      ),
+      makeTurn(
+        'repo-debug-py-dag',
+        2,
+        'Add Graphviz DOT Exporter & Verify With Unit Test (Turn 3)',
+        (_runId, _userTag, dir) =>
+          `Add an \`export_graphviz_dot(deps)\` helper to \`${dir}/dag/graph.py\` that emits sorted \`digraph DAG { ... }\` edges, add a unit test in \`${dir}/tests/test_dag.py\`, and verify \`pytest -q\` passes.`,
+        (_runId, _userTag, dir, marker) => [
+          {
+            reasoning: `Let me inspect "${dir}/dag/graph.py" to see the exact ending before adding export_graphviz_dot().`,
+            assistantLead: `Inspecting \`${dir}/dag/graph.py\` to add \`export_graphviz_dot()\`.`,
+            toolName: 'read',
+            args: { file_path: `${dir}/dag/graph.py` },
+          },
+          {
+            reasoning: `Appending export_graphviz_dot(deps) cleanly into "${dir}/dag/graph.py" and verifying its sorted output.`,
+            assistantLead: `Adding \`export_graphviz_dot()\` and verifying with \`pytest\`.`,
+            toolName: 'bash',
+            args: {
+              description: 'Add export_graphviz_dot() and verify DOT output + pytest suite',
+              command: [
+                'set -euo pipefail',
+                `cd "${dir}"`,
+                `cat <<'PY' >> dag/graph.py
+
+def export_graphviz_dot(deps: dict[str, list[str]]) -> str:
+    lines = ["digraph DAG {"]
+    for node in sorted(deps.keys()):
+        for dep in sorted(deps[node]):
+            lines.append(f'  "{dep}" -> "{node}";')
+    lines.append("}")
+    return "\\n".join(lines)
+PY`,
+                `cat <<'PY' >> tests/test_dag.py
+
+def test_export_graphviz_dot():
+    from dag.graph import export_graphviz_dot
+    dot = export_graphviz_dot({"b": ["a"], "c": ["a", "b"], "a": []})
+    assert 'digraph DAG {' in dot and '"a" -> "b";' in dot and '"b" -> "c";' in dot
+PY`,
                 'PYTHONPATH=. pytest -q',
                 `echo "${marker}"`,
               ].join('\n'),
@@ -1258,13 +1363,18 @@ function buildDataAnalyticsWorkloads(): RealisticWorkloadDefinition[] {
               command: [
                 'set -euo pipefail',
                 `cd "${dir}"`,
-                `python3 -c '
+                `python3 - <<'PY'
 import json, sqlite3, pandas as pd
 from scipy import stats
 conn = sqlite3.connect("telemetry.db")
-df = pd.read_sql_query("SELECT ts, el_p99, cpu_pct FROM samples WHERE node = \x27worker-2\x27 ORDER BY ts", conn)
+df = pd.read_sql_query(
+    "SELECT ts, el_p99, cpu_pct FROM samples WHERE node = ? ORDER BY ts",
+    conn,
+    params=("worker-2",),
+)
 conn.close()
-spike = df[df["el_p99"] > 180.0]
+rolling_el = df["el_p99"].rolling(10).mean()
+spike = df[rolling_el > 180.0]
 r, pval = stats.pearsonr(df["el_p99"], df["cpu_pct"])
 out = {
     "spike_count": int(len(spike)),
@@ -1278,7 +1388,7 @@ assert out["spike_count"] >= 60 and 2190 <= out["start_tick"] <= 2220 and 2260 <
 with open("drilldown.json", "w") as f:
     json.dump(out, f, indent=2)
 print("DRILLDOWN_OK:", json.dumps(out))
-'`,
+PY`,
                 `echo "${marker}"`,
               ].join('\n'),
             },
@@ -1334,7 +1444,7 @@ function wrapTerminalBenchAsMultiStep(traj: TrajectoryDefinition): RealisticWork
                 toolName: 'bash',
                 args: {
                   description: `Explore workspace tree for ${traj.officialId}`,
-                  command: 'pwd && ls -la && find . -maxdepth 2 -not -path "*/.*" | head -n 40',
+                  command: 'pwd && ls -la && find . -maxdepth 2 -not -path "*/.*" | sed -n "1,40p"',
                 },
                 paceArgs: true,
               })
@@ -1401,7 +1511,7 @@ function wrapCodingAsMultiTurn(traj: TrajectoryDefinition): RealisticWorkloadDef
             toolName: 'bash',
             args: {
               description: `Verify workspace artifacts for ${traj.officialId}`,
-              command: `set -euo pipefail && find . -maxdepth 2 -type f | head -n 20 && echo "${marker}"`,
+              command: `set -euo pipefail && find . -maxdepth 2 -type f | sed -n "1,20p" && echo "${marker}"`,
             },
           },
         ],

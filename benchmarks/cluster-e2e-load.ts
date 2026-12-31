@@ -688,17 +688,33 @@ async function runRealisticMultiTurnSession(opts: {
   const rpcWith503Retry = async (
     endpoint: string,
     rpcArgs: Record<string, unknown>,
-    hooks?: { onBeforeAttempt?: () => void; onRetry?: () => void },
+    hooks?: {
+      onBeforeAttempt?: () => void
+      onAfterAttempt?: (elapsedMs: number) => void
+      onRetry?: () => void
+      shouldAbort?: () => boolean
+    },
   ): Promise<Awaited<ReturnType<typeof callDshRpc>>> => {
-    let res!: Awaited<ReturnType<typeof callDshRpc>>
+    let res: Awaited<ReturnType<typeof callDshRpc>> = {
+      status: 0,
+      workerNode: null,
+      ok: false,
+      error: { code: 'ABORTED', message: 'Turn settled before RPC attempt' },
+      ms: 0,
+    }
     for (let attempt = 0; attempt <= opts.max503Retries; attempt++) {
+      if (hooks?.shouldAbort?.()) return res
+      const tAttempt = performance.now()
       hooks?.onBeforeAttempt?.()
       res = await callDshRpc(opts.gatewayUrl, opts.token, endpoint, rpcArgs)
+      hooks?.onAfterAttempt?.(performance.now() - tAttempt)
+      if (hooks?.shouldAbort?.()) return res
       if (res.status !== 503 || attempt >= opts.max503Retries) break
       gateway503Retries++
       opts.onGateway503?.()
       hooks?.onRetry?.()
       await sleepBackoff503(res.retryAfterSec)
+      if (hooks?.shouldAbort?.()) return res
     }
     return res
   }
@@ -726,11 +742,17 @@ async function runRealisticMultiTurnSession(opts: {
 
   try {
     // 1. Create ONE persistent session for all turns in this realistic workflow
-    const tCreate = performance.now()
-    const createRes = await rpcWith503Retry('session/create', {
-      request: { workspaceId: opts.workspaceId, agentPreset: 'standard' },
-    })
-    sessionCreateMs = performance.now() - tCreate
+    const createRes = await rpcWith503Retry(
+      'session/create',
+      {
+        request: { workspaceId: opts.workspaceId, agentPreset: 'standard' },
+      },
+      {
+        onAfterAttempt: (ms) => {
+          sessionCreateMs = ms
+        },
+      },
+    )
     if (!createRes.ok) throw new Error(`session/create failed: ${JSON.stringify(createRes.error)}`)
     const sessionId =
       (createRes.value as { sessionId?: string; session?: { id?: string } })?.sessionId ??
@@ -1028,6 +1050,7 @@ async function runRealisticMultiTurnSession(opts: {
                   turnState.promptSentAt = performance.now()
                 },
                 onRetry: () => armTurnTimer(),
+                shouldAbort: () => turnState.settled || Boolean(wsFatalError),
               },
             )
             if (turnState.settled) return

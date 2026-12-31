@@ -20,6 +20,9 @@
 #   docker compose -p dsh-sandbox -f deploy/docker-compose.sandbox-vm.yml --profile bench --env-file /opt/dsh-server/.env.sandbox up -d
 
 x-sandbox-heavy-common: &sandbox-heavy-common
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile.sandbox-heavy
   image: dsh-sandbox-heavy:v2
   restart: unless-stopped
   init: true
@@ -111,7 +114,7 @@ services:
       NODE_ENV: production
       MOCK_LLM_HOST: 0.0.0.0
       MOCK_LLM_PORT: 4900
-      MOCK_LLM_MODEL: tbench-replay-v1
+      MOCK_LLM_MODEL: ${DSH_MOCK_LLM_MODEL:-tbench-replay-v1}
       MOCK_LLM_TTFT_MS: ${MOCK_LLM_TTFT_MS:-320}
       MOCK_LLM_TOK_PER_SEC: ${MOCK_LLM_TOK_PER_SEC:-200}
       NODE_OPTIONS: "--max-old-space-size=512"
