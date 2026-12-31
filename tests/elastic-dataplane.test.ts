@@ -545,9 +545,13 @@ describe('Block 1 Data-Plane Dynamic Controls & Round-1 C5 Regressions', () => {
     const stubWorkerId = `worker-b1-stub-${crypto.randomBytes(3).toString('hex')}`
     const gwNodeId = `gw-b1-${crypto.randomBytes(3).toString('hex')}`
 
+    let upstreamConnections = 0
     const stubWorker = http.createServer((req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ ok: true, path: req.url }))
+    })
+    stubWorker.on('connection', () => {
+      upstreamConnections++
     })
     await new Promise<void>((resolve) => stubWorker.listen(stubWorkerPort, '127.0.0.1', () => resolve()))
 
@@ -598,6 +602,35 @@ describe('Block 1 Data-Plane Dynamic Controls & Round-1 C5 Regressions', () => {
 
     try {
       await publishWorkerState(10)
+
+      // Batch 2 (Keep-Alive pooling): 6 sequential client requests with `Connection: close` MUST NOT
+      // tear down upstream Worker TCP sockets — Gateway must strip hop-by-hop headers & reuse pooled sockets!
+      const connsBefore = upstreamConnections
+      for (let i = 0; i < 6; i++) {
+        const r = await new Promise<number>((resolve, reject) => {
+          const req = http.request(
+            {
+              host: '127.0.0.1',
+              port: gwPort,
+              path: '/api/dsh-server/auth/me',
+              method: 'GET',
+              headers: {
+                cookie: `dsh_session=${encodeURIComponent(adminToken)}`,
+                connection: 'close',
+              },
+              agent: false,
+            },
+            (res) => {
+              res.resume()
+              res.once('end', () => resolve(res.statusCode ?? 0))
+            },
+          )
+          req.on('error', reject)
+          req.end()
+        })
+        expect(r).toBe(200)
+      }
+      expect(upstreamConnections - connsBefore).toBeLessThanOrEqual(2)
 
       // Probe 9A (P1-4 C5 Regression): IP A exhausts per-IP quota (200, 200, 429),
       // while innocent IP B MUST STILL get 200! Also verify /register is covered.

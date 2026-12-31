@@ -22,8 +22,9 @@ x-dsh-common-env: &dsh-common-env
   DSH_SERVER_KEY_ENCRYPTION_SECRET: ${DSH_SERVER_KEY_ENCRYPTION_SECRET:?Set DSH_SERVER_KEY_ENCRYPTION_SECRET in .env}
   DSH_SERVER_TRUSTED_HOSTS: ${DSH_SERVER_TRUSTED_HOSTS:-localhost,127.0.0.1}
   DSH_SERVER_ALLOW_OPEN_SIGNUP: ${DSH_SERVER_ALLOW_OPEN_SIGNUP:-false}
-  DSH_GLOBAL_MAX_ACTIVE_AGENTS: ${DSH_GLOBAL_MAX_ACTIVE_AGENTS:-120}
-  DSH_GLOBAL_MAX_WS_CONNECTIONS: ${DSH_GLOBAL_MAX_WS_CONNECTIONS:-600}
+  DSH_GLOBAL_MAX_ACTIVE_AGENTS: ${DSH_GLOBAL_MAX_ACTIVE_AGENTS:-200}
+  DSH_GLOBAL_MAX_WS_CONNECTIONS: ${DSH_GLOBAL_MAX_WS_CONNECTIONS:-1500}
+  DSH_MAX_WS_PER_USER: ${DSH_MAX_WS_PER_USER:-20}
   DSH_DEFAULT_MAX_ACTIVE_SESSIONS: ${DSH_DEFAULT_MAX_ACTIVE_SESSIONS:-2}
   DSH_DEFAULT_MAX_SUBAGENTS_PER_TREE: ${DSH_DEFAULT_MAX_SUBAGENTS_PER_TREE:-3}
   DSH_DEFAULT_MAX_TOTAL_AGENTS_PER_USER: ${DSH_DEFAULT_MAX_TOTAL_AGENTS_PER_USER:-4}
@@ -46,7 +47,7 @@ services:
     command:
       - postgres
       - -c
-      - max_connections=250
+      - max_connections=400
       - -c
       - shared_buffers=256MB
       - -c
@@ -207,7 +208,7 @@ services:
       WORKER_HOST: 0.0.0.0
       WORKER_PORT: 3081
       DSH_NODE_ENDPOINT_URL: http://worker-1:3081
-      PG_POOL_MAX: ${PG_POOL_MAX:-20}
+      PG_POOL_MAX: ${PG_POOL_MAX:-12}
       NODE_OPTIONS: "--max-old-space-size=1280"
     volumes:
       - dsh_data:/var/lib/dsh-server
@@ -251,7 +252,7 @@ services:
       WORKER_HOST: 0.0.0.0
       WORKER_PORT: 3082
       DSH_NODE_ENDPOINT_URL: http://worker-2:3082
-      PG_POOL_MAX: ${PG_POOL_MAX:-20}
+      PG_POOL_MAX: ${PG_POOL_MAX:-12}
       NODE_OPTIONS: "--max-old-space-size=1280"
     volumes:
       - dsh_data:/var/lib/dsh-server
@@ -274,6 +275,10 @@ services:
     mem_reservation: 512m
     oom_score_adj: -800
     pids_limit: 256
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
     depends_on:
       postgres:
         condition: service_healthy
@@ -312,6 +317,10 @@ services:
     mem_reservation: 384m
     oom_score_adj: -700
     pids_limit: 256
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
     depends_on:
       postgres:
         condition: service_healthy

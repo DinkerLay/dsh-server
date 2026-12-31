@@ -156,12 +156,19 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
   const pool = createPgPool({ connectionString: opts.databaseUrl, max: 16 })
   const store = new DshServerStore(pool, process.env.DSH_USERS_ROOT ?? '/var/lib/dsh-server/users')
   const bus = new RedisClusterBus(opts.redisUrl)
+  const upstreamAgent = new http.Agent({
+    keepAlive: true,
+    keepAliveMsecs: 30_000,
+    maxSockets: 512,
+    maxFreeSockets: 64,
+    scheduling: 'lifo',
+  })
 
   const maxWsConnections = Math.floor(
-    parseFiniteBound(opts.maxWsConnections ?? process.env.DSH_GLOBAL_MAX_WS_CONNECTIONS, 300, 1),
+    parseFiniteBound(opts.maxWsConnections ?? process.env.DSH_GLOBAL_MAX_WS_CONNECTIONS, 1500, 1),
   )
   const maxWsPerUser = Math.floor(
-    parseFiniteBound(opts.maxWsPerUser ?? process.env.DSH_MAX_WS_PER_USER, 10, 1),
+    parseFiniteBound(opts.maxWsPerUser ?? process.env.DSH_MAX_WS_PER_USER, 20, 1),
   )
   const maxBodyBytes = Math.floor(
     parseFiniteBound(opts.maxBodyBytes ?? process.env.DSH_GATEWAY_MAX_BODY_BYTES, 32 * 1024 * 1024, 1024),
@@ -345,11 +352,15 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
         return
       }
       const upstreamBase = new URL(targetBase)
-      // CRITICAL: Strip ALL client-supplied `x-dsh-*` headers before attaching Gateway-signed headers!
+      // CRITICAL: Strip ALL client-supplied `x-dsh-*` headers before attaching Gateway-signed headers,
+      // and strip hop-by-hop `connection`/`keep-alive` headers so client `Connection: close` never tears down pooled upstream sockets!
       const headers: http.OutgoingHttpHeaders = {
         ...stripClientInternalHeaders(req.headers),
         ...extraHeaders,
       }
+      delete headers.connection
+      delete headers['keep-alive']
+      delete headers['proxy-connection']
       if (req.headers.host) headers['x-forwarded-host'] = req.headers.host
       if (!headers['x-forwarded-proto']) headers['x-forwarded-proto'] = 'https'
       if (bodyBuf !== null) {
@@ -368,6 +379,7 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
 
       const proxyReq = http.request(
         {
+          agent: upstreamAgent,
           hostname: upstreamBase.hostname,
           port: upstreamBase.port ? Number(upstreamBase.port) : upstreamBase.protocol === 'https:' ? 443 : 80,
           path: parsedReq.originPath,
@@ -384,6 +396,8 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
             return
           }
           const outHeaders: http.OutgoingHttpHeaders = { ...proxyRes.headers, ...metaHeaders }
+          delete outHeaders.connection
+          delete outHeaders['keep-alive']
           res.writeHead(status, proxyRes.statusMessage, outHeaders)
           proxyRes.pipe(res)
           proxyRes.once('end', () => finish({ ok: status < 500, statusCode: status }))
@@ -906,9 +920,12 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
     }),
   })
 
+  server.keepAliveTimeout = 65_000
+  server.headersTimeout = 66_000
+
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)
-    server.listen(opts.port, opts.host, () => resolve())
+    server.listen(opts.port, opts.host, 1024, () => resolve())
   })
   await reporter.start()
 
@@ -920,6 +937,7 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
       server.close(() => resolve())
       server.closeAllConnections()
     })
+    upstreamAgent.destroy()
     await bus.close()
     await pool.end()
   }
