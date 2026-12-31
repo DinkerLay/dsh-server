@@ -1,13 +1,34 @@
-# `dsh-server` 压力测试、硬隔离验收与双向弹性容量报告（8C16G 分布式集群版）
+# `dsh-server` 压力测试、双机 VPC 拆机、硬隔离验收与双向弹性容量报告
 
-> **最新实机压测日期**：2026-12-31（GCP 洛杉矶 `e2-custom-8-16384` · 8 vCPU / 16 GiB RAM · 两级 systemd cgroup v2 零超卖硬隔离 + 9 容器 HA + 2~5 弹性 Worker + 双活 `bwrap` Sandbox 池）  
+> **最新实机压测日期**：2026-12-31（GCP 洛杉矶双机 VPC 架构：**VM-1 `dsh-server-vm` 8C16G 纯应用+存储 7 容器** + **VM-2 `dsh-sandbox-vm` 8C16G 纯内网无公网 IP 重型沙盒 2 容器**，VPC 内网 NFSv4.2 `0.27ms` RTT）  
 > **详细逐轮实测原始归档**：
-> - 硬隔离破坏性证伪 & 50u×10 全题库 960 题持续补位验收（`c71b285`）：[`tasks/20261231-resource-isolation/history/evidence/la-8c16g-isolation-acceptance.md`](../tasks/20261231-resource-isolation/history/evidence/la-8c16g-isolation-acceptance.md)
+> - **最新 · 双机 VPC 500 并发“真实用户做事”多轮长会话验收（`600/600 = 100%`）**：[`tasks/20261231-vpc-sandbox-workloads/history/evidence/dual-vm-500c-realistic-acceptance.md`](../tasks/20261231-vpc-sandbox-workloads/history/evidence/dual-vm-500c-realistic-acceptance.md)
+> - 单机硬隔离破坏性证伪 & 50u×10 全题库 960 题持续补位验收（`c71b285`）：[`tasks/20261231-resource-isolation/history/evidence/la-8c16g-isolation-acceptance.md`](../tasks/20261231-resource-isolation/history/evidence/la-8c16g-isolation-acceptance.md)
 > - 30→500 阶梯弹性压测基线（`e8cc8ec`）：[`tasks/20261230-elastic-autoscaling/history/evidence/benchmark-report-8c16g.md`](../tasks/20261230-elastic-autoscaling/history/evidence/benchmark-report-8c16g.md)
 
 ---
 
-## 1. 线上 8C16G 分布式集群与两级 cgroup v2 零超卖隔离环境
+## 0. 双机 VPC 拆机 + 纯内网无公网沙盒机 500 并发“真实用户做事”实测（最新）
+
+### 0.1 双机 VPC 生产拓扑（`VPC-1 ~ VPC-6`）
+- **VM-1 (`dsh-server-vm`, `10.168.0.9`, `e2-custom-8-16384`, 8C16G)**：严格 **7 个纯应用+存储容器**（`caddy` / `gateway` / `control-plane` / `postgres` / `redis` / `worker-1` / `worker-2`，**0 本地沙盒**）；两级 systemd cgroup v2 硬隔离，弹性 6 vCPU / 9.5 GiB 100% 专供 Worker 池（`2~5` 台弹性扩缩），Control Plane 启用 `separateSandboxHost=true` 独立调谐双机压力。
+- **VM-2 (`dsh-sandbox-vm`, `10.168.0.10`, `e2-custom-8-16384`, 8C16G, 60GB SSD)**：**非抢占按需 + 零公网 IP（彻底断网隔离）**；运行双活重型沙盒 `sandbox-heavy-1/2`（`Node 24 + tsc + esbuild + vite + NumPy/Pandas/SciPy/Matplotlib/pytest + g++/CMake/SQLite3 + bwrap`，每节点 `6g` / `init: true` / `pids=512` / `8~16` 槽），经 VPC 内网 NFSv4.2（`actimeo=0,lookupcache=none`）挂载共享工作区；双机 `DOCKER-USER` `/32` 锁死内网互访。
+- **零压测污染设计**：`mock-llm`（严格 `200 tok/s`）与压测驱动全部运行在 VM-2，VM-1 承担 **0%** 测试脚本开销。
+
+### 0.2 50 用户 × 10 并发 Session（500 稳态并发）跑满 600 个多轮真实会话结果
+
+| 指标 | 实测数值（`dual-vm-500c-realistic.json`） | 说明 |
+| :--- | :--- | :--- |
+| **会话 / 多轮通过率** | **`600 / 600 PASSED (100.0%)`** · **`1,349 / 1,349 轮 (100.0%)`** | 覆盖 5 大真实工作流 × 84 场景（451 个 2 轮 + 149 个 3 轮）；**`0` `userInitErrors`**（`L-6` 彻底清零） |
+| **5 类真实场景明细** | `frontend-html` **186/186 (468轮)** · `terminal-multistep` **148/148 (296轮)** · `repo-debug-loop` **124/124 (301轮)** · `data-analytics` **89/89 (178轮)** · `coding-multiturn` **53/53 (106轮)** | 含 3 轮前端 HTML/OpenUI、TS `tsc+esbuild`、Python DAG 3 轮 Debug Loop、C++17 `g++ -O2` 2M ops、3 万行 SQLite+Pandas+SciPy+Matplotlib SVG 报告 |
+| **稳态并发与吞吐** | 稳态 **`p50=500 / p95=500 / 峰值=500`**（WS `499`）· 总耗时 **`257.45s`** | **5,678** 次 LLM 调用 · **3,729** 次真实 `bwrap` 执行 · **21.59M** Prompt / **2.17M** Completion Token（~3,619 tok/会话）· 单流 **`200.2 tok/s`** / 聚合 **`8,434.4 tok/s`** |
+| **VM-1 纯应用机水位** | 稳态 CPU **`47%–60%`**（冷启动瞬峰 `90.7%`）· 内存峰值仅 **`26.4%`** · PG **`39 / 400`** 连接 | 受保护 Gateway 峰值仅 **`14.7% CPU (0.29c)`**、**`EL p99 = 23.22 ms`**、RSS `135.5 MB`；`worker-3/4/5` 自动扩缩完全不被 VM-2 满载阻塞（`P1-4` 验证通过） |
+| **VM-2 无公网沙盒机水位** | CPU 峰值 **`100.0%`** · 内存峰值 **`66.1%`** · `SbxRun=24 / Q=59` · Runner RSS `87.1 MB` | 100% 吸收重计算尖峰，对 VM-1 网关/Worker 零波及；双机压后僵尸进程 **`0 / 0`**；外部 `deepseek` 增量严格 **`0`** |
+| **容量与瓶颈诚实复盘** | 前 25s 冷启动波次 50 用户同挤 2 台基线 Worker 触发 956 次 Gateway 503 退避，之后 227s **0 次 503**；500 重负载下真正瓶颈在 **VM-2 8 核沙盒算力（100%）** | VM-1 仍有 >11 GiB 内存和 ~3 核余量（500 并发稳如磐石，日常 ≤300 并发甚至可缩至 `4c 16g`）；冲 **1,000 并发**只需横向再挂第 2 台无公网 8C16G 沙盒机把槽位 `24→48` 线性翻倍 |
+
+---
+
+## 1. 历史单机 8C16G 分布式集群与两级 cgroup v2 零超卖隔离环境
 
 | 项目 | 实测配置 |
 | :--- | :--- |

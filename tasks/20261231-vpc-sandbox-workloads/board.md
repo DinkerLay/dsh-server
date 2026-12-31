@@ -23,7 +23,7 @@
 
 ## 3. 进行中
 
-- **Batch 3 收尾与独立 L2 Review**：全量单测验证后提交 Batch 3，并派发独立只读 Review Subagent（按 `dev-rules-v2` E2 复核 `VPC-1..VPC-6`），获得 `PASS` 后执行双机 VPC 部署与 500 并发“真实做事”压测。
+- 任务已全部完成并验收归档（准备提交最终文档与证据并推送 `origin/main`）。
 
 ---
 
@@ -31,18 +31,19 @@
 
 | 编号 | 问题描述 | 当前状态 | 去向 |
 | :--- | :--- | :--- | :--- |
-| L-6 | `softRebalanceIdle` 缺少近期活跃宽限期与在途 HTTP RPC 保护，导致新 Worker 上线时误驱逐 5 名热用户 | **已在 Batch 2 (`6248eaf`) 修复并通过 C1 改前必红→改后必绿验证** | 待双机 500 并发实测确认 `userInitErrors=0` |
-| N-1 | VPC 内网 NFSv4 适合现阶段共享工作区零改造拆机；未来若需海量 `npm install` 并发小文件 IO，应升级 Remote-FS Seam + 本地 NVMe | 架构演进记录 | 后续 L2 任务 |
+| L-6 | `softRebalanceIdle` 缺少近期活跃宽限期与在途 HTTP RPC 保护，导致新 Worker 上线时误驱逐热用户 | **已彻底关闭**（Batch 2 `6248eaf` + Round-2 PASS + 实机 500 并发 `userInitErrors=0`） | 已归档 |
+| N-1 | VPC 内网 NFSv4.2 适合 1–3 台沙盒机现阶段拆机；未来扩到 5–10 台沙盒机跑海量 `npm install` 时需升级独立存储机 / Remote-FS Seam + 本地 NVMe | 架构演进记录 | 后续 L2 任务 |
+| N-2 | 50 用户全在初始 18s 同时挤入 2 台基线 Worker 时，前 25s 触发 956 次 Gateway 503 退避（之后 227s 为 0）；若常规基线需承载瞬时 500 并发冷启动突发，可将基线 Worker 调为 3 台或开启预热扩容 | 容量规划建议 | 生产调优参考 |
 
 ---
 
 ## 5. 完成
 
 - 任务包初始化：`README.md`、`plan.md`、`board.md` 已创建。
-- **Infra Prep（已完成）**：在 `avid-stratum-455413-m8 / us-west2-b` 创建 `dsh-sandbox-vm`（8C16G `e2-custom-8-16384`, 60GB PD-SSD, VPC `10.168.0.10`），完成 Docker 29.10.2 (systemd cgroup v2)、VPC 内网 NFSv4.2 双向同步验证（`0.267ms` ping / `VPC_NFS_BIDIRECTIONAL_SYNC_OK`）及 VM-1/VM-2 `iptables` `/32` 内网隔离加固。
-- **Batch 1 (`892f706` + VPC 槽位/基准配置补齐)**：完成 `deploy/Dockerfile.sandbox-heavy`、`deploy/docker-compose.app-only.yml`、`deploy/docker-compose.sandbox-vm.yml`、`deploy/docker-compose.bench.vpc.yml` 及全部 `docker compose config` 静态校验。
-- **Batch 2 (`6248eaf`)**：完成 `L-6`（`UserHostManager.beginHttpRequest()` + `rebalanceIdleGraceMs=15_000`）修复及 C1 先红后绿单元测试。
-- **Batch 3**：完成 5 类 108 个“真实用户做事”多轮长会话套件（`benchmarks/realistic-workloads.ts`）、`mock-llm-server.ts` 多轮 `[WORK|...]` 支持、`cluster-e2e-load.ts` 多轮会话驱动与双机独立指标统计。
+- **Infra Prep + Air-Gap 改造**：在 `avid-stratum-455413-m8 / us-west2-b` 创建非抢占按需 `dsh-sandbox-vm`（8C16G `e2-custom-8-16384`, 60GB PD-SSD, VPC `10.168.0.10`），摘除 `external-nat` 公网 IP 变为**纯内网完全断网隔离沙盒机**（实测外网不可达、VM-1 跳板 SSH 可管），配齐 NFSv4.2 `actimeo=0,lookupcache=none` 强一致性挂载与双机 `/32` `DOCKER-USER` 防火墙。
+- **Batch 1~3 + Round-1 修复 + Round-2 Independent L2 Review `PASS` (`389d84e`)**：双机 Compose（`app-only`/`sandbox-vm`/`bench.vpc`）、重型全栈沙盒镜像（`Dockerfile.sandbox-heavy`）、`L-6` 修复与 C1/C5 单测、Control Plane 分机 `separateSandboxHost` 独立调谐、5 类 108 个“真实用户做事”多轮长会话套件及 `bwrap-runner.sh` 生产适配（`MPLBACKEND=Agg`/`/etc/matplotlibrc`/`/etc/fonts`/`PYTHONDONTWRITEBYTECODE=1`/`OPENBLAS_NUM_THREADS=1`）。
+- **双机 VPC 500 并发“真实用户做事”压测验收 (`dual-vm-500c-realistic-acceptance.md`)**：50 用户 × 10 并发 Session 稳态满载 **500/500** 跑完 **600/600 多轮会话（100.0%）、1,349/1,349 轮对话（100.0%）、0 `userInitErrors`、0 僵尸进程、0 外部 DeepSeek 泄漏**；VM-1 稳态仅占 `47%–60% CPU / 26.4% RAM`，Gateway 峰值 `14.7% CPU / EL p99=23.22ms`。
+- **双机纯净生产复原 (`VPC-6`)**：VM-1 严格 7 纯应用容器 + VM-2 严格 2 重型沙盒容器（`mock-llm`、弹性测试 Worker 及临时账号/Key 全部清除），`https://dsh.dongdesign.uk` 健康检查 `200 OK`。
 
 ---
 

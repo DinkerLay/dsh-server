@@ -1,0 +1,364 @@
+{
+  "generatedAt": "2026-12-31T09:14:58.218Z",
+  "dataset": "realistic-multiturn-workloads-v1",
+  "catalog": {
+    "totalOfficialTasks": 2770,
+    "verifiedNativeTasks": 960,
+    "heavySandboxIndexedTasks": 1819,
+    "verifiedBySuite": {
+      "terminal-bench-pro": 27,
+      "terminal-bench-3.0": 1,
+      "terminal-bench-2.0": 15,
+      "humaneval-plus": 156,
+      "mbpp-plus": 365,
+      "aider-polyglot": 74,
+      "bigcodebench": 322
+    },
+    "realisticWorkloadsCount": 108,
+    "realisticByCategory": {
+      "frontend-html": 2,
+      "terminal-multistep": 43,
+      "repo-debug-loop": 2,
+      "data-analytics": 1,
+      "coding-multiturn": 60
+    },
+    "sources": {
+      "terminal-bench-pro": {
+        "repo": "https://github.com/alibaba/terminal-bench-pro",
+        "commit": "874af409da6aafebccbf3bc5bb41a2fa4d78784d"
+      },
+      "terminal-bench-3.0": {
+        "repo": "https://github.com/harbor-framework/terminal-bench",
+        "ref": "v3.0.0",
+        "commit": "2b0442c3c583b710ca8da14c8e601b99f2f1f244"
+      },
+      "terminal-bench-2.0": {
+        "repo": "https://github.com/harbor-framework/terminal-bench-2",
+        "commit": "2fd12b88aafdd04a52c298e3940bcb189f9766d6"
+      },
+      "humaneval-plus": {
+        "release": "https://github.com/evalplus/humanevalplus_release/releases/tag/v0.1.10"
+      },
+      "mbpp-plus": {
+        "release": "https://github.com/evalplus/mbppplus_release/releases/tag/v0.2.0"
+      },
+      "aider-polyglot": {
+        "repo": "https://github.com/Aider-AI/polyglot-benchmark",
+        "commit": "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f"
+      },
+      "bigcodebench": {
+        "dataset": "https://huggingface.co/datasets/bigcode/bigcodebench",
+        "split": "v0.1.4"
+      },
+      "swe-bench-verified": {
+        "dataset": "https://huggingface.co/datasets/SWE-bench/SWE-bench_Verified",
+        "split": "test"
+      }
+    }
+  },
+  "catalogTotalTasks": 108,
+  "config": {
+    "url": "http://10.168.0.9:3080",
+    "workload": "realistic",
+    "realisticCategory": "frontend-html",
+    "mode": "fixed",
+    "drainRounds": 1,
+    "suite": "all",
+    "users": 2,
+    "sessionsPerUser": 2,
+    "tasksPerSession": 1,
+    "targetConcurrentSessions": 4,
+    "seed": 2026123102,
+    "userStaggerMs": 500,
+    "sessionStaggerMs": 300,
+    "thinkMs": 1800,
+    "turnThinkMs": 800,
+    "refillJitterMs": 800,
+    "taskTimeoutMs": 180000,
+    "max503Retries": 0,
+    "configuredTokPerSec": 200,
+    "configuredTtftMs": 320
+  },
+  "outcome": {
+    "totalTasks": 4,
+    "passedTasks": 4,
+    "firstAttemptPassedTasks": 4,
+    "failedTasks": 0,
+    "totalTurnsScheduled": 10,
+    "totalTurnsCompleted": 10,
+    "passRatePct": 100,
+    "firstAttemptPassRatePct": 100,
+    "gateway503Events": 0,
+    "tasksRetriedOn503": 0,
+    "userInitErrors": [],
+    "wallTimeSec": 38.38,
+    "peakConcurrentSessions": 4,
+    "steadyStateConcurrencyP50": 2,
+    "steadyStateConcurrencyP95": 4,
+    "uniqueTasksSampled": 2,
+    "uniqueSuitesCovered": 1,
+    "uniqueCategoriesCovered": 1,
+    "bySuite": {
+      "frontend-html": {
+        "passed": 4,
+        "total": 4,
+        "passRatePct": 100,
+        "turnsPassed": 10,
+        "turnsTotal": 10
+      }
+    },
+    "byMode": {
+      "live-exec": {
+        "passed": 4,
+        "total": 4
+      }
+    },
+    "byDifficulty": {
+      "2-turn": {
+        "passed": 2,
+        "total": 2
+      },
+      "3-turn": {
+        "passed": 2,
+        "total": 2
+      }
+    }
+  },
+  "llmMetrics": {
+    "llmRequests": 44,
+    "toolCallsExecuted": 30,
+    "promptTokens": 165790,
+    "completionTokens": 17166,
+    "avgCompletionTokensPerTask": 4292,
+    "measuredPerStreamTokPerSec": 200.2,
+    "aggregateClusterTokPerSec": 447.3,
+    "peakConcurrentLlmStreams": 10
+  },
+  "latencyMs": {
+    "loginP50": 92.5,
+    "loginP95": 92.5,
+    "sessionCreateP50": 46.4,
+    "sessionCreateP95": 52.3,
+    "ttftP50": 107.3,
+    "ttftP95": 160.5,
+    "taskE2eP50": 37348.7,
+    "taskE2eP95": 37809.6,
+    "taskE2eP99": 37809.6
+  },
+  "clusterPeak": {
+    "samples": 75,
+    "peakCpuPct": 18.7,
+    "peakMemPct": 37.1,
+    "peakAppHostCpuPct": 18.7,
+    "peakAppHostMemPct": 13.7,
+    "peakSandboxHostCpuPct": 11.4,
+    "peakSandboxHostMemPct": 37.1,
+    "peakWorkerRssMb": 404.3,
+    "peakSandboxRssMb": 77.5,
+    "peakEventLoopP99Ms": 21.64,
+    "peakGatewayElP99Ms": 21.32,
+    "peakGatewayRssMb": 87.3,
+    "peakGatewayContainerCpuPct": 1.9,
+    "peakGatewayContainerCpuCores": 0.04,
+    "peakControlPlaneElP99Ms": 21.23,
+    "peakControlPlaneContainerCpuPct": 41.8,
+    "peakActiveWs": 5,
+    "peakRunningSandboxes": 1,
+    "peakQueuedSandboxes": 0,
+    "peakMockActiveStreams": 10,
+    "workerRssByNode": {
+      "worker-1": 328.1,
+      "worker-2": 404.3
+    },
+    "workerDistribution": {
+      "worker-2": 4
+    }
+  },
+  "timeSeries": [
+    {
+      "elapsedSec": 5.1,
+      "done": 0,
+      "passed": 0,
+      "liveRunning": 4,
+      "inBackoff": 0,
+      "queued": 0,
+      "gateway503Events": 0,
+      "hostCpuPct": 9.9,
+      "hostMemPct": 13.6,
+      "appHostCpuPct": 9.9,
+      "appHostMemPct": 13.6,
+      "sandboxHostCpuPct": 5.3,
+      "sandboxHostMemPct": 8.2,
+      "gwContainerCpuPct": 1.8,
+      "gwElP99Ms": 21.27,
+      "workerElP99Ms": 21.38,
+      "sbxRunning": 0,
+      "sbxQueued": 0
+    },
+    {
+      "elapsedSec": 10.2,
+      "done": 0,
+      "passed": 0,
+      "liveRunning": 4,
+      "inBackoff": 0,
+      "queued": 0,
+      "gateway503Events": 0,
+      "hostCpuPct": 18.7,
+      "hostMemPct": 13.6,
+      "appHostCpuPct": 18.7,
+      "appHostMemPct": 13.6,
+      "sandboxHostCpuPct": 6.1,
+      "sandboxHostMemPct": 8.2,
+      "gwContainerCpuPct": 1.9,
+      "gwElP99Ms": 21.28,
+      "workerElP99Ms": 21.38,
+      "sbxRunning": 0,
+      "sbxQueued": 0
+    },
+    {
+      "elapsedSec": 15.3,
+      "done": 0,
+      "passed": 0,
+      "liveRunning": 4,
+      "inBackoff": 0,
+      "queued": 0,
+      "gateway503Events": 0,
+      "hostCpuPct": 12.7,
+      "hostMemPct": 13.6,
+      "appHostCpuPct": 12.7,
+      "appHostMemPct": 13.6,
+      "sandboxHostCpuPct": 5.5,
+      "sandboxHostMemPct": 8.1,
+      "gwContainerCpuPct": 1.2,
+      "gwElP99Ms": 21.23,
+      "workerElP99Ms": 21.59,
+      "sbxRunning": 0,
+      "sbxQueued": 0
+    },
+    {
+      "elapsedSec": 20.4,
+      "done": 2,
+      "passed": 2,
+      "liveRunning": 2,
+      "inBackoff": 0,
+      "queued": 0,
+      "gateway503Events": 0,
+      "hostCpuPct": 10.2,
+      "hostMemPct": 13.7,
+      "appHostCpuPct": 10.2,
+      "appHostMemPct": 13.7,
+      "sandboxHostCpuPct": 5.4,
+      "sandboxHostMemPct": 7.9,
+      "gwContainerCpuPct": 1.7,
+      "gwElP99Ms": 21.28,
+      "workerElP99Ms": 21.2,
+      "sbxRunning": 0,
+      "sbxQueued": 0
+    },
+    {
+      "elapsedSec": 25.6,
+      "done": 2,
+      "passed": 2,
+      "liveRunning": 2,
+      "inBackoff": 0,
+      "queued": 0,
+      "gateway503Events": 0,
+      "hostCpuPct": 8.3,
+      "hostMemPct": 17.4,
+      "appHostCpuPct": 8.3,
+      "appHostMemPct": 13.7,
+      "sandboxHostCpuPct": 6.1,
+      "sandboxHostMemPct": 17.4,
+      "gwContainerCpuPct": 1,
+      "gwElP99Ms": 20,
+      "workerElP99Ms": 21.64,
+      "sbxRunning": 0,
+      "sbxQueued": 0
+    },
+    {
+      "elapsedSec": 30.7,
+      "done": 2,
+      "passed": 2,
+      "liveRunning": 2,
+      "inBackoff": 0,
+      "queued": 0,
+      "gateway503Events": 0,
+      "hostCpuPct": 11.4,
+      "hostMemPct": 26.8,
+      "appHostCpuPct": 7.6,
+      "appHostMemPct": 13.7,
+      "sandboxHostCpuPct": 11.4,
+      "sandboxHostMemPct": 26.8,
+      "gwContainerCpuPct": 1.5,
+      "gwElP99Ms": 21.32,
+      "workerElP99Ms": 21.3,
+      "sbxRunning": 1,
+      "sbxQueued": 0
+    },
+    {
+      "elapsedSec": 35.8,
+      "done": 2,
+      "passed": 2,
+      "liveRunning": 2,
+      "inBackoff": 0,
+      "queued": 0,
+      "gateway503Events": 0,
+      "hostCpuPct": 10.9,
+      "hostMemPct": 37.1,
+      "appHostCpuPct": 7,
+      "appHostMemPct": 13.6,
+      "sandboxHostCpuPct": 10.9,
+      "sandboxHostMemPct": 37.1,
+      "gwContainerCpuPct": 0.8,
+      "gwElP99Ms": 21.28,
+      "workerElP99Ms": 21.43,
+      "sbxRunning": 0,
+      "sbxQueued": 0
+    }
+  ],
+  "perUserSummary": {
+    "user0": {
+      "passed": 2,
+      "total": 2,
+      "worker": "worker-2",
+      "tasks": [
+        "frontend-ts-esbuild-widget",
+        "frontend-ts-esbuild-widget"
+      ]
+    },
+    "user1": {
+      "passed": 2,
+      "total": 2,
+      "worker": "worker-2",
+      "tasks": [
+        "frontend-ops-dashboard",
+        "frontend-ops-dashboard"
+      ]
+    }
+  },
+  "sampledTasks": [
+    {
+      "id": "frontend-ops-dashboard",
+      "officialId": "frontend-ops-dashboard",
+      "suite": "frontend-html",
+      "language": "html+js",
+      "verifierType": "multi-turn-realistic",
+      "execMode": "live-exec",
+      "category": "frontend-html",
+      "difficulty": "3-turn",
+      "sourceUrl": "local://realistic-workloads"
+    },
+    {
+      "id": "frontend-ts-esbuild-widget",
+      "officialId": "frontend-ts-esbuild-widget",
+      "suite": "frontend-html",
+      "language": "typescript+html",
+      "verifierType": "multi-turn-realistic",
+      "execMode": "live-exec",
+      "category": "frontend-html",
+      "difficulty": "2-turn",
+      "sourceUrl": "local://realistic-workloads"
+    }
+  ],
+  "errors": []
+}
