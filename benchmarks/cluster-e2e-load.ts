@@ -83,7 +83,8 @@ interface CliArgs {
 
 function parseArgs(): CliArgs {
   let explicitTimeout = false
-  const args: CliArgs = {
+  let explicitMockModel = Boolean(process.env.DSH_MOCK_LLM_MODEL)
+  const args: CliArgs & { explicitMockModel?: boolean } = {
     url: process.env.BENCH_GATEWAY_URL ?? 'http://127.0.0.1:3080',
     opsUrl: process.env.BENCH_OPS_URL ?? 'http://127.0.0.1:3090',
     mockUrl: process.env.BENCH_MOCK_LLM_URL ?? 'http://mock-llm:4900/v1',
@@ -131,8 +132,10 @@ function parseArgs(): CliArgs {
     if (k === '--url') args.url = v.replace(/\/+$/, '')
     else if (k === '--ops-url') args.opsUrl = v.replace(/\/+$/, '')
     else if (k === '--mock-url') args.mockUrl = v.replace(/\/+$/, '')
-    else if (k === '--mock-model') args.mockModel = v
-    else if (k === '--admin-user') args.adminUser = v
+    else if (k === '--mock-model') {
+      explicitMockModel = true
+      args.mockModel = v
+    } else if (k === '--admin-user') args.adminUser = v
     else if (k === '--admin-pass') args.adminPass = v
     else if (k === '--user-prefix') args.userPrefix = v
     else if (k === '--user-pass') args.userPass = v
@@ -169,6 +172,10 @@ function parseArgs(): CliArgs {
     else if (k === '--suite') args.suite = v.trim() || 'all'
     else if (k === '--exec-filter' && (v === 'all' || v === 'live-exec' || v === 'script-verify')) args.execFilter = v
     else if (k === '--report-out') args.reportOut = v
+  }
+  args.explicitMockModel = explicitMockModel
+  if (args.workload === 'mock-llm' && !explicitMockModel) {
+    args.mockModel = 'mock-llm-v1'
   }
   if ((args.workload === 'realistic' || args.workload === 'mock-llm') && !explicitTimeout) {
     args.taskTimeoutMs = 180_000
@@ -1320,6 +1327,9 @@ async function main() {
   )
 
   const mockBefore = await fetchMockHealth(args.mockUrl)
+  if (args.workload === 'mock-llm' && !(args as { explicitMockModel?: boolean }).explicitMockModel && mockBefore?.model) {
+    args.mockModel = mockBefore.model
+  }
   const targetConcurrentSessions = args.users * args.sessionsPerUser
   const defaultDrainCount =
     args.workload === 'mock-llm'
@@ -1850,7 +1860,10 @@ async function main() {
               sbxQueued: curSbxQ,
             })
           }
-          if ((args.mode === 'drain-pool' || args.workload === 'realistic') && nowMs - lastProgressLogAt >= 15_000) {
+          if (
+            (args.mode === 'drain-pool' || args.workload === 'realistic' || args.workload === 'mock-llm') &&
+            nowMs - lastProgressLogAt >= 15_000
+          ) {
             lastProgressLogAt = nowMs
             const passNow = allResults.filter((r) => r.passed).length
             console.log(
@@ -1938,11 +1951,13 @@ async function main() {
                 item.kind === 'realistic'
                   ? {
                       taskId: item.workload.id,
-                      officialId: item.workload.id,
+                      officialId: item.workload.officialId ?? item.workload.id,
                       suite: item.workload.category,
                       language: item.workload.language,
-                      verifierType: 'multi-turn-realistic',
-                      sourceUrl: 'local://realistic-workloads',
+                      verifierType: item.workload.datasetId
+                        ? `mock-llm:${item.workload.datasetId}`
+                        : 'multi-turn-realistic',
+                      sourceUrl: item.workload.sourceUrl ?? 'local://realistic-workloads',
                       category: item.workload.category,
                       difficulty: `${item.workload.turns.length}-turn`,
                       execMode: 'live-exec' as const,

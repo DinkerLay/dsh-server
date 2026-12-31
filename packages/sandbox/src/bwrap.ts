@@ -86,6 +86,7 @@ export function buildHardenedBwrapArgs(opts: HardenedBwrapOptions): string[] {
   // Allowlisted read-only OS runtime trees (preserving Debian/Ubuntu merged-usr symlinks)
   args.push('--ro-bind', '/usr', '/usr')
   if (existsDir('/usr/local')) args.push('--ro-bind', '/usr/local', '/usr/local')
+  args.push('--ro-bind-try', '/opt/swe-repos', '/opt/swe-repos')
   for (const sysdir of ['/bin', '/sbin', '/lib', '/lib64']) {
     try {
       const st = fs.lstatSync(sysdir)
