@@ -1,0 +1,57 @@
+# Dedicated Lightweight Shared Sandbox Image for VPC Compute Node (VM-2: dsh-sandbox-vm)
+#
+# Lean allowlist-bwrap runtime optimized for high-concurrency, low-latency tasks
+# (filesystem/git metadata, text/JSON/SQLite inspection, stdlib Python finance &
+# synthesis scripts, Node.js HTML structural checks) so heavy compilers / pytest /
+# scientific Python builds NEVER head-of-line block lightweight agent steps.
+#
+# Shares the exact same VPC NFSv4.2 `/var/lib/dsh-server/users/<uid>/workspace` mount
+# as `Dockerfile.sandbox-heavy`, so sequential light -> heavy tasks for the same user
+# operate seamlessly in the identical workspace directory with zero cross-user leakage.
+FROM node:24-bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bc \
+    bubblewrap \
+    ca-certificates \
+    curl \
+    git \
+    jq \
+    python-is-python3 \
+    python3 \
+    python3-yaml \
+    ripgrep \
+    sqlite3 \
+    unzip \
+    util-linux \
+    zip \
+  && rm -rf /var/lib/apt/lists/*
+
+RUN npm install -g pnpm@12.21.0
+
+WORKDIR /app
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
+COPY apps/ ./apps/
+COPY packages/ ./packages/
+COPY plugins/ ./plugins/
+COPY sql/ ./sql/
+
+RUN chmod +x packages/sandbox/scripts/bwrap-runner.sh && pnpm install --frozen-lockfile && pnpm run build
+
+ENV NODE_ENV=production \
+    DSH_SANDBOX_PROFILE=light \
+    DSH_HOME=/var/lib/dsh-server \
+    DSH_USERS_ROOT=/var/lib/dsh-server/users \
+    DSH_SANDBOX_MAX_CONCURRENT_EXEC=24 \
+    DSH_SANDBOX_MAX_CONCURRENT_PER_USER=10 \
+    DSH_SANDBOX_MAX_QUEUED=128 \
+    DSH_SANDBOX_QUEUE_TIMEOUT_MS=60000 \
+    DSH_SANDBOX_MAX_MEMORY_MB=256 \
+    DSH_SANDBOX_MAX_CPU_SEC=30 \
+    DSH_SANDBOX_MAX_PROCS=32 \
+    DSH_SANDBOX_NODE_MAX_OLD_SPACE_MB=256 \
+    NODE_OPTIONS="--max-old-space-size=384"
+
+VOLUME ["/var/lib/dsh-server"]
+
+CMD ["node", "apps/sandbox-runner/dist/server.js"]

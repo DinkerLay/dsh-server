@@ -911,9 +911,12 @@ async function loadCockpit() {
     const coreTxt = n.containerCpuCores != null && isFinite(Number(n.containerCpuCores)) ? (' ' + Number(n.containerCpuCores).toFixed(2) + 'c') : '';
     const cpuTip = hasContainerCpu ? ('容器真实 CPU: ' + cpuPct + '%' + coreTxt + ' · 宿主机 CPU: ' + hostCpu + '%') : ('宿主机 CPU: ' + hostCpu + '%');
     const memPct = Math.min(100, Math.max(0, Number(n.memPct) || 0));
+    const roleBadge = n.nodeRole === 'sandbox'
+      ? '<span class="pill '+(n.sandboxProfile==='light'?'ok':'info')+'">'+esc(n.nodeRole)+':'+esc((n.sandboxProfile||'heavy').toUpperCase())+'</span>'
+      : '<span class="pill info">'+esc(n.nodeRole)+'</span>';
     return '<tr>' +
       '<td class="mono"><strong>'+esc(n.nodeId)+'</strong><span class="node-sub">'+esc(n.endpointUrl.replace(/^https?:\\/\\//,''))+'</span></td>' +
-      '<td><span class="pill info">'+esc(n.nodeRole)+'</span></td>' +
+      '<td>'+roleBadge+'</td>' +
       '<td>'+statusBadge(n.status, n.healthy)+'</td>' +
       '<td title="'+esc(cpuTip)+'"><div class="meter"><span class="mono">'+cpuPct+'%</span><div class="bar-bg"><div class="bar-fill '+barCls(cpuPct)+'" style="width:'+cpuPct+'%"></div></div>'+(coreTxt?'<span class="mono" style="color:var(--muted)">'+esc(coreTxt.trim())+'</span>':'')+'</div></td>' +
       '<td><div class="meter"><span class="mono">'+memPct+'%</span><div class="bar-bg"><div class="bar-fill '+barCls(memPct)+'" style="width:'+memPct+'%"></div></div><span class="mono" style="color:var(--muted)">'+n.nodeRssMb+'M</span></div></td>' +
@@ -930,7 +933,7 @@ async function loadCockpit() {
       '<span class="row">' +
         '<strong>双向弹性协调器</strong>' +
         '<span class="pill '+regCls+'">'+esc(auto.regime)+'</span>' +
-        '<span class="mono">Worker '+auto.config.minWorkers+'~'+auto.config.maxWorkers+' (弹性+'+auto.autoscaledWorkers.length+') · Sandbox '+auto.config.sandboxMinSlots+'~'+auto.config.sandboxMaxSlots+'槽</span>' +
+        '<span class="mono">Worker '+auto.config.minWorkers+'~'+auto.config.maxWorkers+' (弹性+'+auto.autoscaledWorkers.length+') · Heavy '+auto.config.sandboxMinSlots+'~'+auto.config.sandboxMaxSlots+' · Light '+(auto.config.lightSandboxMinSlots||10)+'~'+(auto.config.lightSandboxMaxSlots||32)+'槽</span>' +
         '<span class="pill '+(auto.dockerScaler.available?'ok':'warn')+'">Docker '+(auto.dockerScaler.available?'OK':'降级')+'</span>' +
         '<span style="color:var(--muted)">'+esc(lastAct)+'</span>' +
       '</span>' +
@@ -984,28 +987,38 @@ async function loadCockpit() {
   $('routeCountMeta').textContent = '在线 ' + uSum.onlineWsUsers + ' / 绑定 ' + lastActiveUsers.length;
   renderActiveUsersTable();
 
-  // Row 4 Left: Sandbox Pool Nodes Strip + Live Executions
+  // Row 4 Left: Sandbox Pool Nodes Strip (Dual-Tier Light/Heavy + Fair Queue Telemetry) + Live Executions
+  const pools = sbx.pools || s.sandboxPools;
+  const tierChips = pools
+    ? [
+        '<span class="probe-chip '+(pools.light.onlineNodes>0?'ok':'warn')+'"><span class="pill ok">LIGHT池</span> <span class="mono">'+pools.light.onlineNodes+'节点 · Run '+pools.light.running+'/'+pools.light.capacity+' · Q '+pools.light.queued+'/'+pools.light.maxQueued+' · W95 '+pools.light.queueWaitP95Ms+'ms'+(pools.light.totalTimedOut||pools.light.totalRejectedFull?(' · T/O '+pools.light.totalTimedOut+' Full '+pools.light.totalRejectedFull):'')+'</span></span>',
+        '<span class="probe-chip '+(pools.heavy.onlineNodes>0?'ok':'fail')+'"><span class="pill info">HEAVY池</span> <span class="mono">'+pools.heavy.onlineNodes+'节点 · Run '+pools.heavy.running+'/'+pools.heavy.capacity+' · Q '+pools.heavy.queued+'/'+pools.heavy.maxQueued+' · W95 '+pools.heavy.queueWaitP95Ms+'ms'+(pools.heavy.totalTimedOut||pools.heavy.totalRejectedFull?(' · T/O '+pools.heavy.totalTimedOut+' Full '+pools.heavy.totalRejectedFull):'')+'</span></span>',
+      ]
+    : [];
   $('sbxNodeStrip').innerHTML = sbx.nodes.length === 0
     ? '<span class="pill crit">无在线 Sandbox 节点</span>'
-    : sbx.nodes.map((n) => {
-        const lim = (n.metadata && n.metadata.limits && n.metadata.limits.maxConcurrentGlobal) || (n.metadata && n.metadata.maxConcurrentGlobal) || '-';
+    : tierChips.concat(sbx.nodes.map((n) => {
+        const prof = (n.sandboxProfile || (n.metadata && n.metadata.sandboxProfile) || 'heavy');
+        const lim = (n.metadata && n.metadata.limits && n.metadata.limits.maxConcurrentGlobal) ?? (n.metadata && n.metadata.maxConcurrentGlobal) ?? '-';
+        const maxQ = (n.metadata && n.metadata.limits && n.metadata.limits.maxQueuedGlobal) ?? (n.metadata && n.metadata.maxQueuedGlobal) ?? '-';
         const w95 = (n.metadata && n.metadata.queueWaitP95Ms != null) ? (' · W95 ' + n.metadata.queueWaitP95Ms + 'ms') : '';
         return '<span class="probe-chip '+(n.healthy?'ok':'fail')+'">' +
+          '<span class="pill '+(prof==='light'?'ok':'info')+'">'+esc(String(prof).toUpperCase())+'</span> ' +
           '<strong class="mono">'+esc(n.nodeId)+'</strong> ' +
           statusBadge(n.status, n.healthy) + ' ' +
           (n.metadata && n.metadata.bwrapAvailable ? '<span class="c-ok">bwrap✓</span>' : '<span class="c-warn">bwrap?</span>') +
-          ' <span class="mono">Run '+n.activeSandboxes+'/'+esc(lim)+' · Q '+n.sandboxQueued+esc(w95)+'</span>' +
+          ' <span class="mono">Run '+n.activeSandboxes+'/'+esc(lim)+' · Q '+n.sandboxQueued+'/'+esc(maxQ)+esc(w95)+'</span>' +
         '</span>';
-      }).join('');
+      })).join('');
   $('sbxExecMeta').textContent = '活跃/近期 ' + sbx.executions.length + ' 条';
   $('sbxExecsTbody').innerHTML = sbx.executions.length === 0
     ? '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:14px">当前无活跃或近期沙盒命令</td></tr>'
     : sbx.executions.map((e) => '<tr>' +
         '<td class="mono">'+esc(e.execId.slice(0,12))+'</td>' +
-        '<td class="mono">'+esc(e.sandboxNodeId)+'</td>' +
+        '<td class="mono">'+esc(e.sandboxNodeId)+(e.sandboxProfile?' <span class="pill '+(e.sandboxProfile==='light'?'ok':'info')+'">'+esc(e.sandboxProfile[0].toUpperCase())+'</span>':'')+'</td>' +
         '<td>'+esc(e.username || e.userId)+'</td>' +
         '<td class="mono" style="max-width:170px;overflow:hidden;text-overflow:ellipsis" title="'+esc(e.command)+'">'+esc(e.command)+'</td>' +
-        '<td>'+(e.status==='running'?'<span class="pill ok">RUN</span>':e.status==='killed'?'<span class="pill crit">KILL</span>':e.status==='failed'?'<span class="pill warn">FAIL</span>':'<span class="pill">'+esc(e.status.toUpperCase())+'</span>')+'</td>' +
+        '<td>'+(e.status==='running'?'<span class="pill ok">RUN</span>':e.status==='queued'?'<span class="pill info">QUEUED</span>':e.status==='killed'?'<span class="pill crit">KILL</span>':e.status==='failed'?'<span class="pill warn">FAIL</span>':'<span class="pill">'+esc(e.status.toUpperCase())+'</span>')+'</td>' +
         '<td class="mono">'+(e.durationMs!=null?(e.durationMs+'ms'):'-')+'</td>' +
         '<td>'+(e.status==='running'?'<button class="btn xs danger" onclick="killSandbox(\\''+esc(e.execId)+'\\',\\''+esc(e.sandboxNodeId)+'\\')">SIGKILL</button>':'<span style="color:var(--dim)">exit '+esc(e.exitCode??'-')+'</span>')+'</td>' +
       '</tr>').join('');

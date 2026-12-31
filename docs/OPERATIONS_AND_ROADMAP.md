@@ -38,49 +38,47 @@ sudo docker compose -f deploy/docker-compose.yml --env-file .env --profile tls u
 
 ## 二、已有脚本与测试工具清单
 
-### 1. 数据集与仿真压测套件（`benchmarks/` + `deploy/docker-compose.bench.yml`）
+### 1. 仿真压测套件（对接独立开源 [`DinkerLay/mock-llm`](https://github.com/DinkerLay/mock-llm)）
 
 | 文件 / npm script | 用途 | 关键参数与说明 |
 | :--- | :--- | :--- |
-| [`benchmarks/sync-terminal-bench.ts`](../benchmarks/sync-terminal-bench.ts)<br>`pnpm run bench:sync-dataset` | 从官方仓库 `harbor-framework/terminal-bench-2` 同步全部 **89 道**官方任务到 [`benchmarks/datasets/terminal-bench-2.json`](../benchmarks/datasets/terminal-bench-2.json) | 含真实 `instruction.md`、`task.toml` 难度/分类、`solution/solve.sh`、`tests/` 列表与每题直链；非截断脚本均经 `bash -n` 校验 |
-| [`benchmarks/tbench-trajectories.ts`](../benchmarks/tbench-trajectories.ts) | 定义全部 89 道题的多步推理 + 工具调用轨迹 | 分为 **10 道 `live-exec`**（在用户 `bwrap` 沙盒中真实构建仓库/代码缺陷并执行 `git`/`python3`/`grep` 测试断言）与 **79 道 `script-verify`**（在沙盒写入官方题面与 `solve.sh`，执行 `grep` + `bash -n` + SHA-256 `manifest.json` 校验） |
-| [`benchmarks/mock-llm-server.ts`](../benchmarks/mock-llm-server.ts)<br>`pnpm run bench:mock-llm` | 仿真推理大模型 OpenAI-Compatible SSE 服务端（默认 `200 tok/s`） | 单调时钟精准控速（`MOCK_LLM_TOK_PER_SEC=200`、`MOCK_LLM_TTFT_MS=320`）；流式输出 `delta.reasoning_content` + `delta.content` + 分片 `delta.tool_calls` + 精确 `usage`；检查沙盒真实返回的 `role: "tool"` 输出后才给出 `VERIFIED_PASS` / `VERIFIED_FAIL`；支持 Web UI 人工自由对话 |
-| [`deploy/docker-compose.bench.yml`](../deploy/docker-compose.bench.yml) | Opt-in 压测 Overlay | 在私网拉起 `mock-llm:4900` 并将 `worker-1/2` 的 `DSH_MOCK_LLM_URL` 指向它；压测结束切回仅 `deploy/docker-compose.yml` + `--remove-orphans` 即可零残留恢复生产 |
-| [`benchmarks/cluster-e2e-load.ts`](../benchmarks/cluster-e2e-load.ts)<br>`pnpm run bench:cluster` | 真实多用户 × 多会话随机抽题端到端模拟器（**非破坏性**） | 每用户登录一次复用 Cookie；每用户并发开 K 个会话（如 `10×3=30`）；错峰到达 + 思考间隔；随机洗牌 89 题；走真实 WebSocket `/api/remote.mux` 流式对话与 `bwrap` 沙盒；采集 `/api/ops/*` 指标；退出自动恢复测试用户配额并删除临时 mock key |
+| 独立仓库 [`DinkerLay/mock-llm`](https://github.com/DinkerLay/mock-llm) | 独立开源 OpenAI-Compatible Mock LLM 服务（默认 `200 tok/s`、`mock-llm-v1`） | 内置 8 大类多轮题库注册表、可选公开数据集同步 + C5 真实沙盒证伪、Record & Replay 磁带代理、`/v1/datasets` 与 `/v1/scenarios/sample` |
+| [`deploy/docker-compose.bench.yml`](../deploy/docker-compose.bench.yml) / [`deploy/docker-compose.bench.vpc.yml`](../deploy/docker-compose.bench.vpc.yml) | Opt-in 压测 Overlay | 单机或双机 VPC 模式按需拉起 `dinkerlay/mock-llm:latest` 并将 Worker `DSH_MOCK_LLM_URL` 指向它；压测结束切回生产 compose + `--remove-orphans` 零残留恢复 |
+| [`benchmarks/cluster-e2e-load.ts`](../benchmarks/cluster-e2e-load.ts)<br>`pnpm run bench:cluster` | 真实多用户 × 多会话压测驱动（**非破坏性**） | 仅调用外部 `mock-llm` HTTP API 抽题；每用户登录一次复用 Cookie，支持 `drain-pool` 维持恒定并发，走真实 WebSocket `/api/remote.mux` 与 `bwrap` 沙盒；退出自动恢复测试用户配额并删除临时 mock key |
 | [`benchmarks/load-test.ts`](../benchmarks/load-test.ts)<br>`pnpm run bench` | 底层 PG / Auth / `bwrap` 单组件极限压测 | **危险：会清空目标库！** 仅用于独立测试库 `dsh_bench` |
 
 ### 2. 质量回归与数据库脚本
 
 | 命令 / 文件 | 用途 |
 | :--- | :--- |
-| `pnpm run build && pnpm run typecheck && pnpm test` | 全仓 12 个 workspace 编译、原生 C 沙盒代理编译、全量 TypeScript 校验与 29 项单元/E2E 集成测试（含双网关吊销、RBAC、配额、live `session/event` PG 落盘、C 代理 + Redis 沙盒池、Worker 故障切换） |
+| `pnpm run build && pnpm run typecheck && pnpm test` | 全仓 workspace 编译、原生 C 沙盒代理编译、全量 TypeScript 校验与单元/E2E 集成测试 |
 | `pnpm run test:e2e` | 仅跑 [`tests/cluster-v2.test.ts`](../tests/cluster-v2.test.ts) 全链路集群集成测试 |
 | `pnpm run db:migrate` | 执行 [`packages/storage-pg/src/migrate-cli.ts`](../packages/storage-pg/src/migrate-cli.ts) 幂等同步 PG Schema |
 
-### 3. 常用压测与恢复一键命令（在 LA VM 执行）
+### 3. 常用压测与恢复一键命令
 
-**开启 Mock LLM Overlay：**
+**开启双机 VPC Mock LLM Overlay（VM-2 跑 `mock-llm`，VM-1 零压测负载）：**
 ```bash
-cd /opt/dsh-server
-sudo docker compose -p deploy -f deploy/docker-compose.yml -f deploy/docker-compose.bench.yml \
-  --env-file .env --profile tls up -d
+# VM-2:
+cd /opt/dsh-server && sudo docker compose -p dsh-sandbox -f deploy/docker-compose.sandbox-vm.yml --profile bench --env-file /opt/dsh-server/.env.sandbox up -d
+# VM-1:
+cd /opt/dsh-server && sudo docker compose -p deploy -f deploy/docker-compose.yml -f deploy/docker-compose.isolation.yml -f deploy/docker-compose.app-only.yml -f deploy/docker-compose.bench.vpc.yml --profile tls --env-file /opt/dsh-server/.env up -d --remove-orphans
 ```
 
-**运行 10 用户 × 3 并发会话 × 每会话 2 题（60 次真实会话，200 tok/s，随机抽 89 题）：**
+**运行多用户 × 多会话抽干压测（对接外部 `mock-llm:4900`）：**
 ```bash
-sudo docker exec -i deploy-worker-1-1 ./node_modules/.bin/tsx /app/benchmarks/cluster-e2e-load.ts \
-  --url=http://gateway:3080 --ops-url=http://control-plane:3090 --mock-url=http://mock-llm:4900/v1 \
-  --admin-user=admin --admin-pass=ding1032 --user-prefix=user --user-pass=ding1032 \
-  --users=10 --sessions-per-user=3 --tasks-per-session=2 \
-  --user-stagger-ms=4000 --session-stagger-ms=1500 --think-ms=1800 \
-  --seed=20261230 --cleanup
+sudo docker run --rm --network host -v /opt/dsh-server/benchmarks:/app/benchmarks:ro dsh-sandbox-heavy:v2 \
+  /app/node_modules/.bin/tsx /app/benchmarks/cluster-e2e-load.ts \
+  --url=http://10.168.0.9:3080 --ops-url=http://10.168.0.9:3090 --mock-url=http://10.168.0.10:4900/v1 \
+  --mode=drain-pool --users=50 --sessions-per-user=10 --cleanup
 ```
 
-**压测结束立即恢复干净生产（移除 `mock-llm` 并关闭私有端点开关）：**
+**压测结束立即恢复干净生产：**
 ```bash
-cd /opt/dsh-server
-sudo docker compose -p deploy -f deploy/docker-compose.yml \
-  --env-file .env --profile tls up -d --remove-orphans
+# VM-2:
+cd /opt/dsh-server && sudo docker compose -p dsh-sandbox -f deploy/docker-compose.sandbox-vm.yml --profile bench --env-file /opt/dsh-server/.env.sandbox rm -sf mock-llm
+# VM-1:
+cd /opt/dsh-server && sudo docker compose -p deploy -f deploy/docker-compose.yml -f deploy/docker-compose.isolation.yml -f deploy/docker-compose.app-only.yml --profile tls --env-file /opt/dsh-server/.env up -d --remove-orphans
 ```
 
 ---

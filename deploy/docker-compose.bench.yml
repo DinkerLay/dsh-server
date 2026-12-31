@@ -1,7 +1,7 @@
-# Opt-In Benchmark Overlay: adds a zero-cost Unified 8-Benchmark Replay Mock LLM
-# container (`mock-llm:4900`, 2,770 official tasks / 960 verified-native across 7 suites)
-# on the private cluster network and enables the `openai-compatible` (`tbench-replay-v1`)
-# model route inside Workers ONLY while this overlay is active.
+# Opt-In Benchmark Overlay: attaches the standalone open-source `@dinkerlay/mock-llm`
+# container (`https://github.com/DinkerLay/mock-llm`, 200 tok/s SSE, 8-category multi-turn
+# public datasets) on the private cluster network and enables `mock-llm-v1` inside Workers
+# ONLY while this overlay is active.
 #
 # Normal production deploys (`docker compose -f deploy/docker-compose.yml`) NEVER
 # include this file, keeping production SSRF guards and model catalogs 100% untouched.
@@ -16,11 +16,10 @@
 
 services:
   mock-llm:
-    image: dsh-server:v2
+    image: ${DSH_MOCK_LLM_IMAGE:-dinkerlay/mock-llm:latest}
     restart: unless-stopped
-    command: ["./node_modules/.bin/tsx", "benchmarks/mock-llm-server.ts"]
     cpu_shares: 1024
-    mem_limit: 512m
+    mem_limit: 1g
     oom_score_adj: 300
     pids_limit: 256
     ulimits:
@@ -31,14 +30,19 @@ services:
       NODE_ENV: production
       MOCK_LLM_HOST: 0.0.0.0
       MOCK_LLM_PORT: 4900
-      MOCK_LLM_MODEL: ${DSH_MOCK_LLM_MODEL:-tbench-replay-v1}
+      MOCK_LLM_MODEL: ${DSH_MOCK_LLM_MODEL:-mock-llm-v1}
       MOCK_LLM_TTFT_MS: ${MOCK_LLM_TTFT_MS:-320}
       MOCK_LLM_TOK_PER_SEC: ${MOCK_LLM_TOK_PER_SEC:-200}
-      NODE_OPTIONS: "--max-old-space-size=384"
+      MOCK_LLM_PROFILE: ${MOCK_LLM_PROFILE:-balanced}
+      MOCK_LLM_DATASETS: ${MOCK_LLM_DATASETS:-}
+      MOCK_LLM_CATEGORIES: ${MOCK_LLM_CATEGORIES:-}
+      MOCK_LLM_WEIGHTS: ${MOCK_LLM_WEIGHTS:-}
+      MOCK_LLM_CATALOG_DIR: /app/data/catalog
+      NODE_OPTIONS: "--max-old-space-size=768"
     volumes:
-      - ../benchmarks:/app/benchmarks:ro
+      - ${DSH_MOCK_LLM_DATA_DIR:-/opt/mock-llm/data}:/app/data:ro
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4900/health >/dev/null"]
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:4900/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -56,7 +60,7 @@ services:
         condition: service_healthy
     environment:
       DSH_MOCK_LLM_URL: http://mock-llm:4900/v1
-      DSH_MOCK_LLM_MODEL: ${DSH_MOCK_LLM_MODEL:-tbench-replay-v1}
+      DSH_MOCK_LLM_MODEL: ${DSH_MOCK_LLM_MODEL:-mock-llm-v1}
       DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS: "true"
       DSH_GLOBAL_MAX_ACTIVE_AGENTS: ${DSH_BENCH_MAX_AGENTS:-500}
       DSH_GLOBAL_MAX_WS_CONNECTIONS: ${DSH_BENCH_MAX_WS:-1500}
@@ -68,7 +72,7 @@ services:
         condition: service_healthy
     environment:
       DSH_MOCK_LLM_URL: http://mock-llm:4900/v1
-      DSH_MOCK_LLM_MODEL: ${DSH_MOCK_LLM_MODEL:-tbench-replay-v1}
+      DSH_MOCK_LLM_MODEL: ${DSH_MOCK_LLM_MODEL:-mock-llm-v1}
       DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS: "true"
       DSH_GLOBAL_MAX_ACTIVE_AGENTS: ${DSH_BENCH_MAX_AGENTS:-500}
       DSH_GLOBAL_MAX_WS_CONNECTIONS: ${DSH_BENCH_MAX_WS:-1500}

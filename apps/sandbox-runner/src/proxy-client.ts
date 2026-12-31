@@ -2,16 +2,23 @@
 import http from 'node:http'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { buildServiceAuthHeaders, RedisClusterBus } from '@dsh-server/cluster-core'
+import {
+  buildServiceAuthHeaders,
+  classifySandboxProfile,
+  RedisClusterBus,
+  type SandboxProfile,
+} from '@dsh-server/cluster-core'
 import { encodeFrame, FrameDecoder, FrameType, type SandboxStreamSpec } from './protocol.js'
 
 /**
- * Worker-side thin streaming proxy binary invoked directly by DSH's `ctx.sandbox.confine()`.
+ * Worker-side streaming proxy fallback invoked by DSH's `ctx.sandbox.confine()`
+ * when the native POSIX C binary (`dsh-sandbox-proxy`) is unavailable.
  *
- * The Worker container itself holds ZERO `bwrap` / `SYS_ADMIN` privileges. Instead, every
- * confined command (`bash`, `bash-persistent`, etc.) spawns this proxy, which picks a healthy
- * remote Sandbox Pool node (via Redis or `DSH_SANDBOX_POOL_URL`) and streams stdin/stdout/stderr
- * + signals + exit codes full-duplex over a raw Upgrade tunnel.
+ * Supports two-pass cross-node work-stealing spillover across ordered candidates:
+ *   - Pass 1 (when >1 candidates): sends `X-Dsh-Overflow-Probe: 1` to grab an immediately
+ *     free slot on any candidate node (<1ms hop on 503 busy / 429 full / connect error).
+ *   - Pass 2 (fair queue admission): if every candidate is currently busy, connects without
+ *     the probe header to the least-loaded non-full candidate and waits fairly in its RR queue.
  */
 
 function parseArgs(argv: string[]) {
@@ -22,6 +29,8 @@ function parseArgs(argv: string[]) {
   let workspaceRoot = ''
   let allowNetwork = process.env.DSH_SANDBOX_ALLOW_NETWORK === 'true'
   let sandboxUrl = process.env.DSH_SANDBOX_POOL_URL ?? ''
+  let sandboxUrls: string[] = []
+  let profile: SandboxProfile | undefined
   let cmdIndex = -1
 
   for (let i = 0; i < argv.length; i++) {
@@ -49,8 +58,18 @@ function parseArgs(argv: string[]) {
     } else if (a === '--workspace' && i + 1 < argv.length) {
       workspaceRoot = argv[i + 1]!
       i += 1
+    } else if (a === '--profile' && i + 1 < argv.length) {
+      const p = argv[i + 1]!.trim().toLowerCase()
+      if (p === 'light' || p === 'heavy') profile = p
+      i += 1
     } else if (a === '--sandbox-url' && i + 1 < argv.length) {
       sandboxUrl = argv[i + 1]!
+      i += 1
+    } else if (a === '--sandbox-urls' && i + 1 < argv.length) {
+      sandboxUrls = argv[i + 1]!
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
       i += 1
     } else if (a === '--allow-network') {
       allowNetwork = true
@@ -58,7 +77,7 @@ function parseArgs(argv: string[]) {
   }
 
   const cmd = cmdIndex >= 0 ? argv.slice(cmdIndex) : []
-  return { mode, userId, username, sessionId, workspaceRoot, allowNetwork, sandboxUrl, cmd }
+  return { mode, userId, username, sessionId, workspaceRoot, allowNetwork, sandboxUrl, sandboxUrls, profile, cmd }
 }
 
 function inferUserIdFromPath(targetPath: string, usersRoot: string): { userId: string; ws: string } | null {
@@ -71,19 +90,230 @@ function inferUserIdFromPath(targetPath: string, usersRoot: string): { userId: s
   return { userId: uid, ws: path.join(rootCanon, uid, 'workspace') }
 }
 
-async function resolveSandboxEndpoint(staticUrl: string): Promise<string> {
-  if (staticUrl) return staticUrl
+async function resolveSandboxEndpoints(
+  explicitUrls: readonly string[],
+  staticUrl: string,
+  profile: SandboxProfile,
+): Promise<string[]> {
+  if (explicitUrls.length > 0) return [...explicitUrls]
+  if (staticUrl) {
+    return staticUrl
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  }
   const redisUrl = process.env.REDIS_URL
   if (redisUrl) {
     const bus = new RedisClusterBus(redisUrl)
     try {
-      const node = await bus.pickSandboxNode()
-      if (node) return node.endpointUrl
+      const nodes = await bus.pickSandboxCandidates({ profile, allowLightFallbackToHeavy: true })
+      if (nodes.length > 0) return nodes.map((n) => n.endpointUrl)
+      if (profile === 'heavy') {
+        throw new Error('No online heavy sandbox nodes available in Redis cluster bus')
+      }
     } finally {
       await bus.close()
     }
   }
-  return 'http://127.0.0.1:4100'
+  return ['http://127.0.0.1:4100']
+}
+
+type AttemptOutcome =
+  | { kind: 'done'; code: number }
+  | { kind: 'retryable'; status?: number; reason: string }
+  | { kind: 'fatal'; code: number; reason: string }
+
+function getHandshakeTimeoutMs(): number {
+  const raw = Number(process.env.DSH_SANDBOX_HANDSHAKE_TIMEOUT_MS ?? 2_500)
+  return Number.isFinite(raw) && raw >= 200 && raw <= 15_000 ? Math.floor(raw) : 2_500
+}
+
+function parseEndpointUrl(raw: string): URL | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const normalized = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) ? trimmed : `http://${trimmed}`
+  try {
+    const u = new URL('/internal/sandbox/stream', normalized)
+    if (!u.hostname) return null
+    return u
+  } catch {
+    return null
+  }
+}
+
+function drainStream(stream: NodeJS.WriteStream): Promise<void> {
+  return new Promise((resolve) => {
+    if (stream.destroyed || stream.writableEnded) {
+      resolve()
+      return
+    }
+    stream.write('', () => resolve())
+  })
+}
+
+async function tryEndpointOnce(params: {
+  endpoint: string
+  specHeader: string
+  cwdB64: string
+  probeOnly: boolean
+}): Promise<AttemptOutcome> {
+  const target = parseEndpointUrl(params.endpoint)
+  if (!target) {
+    return { kind: 'retryable', reason: `invalid endpoint URL (${params.endpoint})` }
+  }
+  const authHeaders = buildServiceAuthHeaders()
+  const handshakeTimeoutMs = getHandshakeTimeoutMs()
+
+  return await new Promise<AttemptOutcome>((resolve) => {
+    const hostname =
+      target.hostname.startsWith('[') && target.hostname.endsWith(']')
+        ? target.hostname.slice(1, -1)
+        : target.hostname
+    const req = http.request({
+      hostname,
+      port: target.port ? Number(target.port) : target.protocol === 'https:' ? 443 : 80,
+      path: target.pathname,
+      method: 'GET',
+      agent: false,
+      headers: {
+        connection: 'Upgrade',
+        upgrade: 'dsh-sandbox',
+        'x-dsh-sandbox-spec': params.specHeader,
+        'x-dsh-sandbox-cwd-b64': params.cwdB64,
+        ...(params.probeOnly ? { 'x-dsh-overflow-probe': '1' } : {}),
+        ...authHeaders,
+      },
+    })
+
+    let settled = false
+    let cleanupListeners: (() => void) | null = null
+    const hsTimer = setTimeout(() => {
+      req.destroy(new Error(`handshake timeout after ${handshakeTimeoutMs}ms`))
+    }, handshakeTimeoutMs)
+    hsTimer.unref()
+
+    const clearHsTimer = () => clearTimeout(hsTimer)
+
+    const finish = (outcome: AttemptOutcome) => {
+      if (settled) return
+      settled = true
+      clearHsTimer()
+      if (cleanupListeners) {
+        const fn = cleanupListeners
+        cleanupListeners = null
+        fn()
+      }
+      if (outcome.kind === 'done' || outcome.kind === 'fatal') {
+        process.stdin.pause()
+      }
+      if (outcome.kind === 'done') {
+        void Promise.all([drainStream(process.stdout), drainStream(process.stderr)]).then(() => resolve(outcome))
+      } else {
+        resolve(outcome)
+      }
+    }
+
+    req.on('response', (res) => {
+      clearHsTimer()
+      const status = res.statusCode ?? 0
+      const retryableHdr = String(res.headers['x-dsh-retryable'] ?? '').trim() === '1'
+      const reasonHdr = String(res.headers['x-dsh-queue-reason'] ?? '')
+      res.resume()
+      req.destroy()
+      if (retryableHdr || status === 503 || status === 429 || status === 409) {
+        finish({
+          kind: 'retryable',
+          status,
+          reason: `HTTP ${status}${reasonHdr ? ` (${reasonHdr})` : ''}`,
+        })
+      } else {
+        finish({ kind: 'fatal', code: 126, reason: `HTTP ${status}` })
+      }
+    })
+
+    req.on('error', (err) => {
+      clearHsTimer()
+      finish({ kind: 'retryable', reason: `connect error (${err.message})` })
+    })
+
+    req.on('upgrade', (_res, socket, head) => {
+      clearHsTimer()
+      const decoder = new FrameDecoder()
+      const handleFrame = (type: number, payload: Buffer) => {
+        if (type === FrameType.STDOUT) {
+          process.stdout.write(payload)
+        } else if (type === FrameType.STDERR) {
+          process.stderr.write(payload)
+        } else if (type === FrameType.ERROR) {
+          process.stderr.write(`dsh-sandbox: ${payload.toString('utf8')}\n`)
+        } else if (type === FrameType.EXIT) {
+          try {
+            const info = JSON.parse(payload.toString('utf8')) as { code?: number }
+            socket.end()
+            finish({ kind: 'done', code: typeof info.code === 'number' ? info.code : 1 })
+          } catch {
+            socket.end()
+            finish({ kind: 'done', code: 1 })
+          }
+        }
+      }
+
+      if (head.length > 0) {
+        try {
+          decoder.push(head, handleFrame)
+        } catch (err) {
+          process.stderr.write(`dsh-sandbox-proxy: frame decode error: ${err instanceof Error ? err.message : String(err)}\n`)
+          socket.destroy()
+          finish({ kind: 'done', code: 1 })
+          return
+        }
+      }
+      if (settled) return
+
+      const onStdinData = (chunk: Buffer | string) => {
+        if (!socket.destroyed) {
+          socket.write(encodeFrame(FrameType.STDIN, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
+        }
+      }
+      const onStdinEnd = () => {
+        if (!socket.destroyed) socket.write(encodeFrame(FrameType.STDIN_EOF))
+      }
+      const onSigTerm = () => {
+        if (!socket.destroyed) socket.write(encodeFrame(FrameType.SIGNAL, 'SIGTERM'))
+      }
+      const onSigInt = () => {
+        if (!socket.destroyed) socket.write(encodeFrame(FrameType.SIGNAL, 'SIGINT'))
+      }
+
+      cleanupListeners = () => {
+        process.stdin.off('data', onStdinData)
+        process.stdin.off('end', onStdinEnd)
+        process.off('SIGTERM', onSigTerm)
+        process.off('SIGINT', onSigInt)
+      }
+
+      socket.on('data', (chunk: Buffer) => {
+        try {
+          decoder.push(chunk, handleFrame)
+        } catch (err) {
+          process.stderr.write(`dsh-sandbox-proxy: frame decode error: ${err instanceof Error ? err.message : String(err)}\n`)
+          socket.destroy()
+          finish({ kind: 'done', code: 1 })
+        }
+      })
+
+      socket.on('close', () => finish({ kind: 'done', code: 1 }))
+      socket.on('error', () => finish({ kind: 'done', code: 1 }))
+
+      process.stdin.on('data', onStdinData)
+      process.stdin.on('end', onStdinEnd)
+      process.on('SIGTERM', onSigTerm)
+      process.on('SIGINT', onSigInt)
+      process.stdin.resume()
+    })
+
+    req.end()
+  })
 }
 
 export async function runSandboxProxy(rawArgv: string[]): Promise<number> {
@@ -92,7 +322,6 @@ export async function runSandboxProxy(rawArgv: string[]): Promise<number> {
     process.stderr.write('dsh-sandbox-proxy: missing command after --\n')
     return 126
   }
-  // Allow DSH startup capability probe (`true`) to pass fast
   if (parsed.cmd.length === 1 && parsed.cmd[0] === 'true') {
     return 0
   }
@@ -111,120 +340,66 @@ export async function runSandboxProxy(rawArgv: string[]): Promise<number> {
     if (!parsed.workspaceRoot) parsed.workspaceRoot = inferred.ws
   }
 
-  const endpoint = await resolveSandboxEndpoint(parsed.sandboxUrl)
-  const target = new URL('/internal/sandbox/stream', endpoint)
+  const effectiveProfile =
+    parsed.profile ??
+    classifySandboxProfile(parsed.cmd, {
+      mode: parsed.mode,
+      forceProfile: process.env.DSH_SANDBOX_FORCE_PROFILE,
+    })
+
+  let endpoints: string[]
+  try {
+    endpoints = await resolveSandboxEndpoints(parsed.sandboxUrls, parsed.sandboxUrl, effectiveProfile)
+  } catch (err) {
+    process.stderr.write(`dsh-sandbox-proxy: ${err instanceof Error ? err.message : String(err)}\n`)
+    return 126
+  }
+
   const spec: SandboxStreamSpec = {
     userId: parsed.userId,
     username: parsed.username || undefined,
     sessionId: parsed.sessionId || undefined,
+    profile: effectiveProfile,
     mode: parsed.mode,
     workspaceRoot: parsed.workspaceRoot || path.join(path.resolve(usersRoot), parsed.userId, 'workspace'),
     cwd,
     allowNetwork: parsed.allowNetwork,
     argv: parsed.cmd,
   }
-
   const specHeader = Buffer.from(JSON.stringify(spec), 'utf8').toString('base64')
-  const authHeaders = buildServiceAuthHeaders()
+  const cwdB64 = Buffer.from(cwd, 'utf8').toString('base64')
 
-  return await new Promise<number>((resolve) => {
-    const req = http.request({
-      hostname: target.hostname,
-      port: target.port ? Number(target.port) : target.protocol === 'https:' ? 443 : 80,
-      path: target.pathname,
-      method: 'GET',
-      headers: {
-        connection: 'Upgrade',
-        upgrade: 'dsh-sandbox',
-        'x-dsh-sandbox-spec': specHeader,
-        'x-dsh-sandbox-cwd-b64': Buffer.from(cwd, 'utf8').toString('base64'),
-        ...authHeaders,
-      },
-    })
+  let lastErr = 'no sandbox candidates available'
 
-    let settled = false
-    const done = (code: number) => {
-      if (settled) return
-      settled = true
-      process.stdin.pause()
-      resolve(code)
+  // Pass 1 (Fast Work-Stealing Probe): when multiple candidates exist, probe for an immediately free slot first.
+  if (endpoints.length > 1) {
+    for (const ep of endpoints) {
+      const res = await tryEndpointOnce({ endpoint: ep, specHeader, cwdB64, probeOnly: true })
+      if (res.kind === 'done') return res.code
+      if (res.kind === 'fatal') {
+        process.stderr.write(`dsh-sandbox-proxy: remote sandbox (${ep}) rejected stream: ${res.reason}\n`)
+        return res.code
+      }
+      lastErr = `${ep}: ${res.reason}`
     }
+  }
 
-    req.on('response', (res) => {
-      process.stderr.write(`dsh-sandbox-proxy: remote sandbox rejected stream with HTTP ${res.statusCode}\n`)
-      res.resume()
-      done(126)
-    })
+  // Pass 2 (Fair Queue Admission): enter the least-loaded non-full candidate's per-user RR queue.
+  for (const ep of endpoints) {
+    const res = await tryEndpointOnce({ endpoint: ep, specHeader, cwdB64, probeOnly: false })
+    if (res.kind === 'done') return res.code
+    if (res.kind === 'fatal') {
+      process.stderr.write(`dsh-sandbox-proxy: remote sandbox (${ep}) rejected stream: ${res.reason}\n`)
+      return res.code
+    }
+    lastErr = `${ep}: ${res.reason}`
+  }
 
-    req.on('error', (err) => {
-      process.stderr.write(`dsh-sandbox-proxy: failed to connect to sandbox pool (${endpoint}): ${err.message}\n`)
-      done(126)
-    })
-
-    req.on('upgrade', (_res, socket, head) => {
-      const decoder = new FrameDecoder()
-      const handleFrame = (type: number, payload: Buffer) => {
-        if (type === FrameType.STDOUT) {
-          process.stdout.write(payload)
-        } else if (type === FrameType.STDERR) {
-          process.stderr.write(payload)
-        } else if (type === FrameType.ERROR) {
-          process.stderr.write(`dsh-sandbox: ${payload.toString('utf8')}\n`)
-        } else if (type === FrameType.EXIT) {
-          try {
-            const info = JSON.parse(payload.toString('utf8')) as { code?: number }
-            socket.end()
-            done(typeof info.code === 'number' ? info.code : 1)
-          } catch {
-            socket.end()
-            done(1)
-          }
-        }
-      }
-
-      if (head.length > 0) {
-        try {
-          decoder.push(head, handleFrame)
-        } catch {
-          // ignore
-        }
-      }
-
-      socket.on('data', (chunk: Buffer) => {
-        try {
-          decoder.push(chunk, handleFrame)
-        } catch (err) {
-          process.stderr.write(`dsh-sandbox-proxy: frame decode error: ${err instanceof Error ? err.message : String(err)}\n`)
-          socket.destroy()
-          done(1)
-        }
-      })
-
-      socket.on('close', () => done(1))
-      socket.on('error', () => done(1))
-
-      process.stdin.on('data', (chunk: Buffer | string) => {
-        if (!socket.destroyed) {
-          socket.write(encodeFrame(FrameType.STDIN, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
-        }
-      })
-      process.stdin.on('end', () => {
-        if (!socket.destroyed) socket.write(encodeFrame(FrameType.STDIN_EOF))
-      })
-      process.stdin.resume()
-
-      const forwardSig = (sig: NodeJS.Signals) => {
-        if (!socket.destroyed) socket.write(encodeFrame(FrameType.SIGNAL, sig))
-      }
-      process.on('SIGTERM', () => forwardSig('SIGTERM'))
-      process.on('SIGINT', () => forwardSig('SIGINT'))
-    })
-
-    req.end()
-  })
+  process.stderr.write(`dsh-sandbox-proxy: all sandbox candidates (${endpoints.length}) busy/unavailable (${lastErr})\n`)
+  return 126
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const code = await runSandboxProxy(process.argv.slice(2))
-  process.exit(code)
+  process.exitCode = code
 }

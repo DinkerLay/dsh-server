@@ -453,6 +453,9 @@ export class ClusterNodeReporter {
       nodeRole: this.opts.nodeRole,
       tenancyMode: this.opts.tenancyMode ?? 'multi',
       tier: this.opts.tier ?? 'shared',
+      ...(counts.metadata && (counts.metadata.sandboxProfile === 'light' || counts.metadata.sandboxProfile === 'heavy')
+        ? { sandboxProfile: counts.metadata.sandboxProfile }
+        : {}),
       endpointUrl: this.opts.endpointUrl,
       hostname: os.hostname(),
       status,

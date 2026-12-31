@@ -8,12 +8,15 @@ import path from 'node:path'
 import type { Duplex } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import {
+  classifySandboxProfile,
   ClusterNodeReporter,
   getInternalSecret,
   logWarn,
+  parseSandboxProfile,
   RedisClusterBus,
   verifyServiceAuthHeaders,
   type LiveSandboxExecRecord,
+  type SandboxProfile,
 } from '@dsh-server/cluster-core'
 import { SandboxExecutionQueue } from '@dsh-server/quota'
 import { assertPathInsideRoot, isBwrapAvailable } from '@dsh-server/sandbox'
@@ -38,12 +41,14 @@ export interface SandboxRunnerServerOptions {
   advertiseUrl: string
   dshHome: string
   usersRoot: string
+  sandboxProfile?: SandboxProfile
   redisUrl?: string
   databaseUrl?: string
   bwrapScript?: string
   maxConcurrentGlobal?: number
   maxConcurrentPerUser?: number
   maxQueued?: number
+  queueTimeoutMs?: number
   queueWaitWindowMs?: number
 }
 
@@ -80,11 +85,18 @@ function readJsonBody<T>(req: http.IncomingMessage, maxBytes = 64 * 1024): Promi
 
 export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions) {
   getInternalSecret()
+  const sandboxProfile: SandboxProfile = opts.sandboxProfile
+    ? parseSandboxProfile(opts.sandboxProfile)
+    : parseSandboxProfile(process.env.DSH_SANDBOX_PROFILE ?? 'heavy')
   const bwrapScript = opts.bwrapScript ?? DEFAULT_BWRAP_SCRIPT
   const bwrapOk = isBwrapAvailable()
-  const initialGlobal = opts.maxConcurrentGlobal ?? Number(process.env.DSH_SANDBOX_MAX_CONCURRENT_EXEC ?? 8)
-  const initialPerUser = opts.maxConcurrentPerUser ?? Number(process.env.DSH_SANDBOX_MAX_CONCURRENT_PER_USER ?? 4)
-  const initialQueued = opts.maxQueued ?? Number(process.env.DSH_SANDBOX_MAX_QUEUED ?? 64)
+  const defaultGlobal = sandboxProfile === 'light' ? 24 : 8
+  const defaultPerUser = sandboxProfile === 'light' ? 10 : 4
+  const defaultQueued = sandboxProfile === 'light' ? 128 : 64
+  const initialGlobal = opts.maxConcurrentGlobal ?? Number(process.env.DSH_SANDBOX_MAX_CONCURRENT_EXEC ?? defaultGlobal)
+  const initialPerUser = opts.maxConcurrentPerUser ?? Number(process.env.DSH_SANDBOX_MAX_CONCURRENT_PER_USER ?? defaultPerUser)
+  const initialQueued = opts.maxQueued ?? Number(process.env.DSH_SANDBOX_MAX_QUEUED ?? defaultQueued)
+  const initialQueueTimeout = opts.queueTimeoutMs ?? Number(process.env.DSH_SANDBOX_QUEUE_TIMEOUT_MS ?? 60_000)
   const rawWaitWindow = opts.queueWaitWindowMs ?? Number(process.env.DSH_SANDBOX_QUEUE_WAIT_WINDOW_MS ?? 60_000)
   const queueWaitWindowMs = Number.isFinite(rawWaitWindow) && rawWaitWindow >= 50 ? rawWaitWindow : 60_000
 
@@ -99,7 +111,7 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
     maxConcurrentGlobal: initialGlobal,
     maxConcurrentPerUser: initialPerUser,
     maxQueuedGlobal: initialQueued,
-    queueTimeoutMs: 30_000,
+    queueTimeoutMs: Number.isFinite(initialQueueTimeout) && initialQueueTimeout >= 100 ? initialQueueTimeout : 60_000,
   })
 
   const pruneQueueWaitSamples = (now = Date.now()): void => {
@@ -212,10 +224,16 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
             ok: true,
             nodeId: opts.nodeId,
             nodeRole: 'sandbox',
+            sandboxProfile,
             status: nodeStatus,
             bwrapAvailable: bwrapOk,
             running: qSnap.running,
             queued: qSnap.queued,
+            queuedUsers: qSnap.queuedUsers,
+            totalAdmitted: qSnap.totalAdmitted,
+            totalQueued: qSnap.totalQueued,
+            totalTimedOut: qSnap.totalTimedOut,
+            totalRejectedFull: qSnap.totalRejectedFull,
             queueWaitP95Ms: getQueueWaitP95Ms(),
             limits: qSnap.limits,
             uptimeSec: Math.round(process.uptime()),
@@ -232,10 +250,14 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
           const qSnap = execQueue.getSnapshot()
           sendJson(res, 200, {
             nodeId: opts.nodeId,
+            sandboxProfile,
             status: nodeStatus,
             running: [...active.values()].map((a) => a.record),
             recent: recent.slice(0, 40),
             queued: qSnap.queued,
+            queuedUsers: qSnap.queuedUsers,
+            totalTimedOut: qSnap.totalTimedOut,
+            totalRejectedFull: qSnap.totalRejectedFull,
             queueWaitP95Ms: getQueueWaitP95Ms(),
             limits: qSnap.limits,
           })
@@ -326,7 +348,9 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
       return
     }
     if (nodeStatus === 'draining') {
-      socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
+      socket.end(
+        'HTTP/1.1 503 Service Unavailable\r\nX-Dsh-Retryable: 1\r\nX-Dsh-Queue-Reason: draining\r\nConnection: close\r\n\r\n',
+      )
       return
     }
 
@@ -358,6 +382,33 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
       return
     }
 
+    // Defense-in-depth (INV-2): a `light` sandbox MUST NEVER execute a `heavy` command,
+    // even if a caller omitted `spec.profile`.
+    const effectiveProfile = spec.profile ?? classifySandboxProfile(spec.argv, { mode: spec.mode })
+    if (effectiveProfile === 'heavy' && sandboxProfile === 'light') {
+      socket.end(
+        'HTTP/1.1 409 Conflict\r\nX-Dsh-Retryable: 1\r\nX-Dsh-Queue-Reason: profile-mismatch\r\nConnection: close\r\n\r\n',
+      )
+      return
+    }
+
+    // Pre-upgrade fast work-stealing spillover & backpressure (INV-3):
+    // Reject BEFORE HTTP 101 so multi-endpoint proxies hop to an idle peer in <1ms!
+    const overflowProbe = req.headers['x-dsh-overflow-probe'] === '1'
+    if (overflowProbe && !execQueue.canStart(spec.userId, false)) {
+      socket.end(
+        'HTTP/1.1 503 Service Unavailable\r\nX-Dsh-Retryable: 1\r\nX-Dsh-Queue-Reason: busy\r\nConnection: close\r\n\r\n',
+      )
+      return
+    }
+    if (!execQueue.canStart(spec.userId, false) && !execQueue.canEnqueue()) {
+      execQueue.recordRejectedFull()
+      socket.end(
+        'HTTP/1.1 429 Too Many Requests\r\nX-Dsh-Retryable: 1\r\nX-Dsh-Queue-Reason: full\r\nConnection: close\r\n\r\n',
+      )
+      return
+    }
+
     // Complete raw binary tunnel handshake
     socket.write(
       'HTTP/1.1 101 Switching Protocols\r\nUpgrade: dsh-sandbox\r\nConnection: Upgrade\r\n\r\n',
@@ -373,6 +424,7 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
       execId,
       sandboxNodeId: opts.nodeId,
       sandboxEndpoint: opts.advertiseUrl,
+      sandboxProfile,
       userId: spec.userId,
       username: spec.username,
       sessionId: spec.sessionId,
@@ -507,6 +559,8 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
             DSH_HOME: path.resolve(opts.dshHome),
             DSH_USERS_ROOT: usersRootCanon,
             DSH_SANDBOX_ALLOW_NETWORK: spec.allowNetwork ? 'true' : 'false',
+            DSH_SANDBOX_MAX_MEMORY_MB:
+              process.env.DSH_SANDBOX_MAX_MEMORY_MB ?? (sandboxProfile === 'light' ? '256' : '1024'),
             DSH_SANDBOX_MAX_CPU_SEC: process.env.DSH_SANDBOX_MAX_CPU_SEC ?? '120',
             DSH_SANDBOX_MAX_PROCS: process.env.DSH_SANDBOX_MAX_PROCS ?? '64',
             DSH_SANDBOX_MAX_FILE_BYTES: process.env.DSH_SANDBOX_MAX_FILE_BYTES ?? '268435456',
@@ -633,10 +687,18 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
         sandboxQueued: qSnap.queued,
         activeUsers: Object.keys(qSnap.perUserRunning).length,
         metadata: {
+          sandboxProfile,
           bwrapAvailable: bwrapOk,
           limits: qSnap.limits,
           maxConcurrentGlobal: qSnap.limits.maxConcurrentGlobal,
           maxConcurrentPerUser: qSnap.limits.maxConcurrentPerUser,
+          maxQueuedGlobal: qSnap.limits.maxQueuedGlobal,
+          queueTimeoutMs: qSnap.limits.queueTimeoutMs,
+          queuedUsers: qSnap.queuedUsers,
+          totalAdmitted: qSnap.totalAdmitted,
+          totalQueued: qSnap.totalQueued,
+          totalTimedOut: qSnap.totalTimedOut,
+          totalRejectedFull: qSnap.totalRejectedFull,
           queueWaitP95Ms: getQueueWaitP95Ms(),
         },
       }
@@ -653,7 +715,11 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
       } else if (ev.type === 'resume_node' && ev.nodeId === opts.nodeId) {
         nodeStatus = 'online'
         void reporter.pushHeartbeat()
-      } else if (ev.type === 'set_sandbox_limits' && (!ev.sandboxNodeId || ev.sandboxNodeId === opts.nodeId)) {
+      } else if (
+        ev.type === 'set_sandbox_limits' &&
+        (!ev.sandboxNodeId || ev.sandboxNodeId === opts.nodeId) &&
+        (!ev.sandboxProfile || ev.sandboxProfile === sandboxProfile)
+      ) {
         applyDynamicLimits({
           maxConcurrentGlobal: ev.maxConcurrentGlobal,
           maxConcurrentPerUser: ev.maxConcurrentPerUser,
@@ -681,7 +747,7 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
     await pool?.end()
   }
 
-  return { server, close, killExecution, getActiveCount: () => active.size }
+  return { server, close, killExecution, getActiveCount: () => active.size, sandboxProfile }
 }
 
 // Direct CLI entrypoint
@@ -703,7 +769,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     redisUrl: process.env.REDIS_URL,
     databaseUrl: process.env.DATABASE_URL,
   })
-  console.log(`[sandbox-runner] ${nodeId} listening on ${host}:${port} (advertise=${advertiseUrl})`)
+  console.log(
+    `[sandbox-runner] ${nodeId} (profile=${inst.sandboxProfile}) listening on ${host}:${port} (advertise=${advertiseUrl})`,
+  )
 
   const shutdown = async () => {
     console.log(`[sandbox-runner] ${nodeId} shutting down...`)

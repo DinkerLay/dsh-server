@@ -35,8 +35,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #define FRAME_STDIN     0x01
@@ -51,6 +53,22 @@
 
 static int g_sigpipe[2] = { -1, -1 };
 
+static int64_t monotonic_ms(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
+static int get_handshake_timeout_ms(void) {
+  const char *env = getenv("DSH_SANDBOX_HANDSHAKE_TIMEOUT_MS");
+  if (env && *env) {
+    char *endp = NULL;
+    long v = strtol(env, &endp, 10);
+    if (endp != env && v >= 200 && v <= 15000) return (int)v;
+  }
+  return 2500;
+}
+
 static void handle_signal(int sig) {
   unsigned char b = (sig == SIGINT) ? 2 : 15;
   int saved = errno;
@@ -61,12 +79,79 @@ static void handle_signal(int sig) {
   errno = saved;
 }
 
+static int check_sigpipe(int *out_sig) {
+  if (g_sigpipe[0] < 0) return 0;
+  struct pollfd sp;
+  sp.fd = g_sigpipe[0];
+  sp.events = POLLIN;
+  sp.revents = 0;
+  if (poll(&sp, 1, 0) > 0 && (sp.revents & POLLIN)) {
+    unsigned char b = 15;
+    ssize_t rn = read(g_sigpipe[0], &b, 1);
+    if (rn > 0 && out_sig) *out_sig = (int)b;
+    else if (out_sig) *out_sig = 15;
+    return 1;
+  }
+  return 0;
+}
+
+static int wait_fd_event(int fd, short events, int64_t deadline_ms, int *out_sig) {
+  for (;;) {
+    if (check_sigpipe(out_sig)) return -2;
+    int64_t rem = deadline_ms - monotonic_ms();
+    if (rem <= 0) return -3;
+    struct pollfd pfds[2];
+    nfds_t nfds = 1;
+    pfds[0].fd = fd;
+    pfds[0].events = events;
+    pfds[0].revents = 0;
+    if (g_sigpipe[0] >= 0) {
+      pfds[1].fd = g_sigpipe[0];
+      pfds[1].events = POLLIN;
+      pfds[1].revents = 0;
+      nfds = 2;
+    }
+    int pr = poll(pfds, nfds, (int)(rem > 30000 ? 30000 : rem));
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
+    if (pr == 0) return -3;
+    if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+      unsigned char b = 15;
+      ssize_t rn = read(g_sigpipe[0], &b, 1);
+      if (rn > 0 && out_sig) *out_sig = (int)b;
+      else if (out_sig) *out_sig = 15;
+      return -2;
+    }
+    if (pfds[0].revents & (POLLERR | POLLNVAL)) return -1;
+    if (pfds[0].revents & (events | POLLHUP)) return 0;
+  }
+}
+
 static int write_all(int fd, const void *buf, size_t len) {
   const unsigned char *p = (const unsigned char *)buf;
   while (len > 0) {
     ssize_t n = write(fd, p, len);
     if (n < 0) {
       if (errno == EINTR) continue;
+      return -1;
+    }
+    if (n == 0) return -1;
+    p += (size_t)n;
+    len -= (size_t)n;
+  }
+  return 0;
+}
+
+static int write_all_timeout(int fd, const void *buf, size_t len, int64_t deadline_ms, int *out_sig) {
+  const unsigned char *p = (const unsigned char *)buf;
+  while (len > 0) {
+    int wr = wait_fd_event(fd, POLLOUT, deadline_ms, out_sig);
+    if (wr != 0) return wr;
+    ssize_t n = write(fd, p, len);
+    if (n < 0) {
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
       return -1;
     }
     if (n == 0) return -1;
@@ -95,7 +180,6 @@ static int parse_exit_code(const unsigned char *payload, uint32_t len) {
   if (!tmp) return 1;
   memcpy(tmp, payload, len);
   tmp[len] = '\0';
-
   int code = 1;
   char *pos = strstr(tmp, "\"code\"");
   if (pos) {
@@ -114,7 +198,10 @@ static int parse_exit_code(const unsigned char *payload, uint32_t len) {
   return code;
 }
 
-static int connect_tcp(const char *host, const char *port) {
+/* Returns connected non-blocking sock >= 0, -2 on signal, -3 on timeout, -1 on error. */
+static int connect_tcp_timeout(const char *host, const char *port, int64_t deadline_ms, int *out_sig) {
+  if (check_sigpipe(out_sig)) return -2;
+
   struct addrinfo hints;
   memset(&hints, 0, sizeof(hints));
   hints.ai_family = AF_UNSPEC;
@@ -123,27 +210,55 @@ static int connect_tcp(const char *host, const char *port) {
   struct addrinfo *res = NULL;
   int rc = getaddrinfo(host, port, &hints, &res);
   if (rc != 0) {
-    fprintf(stderr, "dsh-sandbox-proxy: getaddrinfo(%s:%s): %s\n", host, port, gai_strerror(rc));
     return -1;
   }
 
   int sock = -1;
+  int last_rc = -1;
   for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+    if (check_sigpipe(out_sig)) {
+      last_rc = -2;
+      break;
+    }
+    if (monotonic_ms() >= deadline_ms) {
+      last_rc = -3;
+      break;
+    }
     sock = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
     if (sock < 0) continue;
-    if (connect(sock, ai->ai_addr, ai->ai_addrlen) == 0) {
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags >= 0) (void)fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+
+    int cr = connect(sock, ai->ai_addr, ai->ai_addrlen);
+    if (cr == 0) {
       int one = 1;
       (void)setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
       break;
+    }
+    if (errno == EINPROGRESS) {
+      int wr = wait_fd_event(sock, POLLOUT, deadline_ms, out_sig);
+      if (wr == 0) {
+        int so_err = 0;
+        socklen_t so_len = sizeof(so_err);
+        if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 && so_err == 0) {
+          int one = 1;
+          (void)setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+          break;
+        }
+        last_rc = -1;
+      } else {
+        last_rc = wr;
+        close(sock);
+        sock = -1;
+        if (wr == -2) break;
+        continue;
+      }
     }
     close(sock);
     sock = -1;
   }
   freeaddrinfo(res);
-  if (sock < 0) {
-    fprintf(stderr, "dsh-sandbox-proxy: failed to connect to %s:%s (%s)\n", host, port, strerror(errno));
-  }
-  return sock;
+  return (sock >= 0) ? sock : last_rc;
 }
 
 static int ensure_capacity(unsigned char **buf, size_t *cap, size_t need) {
@@ -163,9 +278,21 @@ static int ensure_capacity(unsigned char **buf, size_t *cap, size_t need) {
 static int has_crlf_or_ctl(const char *s) {
   if (!s) return 1;
   for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-    if (*p < 0x20 || *p == 0x7f) return 1;
+    if (*p <= 0x20 || *p == 0x7f) return 1;
   }
   return 0;
+}
+
+static int is_valid_port(const char *p) {
+  if (!p || !*p) return 0;
+  size_t len = strlen(p);
+  if (len == 0 || len > 5) return 0;
+  long val = 0;
+  for (size_t i = 0; i < len; i++) {
+    if (p[i] < '0' || p[i] > '9') return 0;
+    val = val * 10 + (p[i] - '0');
+  }
+  return (val >= 1 && val <= 65535) ? 1 : 0;
 }
 
 static size_t base64_encode(const unsigned char *in, size_t len, char *out) {
@@ -186,9 +313,258 @@ static size_t base64_encode(const unsigned char *in, size_t len, char *out) {
   return j;
 }
 
+#define MAX_ENDPOINTS 16
+
+typedef struct {
+  char host[256];
+  char port[16];
+} SandboxEndpoint;
+
+static int parse_endpoint_token(const char *tok, SandboxEndpoint *out) {
+  if (!tok) return -1;
+  while (*tok == ' ' || *tok == '\t') tok++;
+  size_t tlen = strlen(tok);
+  while (tlen > 0 && (tok[tlen - 1] == ' ' || tok[tlen - 1] == '\t')) tlen--;
+  if (tlen == 0) return -1;
+
+  const char *colon = NULL;
+  if (tok[0] == '[') {
+    const char *rb = (const char *)memchr(tok, ']', tlen);
+    if (!rb || (size_t)(rb - tok) + 1 >= tlen || rb[1] != ':') return -1;
+    size_t hlen = (size_t)(rb - (tok + 1));
+    if (hlen == 0 || hlen >= sizeof(out->host)) return -1;
+    memcpy(out->host, tok + 1, hlen);
+    out->host[hlen] = '\0';
+    colon = rb + 1;
+  } else {
+    for (size_t i = tlen; i > 0; i--) {
+      if (tok[i - 1] == ':') {
+        colon = tok + (i - 1);
+        break;
+      }
+    }
+    if (!colon) return -1;
+    size_t hlen = (size_t)(colon - tok);
+    if (hlen == 0 || hlen >= sizeof(out->host)) return -1;
+    memcpy(out->host, tok, hlen);
+    out->host[hlen] = '\0';
+  }
+  const char *p = colon + 1;
+  size_t plen = (size_t)((tok + tlen) - p);
+  if (plen == 0 || plen >= sizeof(out->port)) return -1;
+  memcpy(out->port, p, plen);
+  out->port[plen] = '\0';
+  if (has_crlf_or_ctl(out->host) || !is_valid_port(out->port)) return -1;
+  return 0;
+}
+
+static int has_retryable_header(const unsigned char *buf, size_t header_end) {
+  size_t pos = 0;
+  /* Skip HTTP status line */
+  while (pos < header_end && buf[pos] != '\n') pos++;
+  if (pos < header_end) pos++;
+  while (pos < header_end) {
+    size_t line_start = pos;
+    while (pos < header_end && buf[pos] != '\n') pos++;
+    size_t line_end = pos;
+    if (pos < header_end) pos++;
+    if (line_end > line_start && buf[line_end - 1] == '\r') line_end--;
+    size_t line_len = line_end - line_start;
+    if (line_len == 0) break;
+    if (line_len >= 16 && strncasecmp((const char *)(buf + line_start), "x-dsh-retryable:", 16) == 0) {
+      size_t v = line_start + 16;
+      while (v < line_end && (buf[v] == ' ' || buf[v] == '\t')) v++;
+      size_t vend = line_end;
+      while (vend > v && (buf[vend - 1] == ' ' || buf[vend - 1] == '\t')) vend--;
+      if (vend - v == 1 && buf[v] == '1') return 1;
+    }
+  }
+  return 0;
+}
+
+/*
+ * Attempts TCP connect + HTTP/1.1 Upgrade handshake against one sandbox endpoint
+ * within `timeout_ms` while remaining cancellable by SIGINT/SIGTERM via g_sigpipe.
+ * Returns:
+ *   0  -> HTTP 101 succeeded (*out_sock in blocking mode, *out_rx_buf populated)
+ *   1  -> Retryable rejection (connect/timeout error, HTTP 503/429/409, or X-Dsh-Retryable: 1)
+ *  -1  -> Fatal non-retryable rejection (e.g. HTTP 400/401/404)
+ *  -2  -> Interrupted by SIGINT/SIGTERM (*out_sig populated)
+ */
+static int try_upgrade_endpoint(
+    const SandboxEndpoint *ep,
+    const char *spec_b64,
+    const char *cwd_b64,
+    const char *auth_ts,
+    const char *auth_sig,
+    int probe_only,
+    int timeout_ms,
+    int *out_sock,
+    unsigned char **out_rx_buf,
+    size_t *out_rx_cap,
+    size_t *out_rx_len,
+    int *out_sig,
+    char *last_err,
+    size_t last_err_cap) {
+  int64_t deadline_ms = monotonic_ms() + timeout_ms;
+  int sock = connect_tcp_timeout(ep->host, ep->port, deadline_ms, out_sig);
+  if (sock < 0) {
+    if (sock == -2) return -2;
+    snprintf(
+        last_err,
+        last_err_cap,
+        "%s:%s %s",
+        ep->host,
+        ep->port,
+        (sock == -3) ? "connect timed out" : "connect failed");
+    return 1;
+  }
+
+  int is_ipv6 = (strchr(ep->host, ':') != NULL) ? 1 : 0;
+  const char *probe_hdr = probe_only ? "X-Dsh-Overflow-Probe: 1\r\n" : "";
+  size_t req_cap = strlen(ep->host) + strlen(ep->port) + strlen(spec_b64) + strlen(cwd_b64) +
+                   strlen(auth_ts) + strlen(auth_sig) + strlen(probe_hdr) + 512;
+  char *req_buf = (char *)malloc(req_cap);
+  if (!req_buf) {
+    close(sock);
+    snprintf(last_err, last_err_cap, "out of memory");
+    return -1;
+  }
+  int req_len = snprintf(
+      req_buf,
+      req_cap,
+      "GET /internal/sandbox/stream HTTP/1.1\r\n"
+      "Host: %s%s%s:%s\r\n"
+      "Connection: Upgrade\r\n"
+      "Upgrade: dsh-sandbox\r\n"
+      "X-Dsh-Sandbox-Spec: %s\r\n"
+      "X-Dsh-Sandbox-Cwd-B64: %s\r\n"
+      "X-Dsh-Service-Ts: %s\r\n"
+      "X-Dsh-Service-Sig: %s\r\n"
+      "%s"
+      "\r\n",
+      is_ipv6 ? "[" : "",
+      ep->host,
+      is_ipv6 ? "]" : "",
+      ep->port,
+      spec_b64,
+      cwd_b64,
+      auth_ts,
+      auth_sig,
+      probe_hdr);
+  if (req_len <= 0 || (size_t)req_len >= req_cap) {
+    free(req_buf);
+    close(sock);
+    snprintf(last_err, last_err_cap, "%s:%s handshake request build failed", ep->host, ep->port);
+    return -1;
+  }
+  int wr = write_all_timeout(sock, req_buf, (size_t)req_len, deadline_ms, out_sig);
+  free(req_buf);
+  if (wr != 0) {
+    close(sock);
+    if (wr == -2) return -2;
+    snprintf(
+        last_err,
+        last_err_cap,
+        "%s:%s %s",
+        ep->host,
+        ep->port,
+        (wr == -3) ? "write handshake timed out" : "write handshake failed");
+    return 1;
+  }
+
+  unsigned char *rx_buf = NULL;
+  size_t rx_cap = 0;
+  size_t rx_len = 0;
+  size_t header_end = 0;
+  while (header_end == 0) {
+    if (rx_len > 65536) {
+      free(rx_buf);
+      close(sock);
+      snprintf(last_err, last_err_cap, "%s:%s oversized handshake header", ep->host, ep->port);
+      return -1;
+    }
+    if (ensure_capacity(&rx_buf, &rx_cap, rx_len + 4096) != 0) {
+      free(rx_buf);
+      close(sock);
+      snprintf(last_err, last_err_cap, "out of memory");
+      return -1;
+    }
+    int rr = wait_fd_event(sock, POLLIN, deadline_ms, out_sig);
+    if (rr != 0) {
+      free(rx_buf);
+      close(sock);
+      if (rr == -2) return -2;
+      snprintf(
+          last_err,
+          last_err_cap,
+          "%s:%s %s",
+          ep->host,
+          ep->port,
+          (rr == -3) ? "handshake timed out" : "read handshake poll error");
+      return 1;
+    }
+    ssize_t n = read(sock, rx_buf + rx_len, 4096);
+    if (n < 0) {
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+      free(rx_buf);
+      close(sock);
+      snprintf(last_err, last_err_cap, "%s:%s read handshake error", ep->host, ep->port);
+      return 1;
+    }
+    if (n == 0) {
+      free(rx_buf);
+      close(sock);
+      snprintf(last_err, last_err_cap, "%s:%s closed during handshake", ep->host, ep->port);
+      return 1;
+    }
+    rx_len += (size_t)n;
+    for (size_t i = 0; i + 3 < rx_len; i++) {
+      if (rx_buf[i] == '\r' && rx_buf[i + 1] == '\n' && rx_buf[i + 2] == '\r' && rx_buf[i + 3] == '\n') {
+        header_end = i + 4;
+        break;
+      }
+    }
+  }
+
+  if (header_end >= 13 &&
+      memcmp(rx_buf, "HTTP/1.1 101", 12) == 0 &&
+      (rx_buf[12] == ' ' || rx_buf[12] == '\r' || rx_buf[12] == '\n')) {
+    /* Restore blocking mode for full-duplex binary frame streaming (may wait up to 60s in Pass 2 queue). */
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags >= 0) (void)fcntl(sock, F_SETFL, flags & ~O_NONBLOCK);
+    size_t leftover = rx_len - header_end;
+    if (leftover > 0) {
+      memmove(rx_buf, rx_buf + header_end, leftover);
+    }
+    *out_sock = sock;
+    *out_rx_buf = rx_buf;
+    *out_rx_cap = rx_cap;
+    *out_rx_len = leftover;
+    return 0;
+  }
+
+  size_t line_len = 0;
+  while (line_len < header_end && rx_buf[line_len] != '\r' && rx_buf[line_len] != '\n') line_len++;
+  int status_code = 0;
+  if (line_len >= 12 && memcmp(rx_buf, "HTTP/1.", 7) == 0) {
+    status_code = atoi((const char *)rx_buf + 9);
+  }
+  int retryable = (status_code == 503 || status_code == 429 || status_code == 409) ? 1 : 0;
+  if (!retryable && has_retryable_header(rx_buf, header_end)) {
+    retryable = 1;
+  }
+
+  snprintf(last_err, last_err_cap, "%s:%s rejected: %.*s", ep->host, ep->port, (int)line_len, (const char *)rx_buf);
+  free(rx_buf);
+  close(sock);
+  return retryable ? 1 : -1;
+}
+
 int main(int argc, char **argv) {
   const char *host = NULL;
   const char *port = NULL;
+  const char *endpoints_csv = NULL;
   const char *auth_ts = NULL;
   const char *auth_sig = NULL;
   const char *spec_b64 = NULL;
@@ -200,6 +576,8 @@ int main(int argc, char **argv) {
       host = argv[++i];
     } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
       port = argv[++i];
+    } else if (strcmp(argv[i], "--endpoints") == 0 && i + 1 < argc) {
+      endpoints_csv = argv[++i];
     } else if (strcmp(argv[i], "--auth-ts") == 0 && i + 1 < argc) {
       auth_ts = argv[++i];
     } else if (strcmp(argv[i], "--auth-sig") == 0 && i + 1 < argc) {
@@ -209,12 +587,46 @@ int main(int argc, char **argv) {
     }
   }
 
-  if (!host || !port || !auth_ts || !auth_sig || !spec_b64) {
-    fprintf(stderr, "dsh-sandbox-proxy: missing required arguments (--host --port --auth-ts --auth-sig --spec-b64)\n");
+  SandboxEndpoint endpoints[MAX_ENDPOINTS];
+  int num_endpoints = 0;
+
+  if (endpoints_csv && *endpoints_csv) {
+    char *copy = strdup(endpoints_csv);
+    if (!copy) return 126;
+    char *saveptr = NULL;
+    for (char *tok = strtok_r(copy, ",", &saveptr); tok != NULL && num_endpoints < MAX_ENDPOINTS; tok = strtok_r(NULL, ",", &saveptr)) {
+      if (parse_endpoint_token(tok, &endpoints[num_endpoints]) == 0) {
+        num_endpoints++;
+      }
+    }
+    free(copy);
+  }
+  if (num_endpoints == 0 && host && port) {
+    size_t hlen = strlen(host);
+    const char *hstart = host;
+    if (hlen >= 2 && host[0] == '[' && host[hlen - 1] == ']') {
+      hstart = host + 1;
+      hlen -= 2;
+    }
+    if (hlen == 0 || hlen >= sizeof(endpoints[0].host) || !is_valid_port(port)) {
+      fprintf(stderr, "dsh-sandbox-proxy: invalid --host/--port arguments\n");
+      return 126;
+    }
+    memcpy(endpoints[0].host, hstart, hlen);
+    endpoints[0].host[hlen] = '\0';
+    if (has_crlf_or_ctl(endpoints[0].host)) {
+      fprintf(stderr, "dsh-sandbox-proxy: invalid --host/--port arguments\n");
+      return 126;
+    }
+    strcpy(endpoints[0].port, port);
+    num_endpoints = 1;
+  }
+
+  if (num_endpoints == 0 || !auth_ts || !auth_sig || !spec_b64) {
+    fprintf(stderr, "dsh-sandbox-proxy: missing required arguments (--endpoints or --host --port, --auth-ts, --auth-sig, --spec-b64)\n");
     return 126;
   }
-  if (has_crlf_or_ctl(host) || has_crlf_or_ctl(port) || has_crlf_or_ctl(auth_ts) ||
-      has_crlf_or_ctl(auth_sig) || has_crlf_or_ctl(spec_b64)) {
+  if (has_crlf_or_ctl(auth_ts) || has_crlf_or_ctl(auth_sig) || has_crlf_or_ctl(spec_b64)) {
     fprintf(stderr, "dsh-sandbox-proxy: invalid control characters in header arguments\n");
     return 126;
   }
@@ -241,106 +653,67 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
   }
 
-  int sock = connect_tcp(host, port);
-  if (sock < 0) return 126;
-
   char cwd_buf[PATH_MAX];
   const char *cwd = getcwd(cwd_buf, sizeof(cwd_buf));
   if (!cwd) cwd = "";
   size_t cwd_len = strlen(cwd);
   size_t cwd_b64_cap = ((cwd_len + 2) / 3) * 4 + 4;
   char *cwd_b64 = (char *)malloc(cwd_b64_cap);
-  if (!cwd_b64) {
-    close(sock);
-    return 126;
-  }
+  if (!cwd_b64) return 126;
   base64_encode((const unsigned char *)cwd, cwd_len, cwd_b64);
 
-  size_t req_cap = strlen(host) + strlen(port) + strlen(spec_b64) + strlen(cwd_b64) + strlen(auth_ts) + strlen(auth_sig) + 512;
-  char *req_buf = (char *)malloc(req_cap);
-  if (!req_buf) {
-    free(cwd_b64);
-    close(sock);
-    return 126;
-  }
-  int req_len = snprintf(
-      req_buf,
-      req_cap,
-      "GET /internal/sandbox/stream HTTP/1.1\r\n"
-      "Host: %s:%s\r\n"
-      "Connection: Upgrade\r\n"
-      "Upgrade: dsh-sandbox\r\n"
-      "X-Dsh-Sandbox-Spec: %s\r\n"
-      "X-Dsh-Sandbox-Cwd-B64: %s\r\n"
-      "X-Dsh-Service-Ts: %s\r\n"
-      "X-Dsh-Service-Sig: %s\r\n"
-      "\r\n",
-      host, port, spec_b64, cwd_b64, auth_ts, auth_sig);
-  free(cwd_b64);
-  if (req_len <= 0 || (size_t)req_len >= req_cap || write_all(sock, req_buf, (size_t)req_len) != 0) {
-    fprintf(stderr, "dsh-sandbox-proxy: failed writing upgrade handshake\n");
-    free(req_buf);
-    close(sock);
-    return 126;
-  }
-  free(req_buf);
-
-  /* Read HTTP/1.1 101 Switching Protocols response headers */
+  int sock = -1;
   unsigned char *rx_buf = NULL;
   size_t rx_cap = 0;
   size_t rx_len = 0;
-  size_t header_end = 0;
-  while (header_end == 0) {
-    if (rx_len > 65536) {
-      fprintf(stderr, "dsh-sandbox-proxy: oversized HTTP upgrade response header\n");
-      free(rx_buf);
-      close(sock);
-      return 126;
-    }
-    if (ensure_capacity(&rx_buf, &rx_cap, rx_len + 4096) != 0) {
-      free(rx_buf);
-      close(sock);
-      return 126;
-    }
-    ssize_t n = read(sock, rx_buf + rx_len, 4096);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      fprintf(stderr, "dsh-sandbox-proxy: read error during handshake: %s\n", strerror(errno));
-      free(rx_buf);
-      close(sock);
-      return 126;
-    }
-    if (n == 0) {
-      fprintf(stderr, "dsh-sandbox-proxy: remote sandbox closed connection during handshake\n");
-      free(rx_buf);
-      close(sock);
-      return 126;
-    }
-    rx_len += (size_t)n;
-    for (size_t i = 0; i + 3 < rx_len; i++) {
-      if (rx_buf[i] == '\r' && rx_buf[i + 1] == '\n' && rx_buf[i + 2] == '\r' && rx_buf[i + 3] == '\n') {
-        header_end = i + 4;
-        break;
+  int sig_received = 0;
+  int hs_timeout_ms = get_handshake_timeout_ms();
+  char last_err[512];
+  last_err[0] = '\0';
+
+  /* Pass 1 (Fast Work-Stealing Probe): when multiple candidates exist, grab any immediately free slot first. */
+  if (num_endpoints > 1) {
+    for (int i = 0; i < num_endpoints; i++) {
+      int r = try_upgrade_endpoint(
+          &endpoints[i], spec_b64, cwd_b64, auth_ts, auth_sig, 1, hs_timeout_ms,
+          &sock, &rx_buf, &rx_cap, &rx_len, &sig_received, last_err, sizeof(last_err));
+      if (r == 0) break;
+      if (r == -2) {
+        free(cwd_b64);
+        return 128 + (sig_received > 0 ? sig_received : 15);
+      }
+      if (r < 0) {
+        fprintf(stderr, "dsh-sandbox-proxy: %s\n", last_err);
+        free(cwd_b64);
+        return 126;
       }
     }
   }
 
-  /* Verify status line starts with HTTP/1.1 101 */
-  if (header_end < 12 || memcmp(rx_buf, "HTTP/1.1 101", 12) != 0) {
-    size_t line_len = 0;
-    while (line_len < header_end && rx_buf[line_len] != '\r' && rx_buf[line_len] != '\n') line_len++;
-    fprintf(stderr, "dsh-sandbox-proxy: remote sandbox rejected stream: %.*s\n", (int)line_len, (const char *)rx_buf);
-    free(rx_buf);
-    close(sock);
+  /* Pass 2 (Global Fair Queue Admission): if all candidates were busy, queue fairly on the least-loaded non-full node. */
+  if (sock < 0) {
+    for (int i = 0; i < num_endpoints; i++) {
+      int r = try_upgrade_endpoint(
+          &endpoints[i], spec_b64, cwd_b64, auth_ts, auth_sig, 0, hs_timeout_ms,
+          &sock, &rx_buf, &rx_cap, &rx_len, &sig_received, last_err, sizeof(last_err));
+      if (r == 0) break;
+      if (r == -2) {
+        free(cwd_b64);
+        return 128 + (sig_received > 0 ? sig_received : 15);
+      }
+      if (r < 0) {
+        fprintf(stderr, "dsh-sandbox-proxy: %s\n", last_err);
+        free(cwd_b64);
+        return 126;
+      }
+    }
+  }
+  free(cwd_b64);
+
+  if (sock < 0) {
+    fprintf(stderr, "dsh-sandbox-proxy: all %d sandbox candidates unavailable (%s)\n", num_endpoints, last_err);
     return 126;
   }
-
-  /* Shift any pipelined frame bytes past the HTTP response headers to offset 0 */
-  size_t leftover = rx_len - header_end;
-  if (leftover > 0) {
-    memmove(rx_buf, rx_buf + header_end, leftover);
-  }
-  rx_len = leftover;
 
   int exit_code = 1;
   int got_exit = 0;

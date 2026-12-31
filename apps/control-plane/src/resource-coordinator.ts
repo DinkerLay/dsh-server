@@ -1,8 +1,10 @@
 import {
   buildServiceAuthHeaders,
   logWarn,
+  readNodeSandboxProfile,
   type LiveNodeHeartbeat,
   type RedisClusterBus,
+  type SandboxProfile,
 } from '@dsh-server/cluster-core'
 import type { DshServerStore } from '@dsh-server/storage-pg'
 import type { AutoscaledContainerInfo, ElasticNodeScaler, ScalerAvailability } from './docker-scaler.js'
@@ -21,6 +23,11 @@ export interface AutoscalerConfig {
   sandboxMaxSlots: number
   sandboxPerUserMin: number
   sandboxPerUserMax: number
+  lightSandboxMinSlots?: number
+  lightSandboxBaseSlots?: number
+  lightSandboxMaxSlots?: number
+  lightSandboxPerUserMin?: number
+  lightSandboxPerUserMax?: number
   workerScaleUpElP99Ms: number
   workerScaleUpAgentsPerWorker: number
   workerScaleUpUsersPerWorker: number
@@ -58,6 +65,20 @@ export function readDefaultAutoscaleConfig(env: NodeJS.ProcessEnv = process.env)
     sandboxPerUserMin,
     Math.floor(finiteNum(env.DSH_AUTOSCALE_SBX_PER_USER_MAX, 4, 1, 32)),
   )
+  const lightSandboxMinSlots = Math.floor(finiteNum(env.DSH_AUTOSCALE_LIGHT_SBX_MIN_SLOTS, 10, 2, 48))
+  const lightSandboxBaseSlots = Math.max(
+    lightSandboxMinSlots,
+    Math.floor(finiteNum(env.DSH_AUTOSCALE_LIGHT_SBX_BASE_SLOTS, 24, 4, 64)),
+  )
+  const lightSandboxMaxSlots = Math.max(
+    lightSandboxBaseSlots,
+    Math.floor(finiteNum(env.DSH_AUTOSCALE_LIGHT_SBX_MAX_SLOTS, 32, 4, 64)),
+  )
+  const lightSandboxPerUserMin = Math.floor(finiteNum(env.DSH_AUTOSCALE_LIGHT_SBX_PER_USER_MIN, 4, 1, 32))
+  const lightSandboxPerUserMax = Math.max(
+    lightSandboxPerUserMin,
+    Math.floor(finiteNum(env.DSH_AUTOSCALE_LIGHT_SBX_PER_USER_MAX, 12, 2, 32)),
+  )
   return {
     enabled: env.DSH_AUTOSCALE_ENABLED !== 'false',
     separateSandboxHost: env.DSH_AUTOSCALE_SEPARATE_SANDBOX_HOST === 'true',
@@ -69,6 +90,11 @@ export function readDefaultAutoscaleConfig(env: NodeJS.ProcessEnv = process.env)
     sandboxMaxSlots,
     sandboxPerUserMin,
     sandboxPerUserMax,
+    lightSandboxMinSlots,
+    lightSandboxBaseSlots,
+    lightSandboxMaxSlots,
+    lightSandboxPerUserMin,
+    lightSandboxPerUserMax,
     workerScaleUpElP99Ms: finiteNum(env.DSH_AUTOSCALE_WORKER_EL_P99_MS, 80, 20),
     workerScaleUpAgentsPerWorker: finiteNum(env.DSH_AUTOSCALE_WORKER_AGENTS_PER_NODE, 10, 1),
     workerScaleUpUsersPerWorker: finiteNum(env.DSH_AUTOSCALE_WORKER_USERS_PER_NODE, 8, 1),
@@ -114,6 +140,8 @@ export interface PolicyDecision {
   scaleWorker: 'up' | 'down' | 'none'
   sandboxTargetGlobal: number | null
   sandboxTargetPerUser: number | null
+  lightSandboxTargetGlobal?: number | null
+  lightSandboxTargetPerUser?: number | null
   workerBootLimit: number | null
   rebalanceSourceNodeId?: string
   rebalanceMaxUsers?: number
@@ -126,6 +154,8 @@ export interface PolicyDecision {
     sandboxHostMemPct?: number
     onlineWorkers: number
     onlineSandboxes: number
+    onlineLightSandboxes?: number
+    onlineHeavySandboxes?: number
     maxWorkerElP99Ms: number
     avgAgentsPerWorker: number
     avgUsersPerWorker: number
@@ -157,32 +187,22 @@ function readSandboxWaitP95(n: LiveNodeHeartbeat): number {
 }
 
 /**
- * Pure deterministic bidirectional resource coordination policy (INV-1, INV-3, INV-4, INV-7 single source of truth).
- *
- * Governs all 4 operating regimes:
- *   1. `contention`       — Host CPU >= 82% or RAM >= 80%: clamp Sandbox -> min slots & bootLimit -> 1 first;
- *                           strictly obeys INV-3 (never scales Workers when Worker EL p99 is calm!) and
- *                           emits `null` once all nodes are already clamped to avoid 5s audit storms.
- *                           In split-VM mode (`separateSandboxHost=true`), App-host (VM-1) and Sandbox-host (VM-2)
- *                           CPU/RAM are evaluated independently so heavy VM-2 sandbox/bench load NEVER blocks
- *                           VM-1 Worker scaling or throttles VM-1 boot concurrency (P1-4).
- *   2. `worker_pressure`  — Workers saturated (high EL p99 / high agents / high users): reclaim Sandbox -> base
- *                           (only on single-VM shared host), scale Worker UP after sustained ticks + cooldown,
- *                           and trigger INV-1 soft_rebalance_idle.
- *   3. `sandbox_pressure` — Sandboxes actively running/queued: step Sandbox slots UP toward max (INV-4)
- *                           without falsely scaling Workers (INV-3).
- *   4. `balanced`         — Restore normal bootLimit, converge all idle Sandboxes (min & max) back to base, and scale down
- *                           excess idle (`activeAgents === 0`) autoscaled Workers (`dsh.autoscaled=true` only!).
+ * Pure deterministic bidirectional resource coordination policy (INV-1, INV-3, INV-4, INV-5, INV-7).
+ * Evaluates `heavy` and `light` sandbox tiers independently so heavy slot bounds NEVER clamp
+ * high-concurrency `sandbox-light` containers down to heavy concurrency limits.
  */
 export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
   const { now, config, nodes } = input
   const nextState: PolicyState = { ...input.state }
 
   const workers = nodes.filter((n) => n.nodeRole === 'worker' && n.status === 'online' && n.tier === 'shared')
-  const sandboxes = nodes.filter((n) => n.nodeRole === 'sandbox' && n.status === 'online')
+  const allSandboxes = nodes.filter((n) => n.nodeRole === 'sandbox' && n.status === 'online')
+  const heavySandboxes = allSandboxes.filter((n) => readNodeSandboxProfile(n) === 'heavy')
+  const lightSandboxes = allSandboxes.filter((n) => readNodeSandboxProfile(n) === 'light')
+  // Keep `sandboxes` scoped to heavy tier for primary slot scaling (backward-compatible when nodes omit profile -> default 'heavy').
+  const sandboxes = heavySandboxes
   const appNodes = nodes.filter((n) => n.nodeRole !== 'sandbox')
   const autoscaledSet = new Set(input.autoscaledWorkerIds)
-  // Count both online workers AND recently spawned autoscaled containers not yet heartbeating toward maxWorkers
   const effectiveWorkerCount = new Set([...workers.map((w) => w.nodeId), ...input.autoscaledWorkerIds]).size
 
   const allHostCpuPct = nodes.length > 0 ? Math.max(...nodes.map((n) => finiteNum(n.cpuPct, 0))) : 0
@@ -190,12 +210,10 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
   const appHostCpuPct = appNodes.length > 0 ? Math.max(...appNodes.map((n) => finiteNum(n.cpuPct, 0))) : allHostCpuPct
   const appHostMemPct = appNodes.length > 0 ? Math.max(...appNodes.map((n) => finiteNum(n.memPct, 0))) : allHostMemPct
   const sandboxHostCpuPct =
-    sandboxes.length > 0 ? Math.max(...sandboxes.map((n) => finiteNum(n.cpuPct, 0))) : 0
+    allSandboxes.length > 0 ? Math.max(...allSandboxes.map((n) => finiteNum(n.cpuPct, 0))) : 0
   const sandboxHostMemPct =
-    sandboxes.length > 0 ? Math.max(...sandboxes.map((n) => finiteNum(n.memPct, 0))) : 0
+    allSandboxes.length > 0 ? Math.max(...allSandboxes.map((n) => finiteNum(n.memPct, 0))) : 0
 
-  // In split-VM mode (`separateSandboxHost`), App-host (VM-1) metrics govern Worker scaling/bootLimit
-  // while Sandbox-host (VM-2) metrics govern Sandbox slot clamping/expansion independently (P1-4).
   const hostCpuPct = config.separateSandboxHost ? appHostCpuPct : allHostCpuPct
   const hostMemPct = config.separateSandboxHost ? appHostMemPct : allHostMemPct
   const sbxHostCpu = config.separateSandboxHost ? sandboxHostCpuPct : allHostCpuPct
@@ -207,6 +225,15 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     config.sandboxPerUserMin,
     Math.min(config.sandboxPerUserMax, Math.ceil((config.sandboxPerUserMin + config.sandboxPerUserMax) / 2)),
   )
+  const lightMin = config.lightSandboxMinSlots ?? 10
+  const lightBase = Math.max(lightMin, config.lightSandboxBaseSlots ?? 24)
+  const lightMax = Math.max(lightBase, config.lightSandboxMaxSlots ?? 32)
+  const lightPerUserMin = config.lightSandboxPerUserMin ?? 4
+  const lightPerUserMax = Math.max(lightPerUserMin, config.lightSandboxPerUserMax ?? 12)
+  const lightPerUserBase = Math.max(
+    lightPerUserMin,
+    Math.min(lightPerUserMax, Math.ceil((lightPerUserMin + lightPerUserMax) / 2)),
+  )
 
   const maxWorkerElP99Ms = workers.length > 0 ? Math.max(...workers.map((w) => finiteNum(w.eventLoopP99Ms, 0))) : 0
   const totalAgents = workers.reduce((s, w) => s + finiteNum(w.activeAgents, 0, 0), 0)
@@ -215,8 +242,10 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
   const avgAgentsPerWorker = workers.length > 0 ? Math.round((totalAgents / workers.length) * 100) / 100 : 0
   const avgUsersPerWorker = workers.length > 0 ? Math.round((totalUsers / workers.length) * 100) / 100 : 0
 
-  const totalSandboxRunning = sandboxes.reduce((s, sb) => s + finiteNum(sb.activeSandboxes, 0, 0), 0)
-  const totalSandboxQueued = sandboxes.reduce((s, sb) => s + finiteNum(sb.sandboxQueued, 0, 0), 0)
+  const totalSandboxRunning = allSandboxes.reduce((s, sb) => s + finiteNum(sb.activeSandboxes, 0, 0), 0)
+  const totalSandboxQueued = allSandboxes.reduce((s, sb) => s + finiteNum(sb.sandboxQueued, 0, 0), 0)
+  const heavyRunning = sandboxes.reduce((s, sb) => s + finiteNum(sb.activeSandboxes, 0, 0), 0)
+  const heavyQueued = sandboxes.reduce((s, sb) => s + finiteNum(sb.sandboxQueued, 0, 0), 0)
   const sbxLimits = sandboxes.map((sb) => readSandboxLimitGlobal(sb, config.sandboxBaseSlots))
   const currentSandboxMaxGlobal = sbxLimits.length > 0 ? Math.max(...sbxLimits) : config.sandboxBaseSlots
   const currentSandboxMinGlobal = sbxLimits.length > 0 ? Math.min(...sbxLimits) : config.sandboxBaseSlots
@@ -229,15 +258,20 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
           }),
         )
       : 0
-  const maxSandboxQueueWaitP95Ms =
+  const heavyMaxQueueWaitP95Ms =
     sandboxes.length > 0 ? Math.max(...sandboxes.map((sb) => readSandboxWaitP95(sb))) : 0
+  const lightMaxQueueWaitP95Ms =
+    lightSandboxes.length > 0 ? Math.max(...lightSandboxes.map((sb) => readSandboxWaitP95(sb))) : 0
+  const maxSandboxQueueWaitP95Ms = Math.max(heavyMaxQueueWaitP95Ms, lightMaxQueueWaitP95Ms)
 
   const metrics = {
     hostCpuPct,
     hostMemPct,
     ...(config.separateSandboxHost ? { sandboxHostCpuPct, sandboxHostMemPct } : {}),
     onlineWorkers: workers.length,
-    onlineSandboxes: sandboxes.length,
+    onlineSandboxes: allSandboxes.length,
+    onlineLightSandboxes: lightSandboxes.length,
+    onlineHeavySandboxes: heavySandboxes.length,
     maxWorkerElP99Ms,
     avgAgentsPerWorker,
     avgUsersPerWorker,
@@ -248,7 +282,6 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     maxSandboxQueueWaitP95Ms,
   }
 
-  // Idle LRU-cached UserHosts (totalWs === 0 && totalAgents === 0) are warm cache, NOT active traffic pressure
   const hasActiveWorkerTraffic = totalWs > 0 || totalAgents > 0
   const workerGenuinelyBusy =
     maxWorkerElP99Ms >= config.workerScaleUpElP99Ms ||
@@ -259,12 +292,77 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     maxWorkerElP99Ms < Math.max(40, Math.floor(config.workerScaleUpElP99Ms * 0.5)) &&
     avgAgentsPerWorker < Math.max(4, config.workerScaleUpAgentsPerWorker * 0.6)
 
-  // Gate historical queueWaitP95Ms on active/queued work so an idle cluster never deadlocks in sandbox_pressure (P1-1)
+  const computeLightTarget = (): {
+    lightNeedsMoreSlots: boolean
+    lightSandboxTargetGlobal: number | null
+    lightSandboxTargetPerUser: number | null
+  } => {
+    if (lightSandboxes.length === 0) {
+      return { lightNeedsMoreSlots: false, lightSandboxTargetGlobal: null, lightSandboxTargetPerUser: null }
+    }
+    const lLimits = lightSandboxes.map((sb) => readSandboxLimitGlobal(sb, lightBase))
+    const lMax = Math.max(...lLimits)
+    const lMin = Math.min(...lLimits)
+    const lRunning = lightSandboxes.reduce((s, sb) => s + finiteNum(sb.activeSandboxes, 0, 0), 0)
+    const lQueued = lightSandboxes.reduce((s, sb) => s + finiteNum(sb.sandboxQueued, 0, 0), 0)
+    const lUtil = Math.max(
+      ...lightSandboxes.map((sb) => {
+        const cap = readSandboxLimitGlobal(sb, lightBase)
+        return cap > 0 ? finiteNum(sb.activeSandboxes, 0, 0) / cap : 0
+      }),
+    )
+    const lContention = sbxHostCpu >= config.hostContentionCpuPct || sbxHostMem >= config.hostContentionMemPct
+    if (lContention) {
+      const target = Math.max(lightMin, Math.min(lightBase, lMax - 4))
+      return lLimits.some((v) => v !== target)
+        ? {
+            lightNeedsMoreSlots: false,
+            lightSandboxTargetGlobal: target,
+            lightSandboxTargetPerUser: Math.min(target, lightPerUserMin),
+          }
+        : { lightNeedsMoreSlots: false, lightSandboxTargetGlobal: null, lightSandboxTargetPerUser: null }
+    }
+    // On a shared single-VM host under Worker pressure, reclaim excess light slots back to base (never expand!).
+    if (!config.separateSandboxHost && workerGenuinelyBusy) {
+      if (lMax > lightBase) {
+        return {
+          lightNeedsMoreSlots: false,
+          lightSandboxTargetGlobal: lightBase,
+          lightSandboxTargetPerUser: Math.min(lightBase, lightPerUserBase),
+        }
+      }
+      return { lightNeedsMoreSlots: false, lightSandboxTargetGlobal: null, lightSandboxTargetPerUser: null }
+    }
+    const needsMore =
+      lQueued > 0 || lUtil >= 0.75 || ((lRunning > 0 || lQueued > 0) && lightMaxQueueWaitP95Ms >= 500)
+    const allowLightExpansion = config.separateSandboxHost || workerCalmForSandboxYield
+    if (needsMore && allowLightExpansion && sbxHostCpu < 75 && sbxHostMem < 75) {
+      const target = Math.min(lightMax, lMin + 4)
+      return target > lMin
+        ? {
+            lightNeedsMoreSlots: true,
+            lightSandboxTargetGlobal: target,
+            lightSandboxTargetPerUser: Math.min(target, lightPerUserMax),
+          }
+        : { lightNeedsMoreSlots: true, lightSandboxTargetGlobal: null, lightSandboxTargetPerUser: null }
+    }
+    if (lRunning === 0 && lQueued === 0 && (lMax !== lightBase || lMin !== lightBase)) {
+      const target = lMax > lightBase ? Math.max(lightBase, lMax - 4) : Math.min(lightBase, lMin + 4)
+      return {
+        lightNeedsMoreSlots: false,
+        lightSandboxTargetGlobal: target,
+        lightSandboxTargetPerUser: Math.min(target, lightPerUserBase),
+      }
+    }
+    return { lightNeedsMoreSlots: false, lightSandboxTargetGlobal: null, lightSandboxTargetPerUser: null }
+  }
+  const { lightNeedsMoreSlots, ...lightAdj } = computeLightTarget()
+
   const sandboxNeedsMoreSlots =
     sandboxes.length > 0 &&
-    (totalSandboxQueued > 0 ||
+    (heavyQueued > 0 ||
       maxSandboxUtil >= 0.7 ||
-      ((totalSandboxRunning > 0 || totalSandboxQueued > 0) && maxSandboxQueueWaitP95Ms >= 500))
+      ((heavyRunning > 0 || heavyQueued > 0) && heavyMaxQueueWaitP95Ms >= 500))
 
   const defaultBootLimit = Math.max(2, Math.min(4, Math.floor(hostCores / 2)))
 
@@ -287,7 +385,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
   }
 
   const sandboxHostInContention =
-    sandboxes.length > 0 &&
+    allSandboxes.length > 0 &&
     (sbxHostCpu >= config.hostContentionCpuPct || sbxHostMem >= config.hostContentionMemPct)
 
   // Compute independent remote-sandbox target when split-VM mode is active
@@ -296,13 +394,13 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     if (sandboxHostInContention) {
       const nextSbx = Math.max(config.sandboxMinSlots, Math.min(config.sandboxBaseSlots, currentSandboxMaxGlobal - 2))
       const emit = sandboxNeedsGlobalTarget(nextSbx)
-      return { global: emit ? nextSbx : null, perUser: emit ? config.sandboxPerUserMin : null }
+      return { global: emit ? nextSbx : null, perUser: emit ? Math.min(nextSbx, config.sandboxPerUserMin) : null }
     }
     if (sandboxNeedsMoreSlots && sbxHostCpu < 75 && sbxHostMem < 75) {
       const nextSbx = Math.min(config.sandboxMaxSlots, currentSandboxMinGlobal + 2)
       const emit = nextSbx > currentSandboxMinGlobal
       if (emit) nextState.lastSandboxAdjustAt = now
-      return { global: emit ? nextSbx : null, perUser: emit ? config.sandboxPerUserMax : null }
+      return { global: emit ? nextSbx : null, perUser: emit ? Math.min(nextSbx, config.sandboxPerUserMax) : null }
     }
     return { global: null, perUser: null }
   }
@@ -326,6 +424,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
         scaleWorker: 'none',
         sandboxTargetGlobal: emitSbx ? nextSbxSlots : null,
         sandboxTargetPerUser: emitSbx ? config.sandboxPerUserMin : null,
+        ...lightAdj,
         workerBootLimit: emitBoot ? 1 : null,
         reason: `Host contention (CPU=${hostCpuPct}% RAM=${hostMemPct}%) with calm Workers (elP99=${maxWorkerElP99Ms}ms): clamped ${shouldClampSbx ? `Sandbox->${nextSbxSlots} & ` : ''}bootLimit=1 (INV-3 suppressed Worker scale-up)`,
         metrics,
@@ -353,6 +452,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
         scaleWorker: 'up',
         sandboxTargetGlobal: emitMinSbx ? config.sandboxMinSlots : null,
         sandboxTargetPerUser: emitMinSbx ? config.sandboxPerUserMin : null,
+        ...lightAdj,
         workerBootLimit: emitBoot ? 1 : null,
         rebalanceSourceNodeId: rebal?.id,
         rebalanceMaxUsers: rebal?.maxUsers,
@@ -367,6 +467,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
       scaleWorker: 'none',
       sandboxTargetGlobal: emitMinSbx ? config.sandboxMinSlots : null,
       sandboxTargetPerUser: emitMinSbx ? config.sandboxPerUserMin : null,
+      ...lightAdj,
       workerBootLimit: emitBoot ? 1 : null,
       reason: `Host contention (CPU=${hostCpuPct}% RAM=${hostMemPct}%): clamped ${shouldClampSbx ? `Sandbox->${config.sandboxMinSlots} & ` : ''}bootLimit=1 to protect live sessions`,
       metrics,
@@ -407,6 +508,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
         scaleWorker: 'up',
         sandboxTargetGlobal: reclaimSandbox,
         sandboxTargetPerUser: reclaimPerUser,
+        ...lightAdj,
         workerBootLimit: null,
         rebalanceSourceNodeId: rebal?.id,
         rebalanceMaxUsers: rebal?.maxUsers,
@@ -421,6 +523,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
       scaleWorker: 'none',
       sandboxTargetGlobal: reclaimSandbox,
       sandboxTargetPerUser: reclaimPerUser,
+      ...lightAdj,
       workerBootLimit: null,
       reason: `Worker pressure tick ${nextState.highWorkerTicks}/${config.workerScaleUpConsecutiveTicks} (elP99=${maxWorkerElP99Ms}ms, avgAgents=${avgAgentsPerWorker})`,
       metrics,
@@ -442,6 +545,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
       scaleWorker: 'none',
       sandboxTargetGlobal: emitSbx ? nextSbxSlots : null,
       sandboxTargetPerUser: emitSbx ? config.sandboxPerUserMin : null,
+      ...lightAdj,
       workerBootLimit: null,
       reason: `Remote Sandbox host contention (CPU=${sbxHostCpu}% RAM=${sbxHostMem}%) while App host calm (CPU=${hostCpuPct}%): clamped remote Sandbox->${nextSbxSlots}`,
       metrics,
@@ -452,24 +556,29 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
   // ── REGIME 3: SANDBOX PRESSURE (Workers calm or separate Sandbox VM -> expand Sandbox slots!) ──
   if (
     (config.separateSandboxHost || workerCalmForSandboxYield) &&
-    sandboxNeedsMoreSlots &&
+    (sandboxNeedsMoreSlots || lightNeedsMoreSlots) &&
     sbxHostCpu < 75 &&
     sbxHostMem < 75
   ) {
     nextState.highWorkerTicks = 0
     nextState.lowWorkerTicks = 0
-    const nextSlots = Math.min(config.sandboxMaxSlots, currentSandboxMinGlobal + 2)
-    const changed = nextSlots > currentSandboxMinGlobal
-    if (changed) nextState.lastSandboxAdjustAt = now
+    const nextSlots = sandboxNeedsMoreSlots
+      ? Math.min(config.sandboxMaxSlots, currentSandboxMinGlobal + 2)
+      : currentSandboxMinGlobal
+    const changed = sandboxNeedsMoreSlots && nextSlots > currentSandboxMinGlobal
+    if (changed || lightAdj.lightSandboxTargetGlobal !== null) nextState.lastSandboxAdjustAt = now
     return {
       regime: 'sandbox_pressure',
       scaleWorker: 'none',
       sandboxTargetGlobal: changed ? nextSlots : null,
       sandboxTargetPerUser: changed ? config.sandboxPerUserMax : null,
+      ...lightAdj,
       workerBootLimit: null,
       reason: changed
-        ? `Workers calm (elP99=${maxWorkerElP99Ms}ms) & Sandbox busy (queued=${totalSandboxQueued}, util=${Math.round(maxSandboxUtil * 100)}%): raising Sandbox slots -> ${nextSlots}`
-        : `Sandbox at max slots (${config.sandboxMaxSlots}) while Workers remain calm`,
+        ? `Workers calm (elP99=${maxWorkerElP99Ms}ms) & Sandbox busy (queued=${totalSandboxQueued}, util=${Math.round(maxSandboxUtil * 100)}%): raising Heavy Sandbox slots -> ${nextSlots}`
+        : lightAdj.lightSandboxTargetGlobal !== null
+          ? `Light Sandbox tier busy (queued=${totalSandboxQueued}): adjusting Light Sandbox slots -> ${lightAdj.lightSandboxTargetGlobal}`
+          : `Sandbox at max slots (${config.sandboxMaxSlots}) while Workers remain calm`,
       metrics,
       nextState,
     }
@@ -481,8 +590,8 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
   let sandboxTargetPerUser: number | null = null
   if (
     sandboxes.length > 0 &&
-    totalSandboxRunning === 0 &&
-    totalSandboxQueued === 0 &&
+    heavyRunning === 0 &&
+    heavyQueued === 0 &&
     (currentSandboxMaxGlobal !== config.sandboxBaseSlots ||
       currentSandboxMinGlobal !== config.sandboxBaseSlots)
   ) {
@@ -533,6 +642,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
           drainTargetNodeId: victim.nodeId,
           sandboxTargetGlobal,
           sandboxTargetPerUser,
+          ...lightAdj,
           workerBootLimit: anyBootThrottled ? defaultBootLimit : null,
           reason: `Sustained low load (${workers.length} workers, totalAgents=${totalAgents}): draining & scaling down idle autoscaled ${victim.nodeId}`,
           metrics,
@@ -549,6 +659,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     scaleWorker: 'none',
     sandboxTargetGlobal,
     sandboxTargetPerUser,
+    ...lightAdj,
     workerBootLimit: anyBootThrottled ? defaultBootLimit : null,
     reason: `Balanced cluster (CPU=${hostCpuPct}% RAM=${hostMemPct}% workers=${workers.length} elP99=${maxWorkerElP99Ms}ms sbx=${totalSandboxRunning}/${currentSandboxMaxGlobal} q=${totalSandboxQueued})`,
     metrics,
@@ -716,6 +827,21 @@ export class ClusterResourceCoordinator {
     if (typeof patch.sandboxPerUserMax === 'number' && Number.isFinite(patch.sandboxPerUserMax)) {
       this.config.sandboxPerUserMax = Math.max(1, Math.min(32, Math.floor(patch.sandboxPerUserMax)))
     }
+    if (typeof patch.lightSandboxMinSlots === 'number' && Number.isFinite(patch.lightSandboxMinSlots)) {
+      this.config.lightSandboxMinSlots = Math.max(2, Math.min(48, Math.floor(patch.lightSandboxMinSlots)))
+    }
+    if (typeof patch.lightSandboxBaseSlots === 'number' && Number.isFinite(patch.lightSandboxBaseSlots)) {
+      this.config.lightSandboxBaseSlots = Math.max(4, Math.min(64, Math.floor(patch.lightSandboxBaseSlots)))
+    }
+    if (typeof patch.lightSandboxMaxSlots === 'number' && Number.isFinite(patch.lightSandboxMaxSlots)) {
+      this.config.lightSandboxMaxSlots = Math.max(4, Math.min(64, Math.floor(patch.lightSandboxMaxSlots)))
+    }
+    if (typeof patch.lightSandboxPerUserMin === 'number' && Number.isFinite(patch.lightSandboxPerUserMin)) {
+      this.config.lightSandboxPerUserMin = Math.max(1, Math.min(32, Math.floor(patch.lightSandboxPerUserMin)))
+    }
+    if (typeof patch.lightSandboxPerUserMax === 'number' && Number.isFinite(patch.lightSandboxPerUserMax)) {
+      this.config.lightSandboxPerUserMax = Math.max(1, Math.min(32, Math.floor(patch.lightSandboxPerUserMax)))
+    }
     if (typeof patch.workerScaleUpElP99Ms === 'number' && Number.isFinite(patch.workerScaleUpElP99Ms)) {
       this.config.workerScaleUpElP99Ms = Math.max(20, patch.workerScaleUpElP99Ms)
     }
@@ -760,6 +886,15 @@ export class ClusterResourceCoordinator {
     if (this.config.sandboxPerUserMax < this.config.sandboxPerUserMin) {
       this.config.sandboxPerUserMax = this.config.sandboxPerUserMin
     }
+    if ((this.config.lightSandboxBaseSlots ?? 24) < (this.config.lightSandboxMinSlots ?? 10)) {
+      this.config.lightSandboxBaseSlots = this.config.lightSandboxMinSlots ?? 10
+    }
+    if ((this.config.lightSandboxMaxSlots ?? 32) < (this.config.lightSandboxBaseSlots ?? 24)) {
+      this.config.lightSandboxMaxSlots = this.config.lightSandboxBaseSlots ?? 24
+    }
+    if ((this.config.lightSandboxPerUserMax ?? 12) < (this.config.lightSandboxPerUserMin ?? 4)) {
+      this.config.lightSandboxPerUserMax = this.config.lightSandboxPerUserMin ?? 4
+    }
 
     if (this.config.tickIntervalMs !== prevTick && this.timer) {
       this.scheduleLoop()
@@ -784,6 +919,7 @@ export class ClusterResourceCoordinator {
 
   async applySandboxLimits(opts: {
     sandboxNodeId?: string
+    sandboxProfile?: SandboxProfile
     maxConcurrentGlobal?: number
     maxConcurrentPerUser?: number
     reason: string
@@ -792,6 +928,7 @@ export class ClusterResourceCoordinator {
     await this.deps.bus.publishControl({
       type: 'set_sandbox_limits',
       sandboxNodeId: opts.sandboxNodeId,
+      sandboxProfile: opts.sandboxProfile,
       maxConcurrentGlobal: opts.maxConcurrentGlobal,
       maxConcurrentPerUser: opts.maxConcurrentPerUser,
       reason: opts.reason,
@@ -799,7 +936,7 @@ export class ClusterResourceCoordinator {
     this.recordAction({
       regime: opts.regime ?? this.lastDecision?.regime ?? 'balanced',
       action: 'set_sandbox_limits',
-      target: opts.sandboxNodeId ?? 'all-sandboxes',
+      target: opts.sandboxNodeId ?? (opts.sandboxProfile ? `sandboxes:${opts.sandboxProfile}` : 'all-sandboxes'),
       ok: true,
       detail: `global=${opts.maxConcurrentGlobal ?? '-'} perUser=${opts.maxConcurrentPerUser ?? '-'} (${opts.reason})`,
     })
@@ -1093,11 +1230,21 @@ export class ClusterResourceCoordinator {
     this.lastDecision = decision
     this.lastTickAt = new Date().toISOString()
 
-    // Execute dynamic knobs (Sandbox slots + Worker boot limit)
+    // Execute dynamic knobs (Heavy & Light Sandbox tiers independently + Worker boot limit)
     if (decision.sandboxTargetGlobal !== null) {
       await this.applySandboxLimits({
+        sandboxProfile: 'heavy',
         maxConcurrentGlobal: decision.sandboxTargetGlobal,
         maxConcurrentPerUser: decision.sandboxTargetPerUser ?? undefined,
+        reason: decision.reason,
+        regime: decision.regime,
+      })
+    }
+    if (decision.lightSandboxTargetGlobal !== undefined && decision.lightSandboxTargetGlobal !== null) {
+      await this.applySandboxLimits({
+        sandboxProfile: 'light',
+        maxConcurrentGlobal: decision.lightSandboxTargetGlobal,
+        maxConcurrentPerUser: decision.lightSandboxTargetPerUser ?? undefined,
         reason: decision.reason,
         regime: decision.regime,
       })
@@ -1231,12 +1378,15 @@ export function renderPrometheusMetrics(
       workerUsers.push(`dsh_worker_active_users{node="${id}"} ${promNum(n.activeUsers)}`)
       workerAgents.push(`dsh_worker_active_agents{node="${id}"} ${promNum(n.activeAgents)}`)
     } else if (n.nodeRole === 'sandbox') {
-      const lim = readSandboxLimitGlobal(n, status.config.sandboxBaseSlots)
+      const prof = readNodeSandboxProfile(n)
+      const profLbl = promLabel(prof)
+      const defaultCap = prof === 'light' ? (status.config.lightSandboxBaseSlots ?? 24) : status.config.sandboxBaseSlots
+      const lim = readSandboxLimitGlobal(n, defaultCap)
       const waitP95 = readSandboxWaitP95(n)
-      sbxRunning.push(`dsh_sandbox_running{node="${id}"} ${promNum(n.activeSandboxes)}`)
-      sbxQueued.push(`dsh_sandbox_queued{node="${id}"} ${promNum(n.sandboxQueued)}`)
-      sbxLimitGlobal.push(`dsh_sandbox_limit_global{node="${id}"} ${promNum(lim)}`)
-      sbxQueueWaitP95.push(`dsh_sandbox_queue_wait_p95_ms{node="${id}"} ${promNum(waitP95)}`)
+      sbxRunning.push(`dsh_sandbox_running{node="${id}",profile="${profLbl}"} ${promNum(n.activeSandboxes)}`)
+      sbxQueued.push(`dsh_sandbox_queued{node="${id}",profile="${profLbl}"} ${promNum(n.sandboxQueued)}`)
+      sbxLimitGlobal.push(`dsh_sandbox_limit_global{node="${id}",profile="${profLbl}"} ${promNum(lim)}`)
+      sbxQueueWaitP95.push(`dsh_sandbox_queue_wait_p95_ms{node="${id}",profile="${profLbl}"} ${promNum(waitP95)}`)
     } else if (n.nodeRole === 'gateway') {
       const meta = (n.metadata ?? {}) as { totalLoadShed?: unknown; totalLoginRateLimited?: unknown }
       gwLoadShed.push(`dsh_gateway_load_shed_total{node="${id}"} ${promNum(meta.totalLoadShed)}`)

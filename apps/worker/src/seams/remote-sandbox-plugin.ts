@@ -8,7 +8,14 @@ import {
   type SandboxBackendDescription,
   type SandboxPolicy,
 } from '@deepseek-ai/dsh-sandbox'
-import { buildServiceAuthHeaders, logWarn, type RedisClusterBus } from '@dsh-server/cluster-core'
+import {
+  buildServiceAuthHeaders,
+  classifySandboxProfile,
+  logWarn,
+  readNodeSandboxProfile,
+  type RedisClusterBus,
+  type SandboxProfile,
+} from '@dsh-server/cluster-core'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const DEFAULT_NATIVE_PROXY_BIN = path.resolve(__dirname, '../../../sandbox-runner/dist/dsh-sandbox-proxy')
@@ -39,9 +46,11 @@ export interface RemoteSandboxProviderOptions {
  * `bash-persistent`, etc.) out of the Worker container into the horizontally scalable
  * `sandbox-runner` container pool via full-duplex Upgrade streaming.
  *
- * - Dynamically picks the least-loaded online Sandbox Runner from Redis (`sandbox-1..N`).
- * - Uses the compiled native POSIX C binary (`dsh-sandbox-proxy`, ~0.66 MB RSS — 119x lower RAM
- *   than spawning a Node.js child per persistent shell), with automatic JS fallback if absent.
+ * - Automatically classifies each command into `light` vs `heavy` via `classifySandboxProfile()`.
+ * - Resolves an ordered candidate list from Redis (`light` prefers light -> falls back to heavy;
+ *   `heavy` strictly selects heavy nodes only, NEVER light!).
+ * - Passes all ordered candidates to the native POSIX C binary (`dsh-sandbox-proxy --endpoints ...`)
+ *   for <1ms pre-upgrade work-stealing spillover + per-user fair queue fallback.
  * - Worker container itself holds ZERO `bwrap` / `SYS_ADMIN` privileges.
  */
 export class TenantRemoteSandboxProvider extends SandboxProvider {
@@ -61,16 +70,51 @@ export class TenantRemoteSandboxProvider extends SandboxProvider {
     return typeof this.opts.allowNetwork === 'function' ? Boolean(this.opts.allowNetwork()) : Boolean(this.opts.allowNetwork)
   }
 
-  private async resolveSandboxEndpoint(): Promise<string> {
+  private async resolveSandboxEndpoints(profile: SandboxProfile): Promise<string[]> {
+    const explicitStatic = (this.opts.sandboxPoolUrl ?? process.env.DSH_SANDBOX_POOL_URL ?? '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+
     if (this.opts.bus) {
       try {
-        const picked = await this.opts.bus.pickSandboxNode()
-        if (picked?.endpointUrl) return picked.endpointUrl
+        const picked = await this.opts.bus.pickSandboxCandidates({
+          profile,
+          allowLightFallbackToHeavy: true,
+          maxCandidates: 6,
+        })
+        if (picked.length > 0) return picked.map((n) => n.endpointUrl)
+        // Strict INV-2 fail-closed parity: when Redis bus is healthy and reports zero eligible nodes,
+        // NEVER silently fall through a heavy command onto an unverified static/light URL!
+        const allSandboxes = await this.opts.bus.listLiveNodes('sandbox')
+        const desc =
+          allSandboxes.length > 0
+            ? allSandboxes.map((s) => `${s.nodeId}:${readNodeSandboxProfile(s)}(${s.status})`).join(',')
+            : 'none'
+        if (profile === 'heavy') {
+          throw new Error(`No online heavy sandbox nodes available (online sandboxes=${desc})`)
+        }
+        if (explicitStatic.length === 0) {
+          throw new Error(`No online sandbox nodes available (online sandboxes=${desc})`)
+        }
+        return explicitStatic
       } catch (err) {
-        logWarn('remote-sandbox', 'Redis pickSandboxNode failed; falling back to static/default URL', err)
+        if (
+          err instanceof Error &&
+          (err.message.startsWith('No online heavy sandbox nodes') ||
+            err.message.startsWith('No online sandbox nodes'))
+        ) {
+          throw err
+        }
+        logWarn('remote-sandbox', 'Redis pickSandboxCandidates failed; falling back to static/default URL', err)
       }
     }
-    return this.opts.sandboxPoolUrl || process.env.DSH_SANDBOX_POOL_URL || 'http://127.0.0.1:4100'
+
+    if (explicitStatic.length > 0) return explicitStatic
+    if (this.opts.sandboxPoolUrl !== undefined) {
+      throw new Error('dsh-remote-sandbox: configured sandboxPoolUrl contains no valid endpoints')
+    }
+    return ['http://127.0.0.1:4100']
   }
 
   async confine(argv: readonly string[], policy: SandboxPolicy, _signal?: AbortSignal): Promise<ConfinedArgv> {
@@ -91,16 +135,33 @@ export class TenantRemoteSandboxProvider extends SandboxProvider {
       }
     }
 
-    const endpoint = await this.resolveSandboxEndpoint()
+    const profile = classifySandboxProfile(argv, {
+      mode,
+      forceProfile: process.env.DSH_SANDBOX_FORCE_PROFILE,
+    })
+    const endpoints = await this.resolveSandboxEndpoints(profile)
+    if (endpoints.length === 0) {
+      throw new Error(`dsh-remote-sandbox: no sandbox endpoints resolved for profile=${profile}`)
+    }
     const allowNetwork = this.resolveAllowNetwork()
 
     if (useNative) {
-      const target = new URL('/internal/sandbox/stream', endpoint)
-      const port = target.port || (target.protocol === 'https:' ? '443' : '80')
+      const hostPorts = endpoints.map((ep) => {
+        const target = new URL('/internal/sandbox/stream', ep)
+        const port = target.port || (target.protocol === 'https:' ? '443' : '80')
+        return `${target.hostname}:${port}`
+      })
+      const primary = new URL('/internal/sandbox/stream', endpoints[0]!)
+      const primaryHost =
+        primary.hostname.startsWith('[') && primary.hostname.endsWith(']')
+          ? primary.hostname.slice(1, -1)
+          : primary.hostname
+      const primaryPort = primary.port || (primary.protocol === 'https:' ? '443' : '80')
       const spec = {
         userId: this.opts.userId,
         username: this.opts.username || undefined,
         sessionId: policy.sessionId ? String(policy.sessionId) : undefined,
+        profile,
         mode,
         workspaceRoot: this.opts.workspaceRoot,
         cwd: this.opts.workspaceRoot,
@@ -113,9 +174,11 @@ export class TenantRemoteSandboxProvider extends SandboxProvider {
         argv: [
           this.nativeProxyBin,
           '--host',
-          target.hostname,
+          primaryHost,
           '--port',
-          port,
+          primaryPort,
+          '--endpoints',
+          hostPorts.join(','),
           '--auth-ts',
           auth['x-dsh-service-ts']!,
           '--auth-sig',
@@ -139,10 +202,12 @@ export class TenantRemoteSandboxProvider extends SandboxProvider {
       this.opts.username,
       '--mode',
       mode,
+      '--profile',
+      profile,
       '--workspace',
       this.opts.workspaceRoot,
-      '--sandbox-url',
-      endpoint,
+      '--sandbox-urls',
+      endpoints.join(','),
     ]
     if (policy.sessionId) {
       proxyArgs.push('--session', String(policy.sessionId))

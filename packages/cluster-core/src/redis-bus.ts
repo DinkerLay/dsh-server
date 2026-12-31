@@ -1,12 +1,14 @@
 import { Redis } from 'ioredis'
 import type { ClusterNodeRole, ClusterNodeStatus, NodeTier, TenancyMode } from '@dsh-server/storage-pg'
 import { logWarn } from './logger.js'
+import { readNodeSandboxProfile, type SandboxProfile } from './sandbox-profile.js'
 
 export interface LiveNodeHeartbeat {
   nodeId: string
   nodeRole: ClusterNodeRole
   tenancyMode: TenancyMode
   tier: NodeTier
+  sandboxProfile?: SandboxProfile
   endpointUrl: string
   hostname: string
   status: ClusterNodeStatus
@@ -45,6 +47,7 @@ export interface LiveSandboxExecRecord {
   execId: string
   sandboxNodeId: string
   sandboxEndpoint: string
+  sandboxProfile?: SandboxProfile
   userId: string
   username?: string
   sessionId?: string
@@ -59,6 +62,116 @@ export interface LiveSandboxExecRecord {
   exitCode?: number | null
 }
 
+export interface PickSandboxCandidatesOptions {
+  profile?: SandboxProfile
+  excludeNodeId?: string
+  allowLightFallbackToHeavy?: boolean
+  maxCandidates?: number
+}
+
+export interface SandboxPoolTierSummary {
+  profile: SandboxProfile
+  onlineNodes: number
+  running: number
+  capacity: number
+  queued: number
+  maxQueued: number
+  queueWaitP95Ms: number
+  totalAdmitted: number
+  totalQueued: number
+  totalTimedOut: number
+  totalRejectedFull: number
+}
+
+export interface SandboxPoolsSummary {
+  light: SandboxPoolTierSummary
+  heavy: SandboxPoolTierSummary
+  totalNodes: number
+  totalRunning: number
+  totalCapacity: number
+  totalQueued: number
+  totalMaxQueued: number
+}
+
+export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): SandboxPoolsSummary {
+  const emptyTier = (profile: SandboxProfile): SandboxPoolTierSummary => ({
+    profile,
+    onlineNodes: 0,
+    running: 0,
+    capacity: 0,
+    queued: 0,
+    maxQueued: 0,
+    queueWaitP95Ms: 0,
+    totalAdmitted: 0,
+    totalQueued: 0,
+    totalTimedOut: 0,
+    totalRejectedFull: 0,
+  })
+  const light = emptyTier('light')
+  const heavy = emptyTier('heavy')
+
+  for (const n of nodes) {
+    if (n.nodeRole !== 'sandbox' || n.status !== 'online') continue
+    const prof = readNodeSandboxProfile(n)
+    const bucket = prof === 'light' ? light : heavy
+    const meta = n.metadata as
+      | {
+          limits?: { maxConcurrentGlobal?: unknown; maxQueuedGlobal?: unknown }
+          maxConcurrentGlobal?: unknown
+          maxQueuedGlobal?: unknown
+          queueWaitP95Ms?: unknown
+          totalAdmitted?: unknown
+          totalQueued?: unknown
+          totalTimedOut?: unknown
+          totalRejectedFull?: unknown
+        }
+      | undefined
+    const rawCap =
+      typeof meta?.limits?.maxConcurrentGlobal === 'number'
+        ? meta.limits.maxConcurrentGlobal
+        : typeof meta?.maxConcurrentGlobal === 'number'
+          ? meta.maxConcurrentGlobal
+          : NaN
+    const cap = Number.isFinite(rawCap) && rawCap >= 1 ? rawCap : prof === 'light' ? 24 : 10
+    const rawMaxQ =
+      typeof meta?.limits?.maxQueuedGlobal === 'number'
+        ? meta.limits.maxQueuedGlobal
+        : typeof meta?.maxQueuedGlobal === 'number'
+          ? meta.maxQueuedGlobal
+          : NaN
+    const maxQ = Number.isFinite(rawMaxQ) && rawMaxQ >= 0 ? rawMaxQ : 64
+    const w95 = typeof meta?.queueWaitP95Ms === 'number' && Number.isFinite(meta.queueWaitP95Ms) ? meta.queueWaitP95Ms : 0
+    const admitted =
+      typeof meta?.totalAdmitted === 'number' && Number.isFinite(meta.totalAdmitted) ? meta.totalAdmitted : 0
+    const queuedTotal =
+      typeof meta?.totalQueued === 'number' && Number.isFinite(meta.totalQueued) ? meta.totalQueued : 0
+    const timedOut = typeof meta?.totalTimedOut === 'number' && Number.isFinite(meta.totalTimedOut) ? meta.totalTimedOut : 0
+    const rejFull =
+      typeof meta?.totalRejectedFull === 'number' && Number.isFinite(meta.totalRejectedFull) ? meta.totalRejectedFull : 0
+
+    bucket.onlineNodes += 1
+    bucket.running += Math.max(0, Number(n.activeSandboxes) || 0)
+    bucket.capacity += Math.max(1, Math.floor(cap))
+    bucket.queued += Math.max(0, Number(n.sandboxQueued) || 0)
+    bucket.maxQueued += Math.max(0, Math.floor(maxQ))
+    bucket.queueWaitP95Ms = Math.max(bucket.queueWaitP95Ms, w95)
+    bucket.totalAdmitted += admitted
+    bucket.totalQueued += queuedTotal
+    bucket.totalTimedOut += timedOut
+    bucket.totalRejectedFull += rejFull
+  }
+
+  return {
+    light,
+    heavy,
+    totalNodes: light.onlineNodes + heavy.onlineNodes,
+    totalRunning: light.running + heavy.running,
+    totalCapacity: light.capacity + heavy.capacity,
+    totalQueued: light.queued + heavy.queued,
+    totalMaxQueued: light.maxQueued + heavy.maxQueued,
+  }
+}
+
 export type ClusterControlEvent =
   | { type: 'kick_user'; userId: string; reason?: string; ts: number }
   | { type: 'reroute_user'; userId: string; targetNodeId?: string; reason?: string; ts: number }
@@ -69,6 +182,7 @@ export type ClusterControlEvent =
   | {
       type: 'set_sandbox_limits'
       sandboxNodeId?: string
+      sandboxProfile?: SandboxProfile
       maxConcurrentGlobal?: number
       maxConcurrentPerUser?: number
       reason?: string
@@ -99,6 +213,7 @@ export type ClusterControlEventInput =
   | {
       type: 'set_sandbox_limits'
       sandboxNodeId?: string
+      sandboxProfile?: SandboxProfile
       maxConcurrentGlobal?: number
       maxConcurrentPerUser?: number
       reason?: string
@@ -438,11 +553,94 @@ export class RedisClusterBus {
     return out.sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt))
   }
 
-  async pickSandboxNode(excludeNodeId?: string): Promise<LiveNodeHeartbeat | null> {
+  /**
+   * Ranks healthy shared sandbox nodes for a requested `SandboxProfile`:
+   *   - `profile === 'heavy'`: STRICTLY only `heavy` nodes (NEVER routes heavy jobs to `light`!).
+   *   - `profile === 'light'`: prefers `light` nodes ranked by least load, then appends
+   *     `heavy` nodes as spillover candidates when `allowLightFallbackToHeavy !== false`.
+   *   - `profile === undefined`: ranks all online shared sandbox nodes by least load.
+   */
+  rankSandboxNodes(
+    sandboxes: readonly LiveNodeHeartbeat[],
+    opts?: PickSandboxCandidatesOptions,
+  ): LiveNodeHeartbeat[] {
+    const excludeNodeId = opts?.excludeNodeId
+    const eligible = sandboxes.filter(
+      (n) =>
+        n.nodeRole === 'sandbox' &&
+        n.status === 'online' &&
+        n.tier === 'shared' &&
+        (!excludeNodeId || n.nodeId !== excludeNodeId),
+    )
+    if (eligible.length === 0) return []
+
+    const now = Date.now()
+    const scoreOf = (n: LiveNodeHeartbeat): number => {
+      const meta = n.metadata as
+        | { limits?: { maxConcurrentGlobal?: unknown }; maxConcurrentGlobal?: unknown }
+        | undefined
+      const rawCap =
+        typeof meta?.limits?.maxConcurrentGlobal === 'number'
+          ? meta.limits.maxConcurrentGlobal
+          : typeof meta?.maxConcurrentGlobal === 'number'
+            ? meta.maxConcurrentGlobal
+            : 0
+      const maxSlots = rawCap >= 1 ? rawCap : Math.max(1, n.activeSandboxes + 4)
+      const recent = this.countRecentAssignments(n.nodeId, now)
+      const effectiveRunning = n.activeSandboxes + recent
+      const utilPct = Math.round((effectiveRunning / maxSlots) * 100)
+      return n.sandboxQueued * 60 + utilPct + effectiveRunning * 6 + Math.floor(n.cpuPct / 15) * 5
+    }
+
+    const orderGroup = (group: LiveNodeHeartbeat[]): LiveNodeHeartbeat[] => {
+      if (group.length <= 1) return group
+      const scored = group
+        .map((n) => ({ node: n, score: scoreOf(n) }))
+        .sort((a, b) => a.score - b.score || a.node.nodeId.localeCompare(b.node.nodeId))
+      const minScore = scored[0]!.score
+      const tiedCount = scored.filter((s) => s.score - minScore <= 5).length
+      if (tiedCount > 1) {
+        const rot = this.rrCounter++ % tiedCount
+        const tiedSlice = scored.slice(0, tiedCount)
+        const rotated = [...tiedSlice.slice(rot), ...tiedSlice.slice(0, rot)]
+        return [...rotated.map((s) => s.node), ...scored.slice(tiedCount).map((s) => s.node)]
+      }
+      return scored.map((s) => s.node)
+    }
+
+    const requested = opts?.profile
+    let ordered: LiveNodeHeartbeat[]
+    if (requested === 'heavy') {
+      ordered = orderGroup(eligible.filter((n) => readNodeSandboxProfile(n) === 'heavy'))
+    } else if (requested === 'light') {
+      const lightNodes = orderGroup(eligible.filter((n) => readNodeSandboxProfile(n) === 'light'))
+      const heavyFallback =
+        opts?.allowLightFallbackToHeavy === false
+          ? []
+          : orderGroup(eligible.filter((n) => readNodeSandboxProfile(n) === 'heavy'))
+      ordered = [...lightNodes, ...heavyFallback]
+    } else {
+      ordered = orderGroup(eligible)
+    }
+
+    const maxCandidates = Math.max(1, opts?.maxCandidates ?? 8)
+    return ordered.slice(0, maxCandidates)
+  }
+
+  async pickSandboxCandidates(opts?: PickSandboxCandidatesOptions): Promise<LiveNodeHeartbeat[]> {
     const sandboxes = await this.listLiveNodes('sandbox')
-    const chosen = this.pickLeastLoadedNode(sandboxes, excludeNodeId)
-    if (chosen) this.recordAssignment(chosen.nodeId)
-    return chosen
+    const ranked = this.rankSandboxNodes(sandboxes, opts)
+    if (ranked[0]) this.recordAssignment(ranked[0].nodeId)
+    return ranked
+  }
+
+  async pickSandboxNode(excludeNodeId?: string, profile?: SandboxProfile): Promise<LiveNodeHeartbeat | null> {
+    const candidates = await this.pickSandboxCandidates({
+      excludeNodeId,
+      profile,
+      maxCandidates: 1,
+    })
+    return candidates[0] ?? null
   }
 
   async upsertSandboxExec(rec: LiveSandboxExecRecord, ttlSec = 180): Promise<void> {

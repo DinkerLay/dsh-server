@@ -8,14 +8,25 @@ export {
 } from './internal-auth.js'
 export type { TrustedIdentityHeaders } from './internal-auth.js'
 export { formatErr, logError, logWarn } from './logger.js'
-export { RedisClusterBus } from './redis-bus.js'
+export { RedisClusterBus, summarizeSandboxPools } from './redis-bus.js'
 export type {
   ClusterControlEvent,
   ClusterControlEventInput,
   LiveNodeHeartbeat,
   LiveSandboxExecRecord,
+  PickSandboxCandidatesOptions,
+  SandboxPoolsSummary,
+  SandboxPoolTierSummary,
   StickyUserRoute,
 } from './redis-bus.js'
+export {
+  ALL_SANDBOX_PROFILES,
+  classifySandboxProfile,
+  normalizeSandboxProfile,
+  parseSandboxProfile,
+  readNodeSandboxProfile,
+} from './sandbox-profile.js'
+export type { ClassifySandboxProfileOptions, SandboxProfile } from './sandbox-profile.js'
 export {
   ClusterNodeReporter,
   countCpusetSpec,

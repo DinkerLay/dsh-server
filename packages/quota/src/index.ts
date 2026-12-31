@@ -499,27 +499,58 @@ interface QueuedSandboxWaiter {
   timer: NodeJS.Timeout
 }
 
+export interface SandboxQueueSnapshot {
+  limits: SandboxQueueLimits
+  running: number
+  queued: number
+  queuedUsers: number
+  totalAdmitted: number
+  totalQueued: number
+  totalTimedOut: number
+  totalRejectedFull: number
+  perUserRunning: Record<string, number>
+  perUserQueued: Record<string, number>
+}
+
 /**
- * Fair concurrency semaphore & FIFO queue for heavy sandbox command execution.
- * Allows 100+ idle persistent shells (~28 MB) while smoothing CPU/RAM spikes when
- * many users launch simultaneous compute-heavy scripts or builds.
+ * Per-user Round-Robin (RR) fair concurrency semaphore & bounded queue for
+ * sandbox command execution.
+ *
+ * Design invariants (INV-3):
+ *   - Enforces `maxConcurrentGlobal` and `maxConcurrentPerUser` cleanly.
+ *   - Drains queued tasks in strict per-user Round-Robin order so one bursty user
+ *     submitting dozens of commands cannot starve sibling users waiting for a slot.
+ *   - Exposes `canStart()` and `canEnqueue()` for pre-upgrade `503/429` fast-probe
+ *     spillover across multiple sandbox runner nodes.
  */
 export class SandboxExecutionQueue {
   private limits: SandboxQueueLimits
   private runningGlobal = 0
+  private queuedGlobal = 0
+  private totalAdmitted = 0
+  private totalQueued = 0
+  private totalTimedOut = 0
+  private totalRejectedFull = 0
   private readonly runningPerUser = new Map<string, number>()
-  private readonly waiters: QueuedSandboxWaiter[] = []
+  private readonly waitersByUser = new Map<string, QueuedSandboxWaiter[]>()
+  private readonly userRing: string[] = []
 
   constructor(limits: Partial<SandboxQueueLimits> = {}) {
+    const rawGlobal = limits.maxConcurrentGlobal ?? Number(process.env.DSH_SANDBOX_MAX_CONCURRENT_EXEC ?? 16)
+    const rawPerUser = limits.maxConcurrentPerUser ?? Number(process.env.DSH_SANDBOX_MAX_CONCURRENT_PER_USER ?? 4)
+    const rawQueued = limits.maxQueuedGlobal ?? Number(process.env.DSH_SANDBOX_MAX_QUEUED ?? 128)
+    const rawTimeout = limits.queueTimeoutMs ?? Number(process.env.DSH_SANDBOX_QUEUE_TIMEOUT_MS ?? 60_000)
+
     this.limits = {
-      maxConcurrentGlobal: limits.maxConcurrentGlobal ?? Number(process.env.DSH_SANDBOX_MAX_CONCURRENT_EXEC ?? 16),
-      maxConcurrentPerUser: limits.maxConcurrentPerUser ?? Number(process.env.DSH_SANDBOX_MAX_CONCURRENT_PER_USER ?? 4),
-      maxQueuedGlobal: limits.maxQueuedGlobal ?? 128,
-      queueTimeoutMs: limits.queueTimeoutMs ?? 30_000,
+      maxConcurrentGlobal: Number.isFinite(rawGlobal) && rawGlobal >= 1 ? Math.floor(rawGlobal) : 16,
+      maxConcurrentPerUser: Number.isFinite(rawPerUser) && rawPerUser >= 1 ? Math.floor(rawPerUser) : 4,
+      maxQueuedGlobal: Number.isFinite(rawQueued) && rawQueued >= 0 ? Math.floor(rawQueued) : 128,
+      queueTimeoutMs: Number.isFinite(rawTimeout) && rawTimeout >= 100 ? Math.floor(rawTimeout) : 60_000,
     }
   }
 
-  private canStart(userId: string, isAdmin: boolean): boolean {
+  /** True when a command for `userId` can start immediately without waiting in queue. */
+  canStart(userId: string, isAdmin = false): boolean {
     if (this.runningGlobal >= this.limits.maxConcurrentGlobal) return false
     if (!isAdmin && (this.runningPerUser.get(userId) ?? 0) >= this.limits.maxConcurrentPerUser) {
       return false
@@ -527,8 +558,46 @@ export class SandboxExecutionQueue {
     return true
   }
 
+  /** True when this queue can accept at least one more waiting task (or start immediately). */
+  canEnqueue(): boolean {
+    return this.queuedGlobal < this.limits.maxQueuedGlobal
+  }
+
+  /** Record a pre-upgrade `429 full` rejection performed before `acquire()` was entered. */
+  recordRejectedFull(): void {
+    this.totalRejectedFull += 1
+  }
+
+  private removeWaiter(waiter: QueuedSandboxWaiter): boolean {
+    const list = this.waitersByUser.get(waiter.userId)
+    if (!list) return false
+    const idx = list.indexOf(waiter)
+    if (idx === -1) return false
+    list.splice(idx, 1)
+    this.queuedGlobal = Math.max(0, this.queuedGlobal - 1)
+    if (list.length === 0) {
+      this.waitersByUser.delete(waiter.userId)
+      const ringIdx = this.userRing.indexOf(waiter.userId)
+      if (ringIdx !== -1) this.userRing.splice(ringIdx, 1)
+    }
+    return true
+  }
+
+  private enqueueWaiter(waiter: QueuedSandboxWaiter): void {
+    let list = this.waitersByUser.get(waiter.userId)
+    if (!list) {
+      list = []
+      this.waitersByUser.set(waiter.userId, list)
+      this.userRing.push(waiter.userId)
+    }
+    list.push(waiter)
+    this.queuedGlobal += 1
+    this.totalQueued += 1
+  }
+
   private grantSlot(userId: string): () => void {
     this.runningGlobal += 1
+    this.totalAdmitted += 1
     this.runningPerUser.set(userId, (this.runningPerUser.get(userId) ?? 0) + 1)
     let released = false
     return () => {
@@ -542,15 +611,41 @@ export class SandboxExecutionQueue {
     }
   }
 
+  /**
+   * Strict Per-User Round-Robin drain: scans users in ring order, grants at most
+   * one waiter per rotation turn before moving that user to the back of the ring,
+   * guaranteeing fair progress across tenants when slots open up.
+   */
   private drain(): void {
-    for (let i = 0; i < this.waiters.length; ) {
-      const w = this.waiters[i]!
-      if (this.canStart(w.userId, w.isAdmin)) {
-        this.waiters.splice(i, 1)
-        clearTimeout(w.timer)
-        w.resolve(this.grantSlot(w.userId))
-      } else {
-        i += 1
+    let madeProgress = true
+    while (madeProgress && this.runningGlobal < this.limits.maxConcurrentGlobal && this.userRing.length > 0) {
+      madeProgress = false
+      const usersToScan = this.userRing.length
+      for (let step = 0; step < usersToScan && this.runningGlobal < this.limits.maxConcurrentGlobal; step++) {
+        const uid = this.userRing.shift()
+        if (uid === undefined) break
+        const list = this.waitersByUser.get(uid)
+        if (!list || list.length === 0) {
+          this.waitersByUser.delete(uid)
+          continue
+        }
+        const head = list[0]!
+        if (this.canStart(head.userId, head.isAdmin)) {
+          list.shift()
+          this.queuedGlobal = Math.max(0, this.queuedGlobal - 1)
+          clearTimeout(head.timer)
+          if (list.length === 0) {
+            this.waitersByUser.delete(uid)
+          } else {
+            // Move user to tail of ring so sibling users get the next freed slot
+            this.userRing.push(uid)
+          }
+          madeProgress = true
+          head.resolve(this.grantSlot(head.userId))
+        } else {
+          // Still at per-user cap; preserve position at tail of ring
+          this.userRing.push(uid)
+        }
       }
     }
   }
@@ -562,12 +657,15 @@ export class SandboxExecutionQueue {
         statusCode: 499,
       })
     }
-    if (this.canStart(userId, isAdmin)) {
+    // Preserve fairness: if this user already has queued waiters ahead of them, enqueue behind them
+    const userHasBacklog = (this.waitersByUser.get(userId)?.length ?? 0) > 0
+    if (!userHasBacklog && this.canStart(userId, isAdmin)) {
       return this.grantSlot(userId)
     }
-    if (this.waiters.length >= this.limits.maxQueuedGlobal) {
+    if (!this.canEnqueue()) {
+      this.totalRejectedFull += 1
       throw Object.assign(
-        new Error(`Sandbox execution queue full (${this.waiters.length}/${this.limits.maxQueuedGlobal})`),
+        new Error(`Sandbox execution queue full (${this.queuedGlobal}/${this.limits.maxQueuedGlobal})`),
         { code: 'SANDBOX_QUEUE_FULL', statusCode: 429 },
       )
     }
@@ -599,8 +697,9 @@ export class SandboxExecutionQueue {
           reject(err)
         },
         timer: setTimeout(() => {
-          const idx = this.waiters.indexOf(waiter)
-          if (idx !== -1) this.waiters.splice(idx, 1)
+          if (this.removeWaiter(waiter)) {
+            this.totalTimedOut += 1
+          }
           cleanup()
           reject(
             Object.assign(
@@ -611,8 +710,7 @@ export class SandboxExecutionQueue {
         }, this.limits.queueTimeoutMs),
       }
       const onAbort = () => {
-        const idx = this.waiters.indexOf(waiter)
-        if (idx !== -1) this.waiters.splice(idx, 1)
+        this.removeWaiter(waiter)
         clearTimeout(waiter.timer)
         cleanup()
         reject(
@@ -625,7 +723,7 @@ export class SandboxExecutionQueue {
       if (signal) {
         signal.addEventListener('abort', onAbort, { once: true })
       }
-      this.waiters.push(waiter)
+      this.enqueueWaiter(waiter)
     })
   }
 
@@ -651,14 +749,14 @@ export class SandboxExecutionQueue {
     if (
       patch.maxQueuedGlobal !== undefined &&
       Number.isFinite(patch.maxQueuedGlobal) &&
-      patch.maxQueuedGlobal >= 1
+      patch.maxQueuedGlobal >= 0
     ) {
       this.limits.maxQueuedGlobal = Math.min(1024, Math.floor(patch.maxQueuedGlobal))
     }
     if (
       patch.queueTimeoutMs !== undefined &&
       Number.isFinite(patch.queueTimeoutMs) &&
-      patch.queueTimeoutMs >= 1_000
+      patch.queueTimeoutMs >= 100
     ) {
       this.limits.queueTimeoutMs = Math.min(300_000, Math.floor(patch.queueTimeoutMs))
     }
@@ -666,17 +764,22 @@ export class SandboxExecutionQueue {
     return { ...this.limits }
   }
 
-  getSnapshot(): {
-    limits: SandboxQueueLimits
-    running: number
-    queued: number
-    perUserRunning: Record<string, number>
-  } {
+  getSnapshot(): SandboxQueueSnapshot {
+    const perUserQueued: Record<string, number> = {}
+    for (const [uid, list] of this.waitersByUser.entries()) {
+      if (list.length > 0) perUserQueued[uid] = list.length
+    }
     return {
       limits: { ...this.limits },
       running: this.runningGlobal,
-      queued: this.waiters.length,
+      queued: this.queuedGlobal,
+      queuedUsers: this.waitersByUser.size,
+      totalAdmitted: this.totalAdmitted,
+      totalQueued: this.totalQueued,
+      totalTimedOut: this.totalTimedOut,
+      totalRejectedFull: this.totalRejectedFull,
       perUserRunning: Object.fromEntries(this.runningPerUser.entries()),
+      perUserQueued,
     }
   }
 }

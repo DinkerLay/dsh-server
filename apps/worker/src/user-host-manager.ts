@@ -345,14 +345,14 @@ function buildUserHostPatches(opts: {
           patchPluginConfig('llm-pi-ai', {
             providers: {
               'openai-compatible': {
-                displayName: 'TerminalBench Mock LLM',
+                displayName: 'Mock LLM',
                 api: 'openai-completions',
                 baseURL: process.env.DSH_MOCK_LLM_URL.trim().replace(/\/+$/, ''),
                 apiKeyEnv: 'OPENAI_COMPAT_API_KEY',
                 models: [
                   {
-                    id: process.env.DSH_MOCK_LLM_MODEL?.trim() || 'tbench-replay-v1',
-                    name: 'TerminalBench-2 Replay (Mock)',
+                    id: process.env.DSH_MOCK_LLM_MODEL?.trim() || 'mock-llm-v1',
+                    name: 'Mock LLM Replay',
                     contextWindow: 128_000,
                     maxTokens: 8_192,
                   },
@@ -365,12 +365,12 @@ function buildUserHostPatches(opts: {
             {
               model: {
                 provider: 'openai-compatible',
-                model: process.env.DSH_MOCK_LLM_MODEL?.trim() || 'tbench-replay-v1',
+                model: process.env.DSH_MOCK_LLM_MODEL?.trim() || 'mock-llm-v1',
               },
               candidates: [
                 {
                   provider: 'openai-compatible',
-                  model: process.env.DSH_MOCK_LLM_MODEL?.trim() || 'tbench-replay-v1',
+                  model: process.env.DSH_MOCK_LLM_MODEL?.trim() || 'mock-llm-v1',
                 },
               ],
             },

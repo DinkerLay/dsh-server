@@ -9,7 +9,9 @@ import {
   ClusterNodeReporter,
   getInternalSecret,
   logWarn,
+  readNodeSandboxProfile,
   RedisClusterBus,
+  summarizeSandboxPools,
   type LiveNodeHeartbeat,
 } from '@dsh-server/cluster-core'
 import {
@@ -280,6 +282,7 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
         activeAgents: ln?.activeAgents ?? dn.activeAgents,
         activeSandboxes: ln?.activeSandboxes ?? dn.activeSandboxes,
         sandboxQueued: ln?.sandboxQueued ?? 0,
+        sandboxProfile: ln?.nodeRole === 'sandbox' ? readNodeSandboxProfile(ln) : dn.nodeRole === 'sandbox' ? readNodeSandboxProfile({ metadata: dn.metadata }) : undefined,
         metadata: ln?.metadata ?? dn.metadata,
         lastHeartbeat: ln?.updatedAt ?? dn.lastHeartbeat,
         liveInRedis: Boolean(ln),
@@ -292,6 +295,7 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
         nodeRole: ln.nodeRole,
         tenancyMode: ln.tenancyMode,
         tier: ln.tier,
+        sandboxProfile: ln.nodeRole === 'sandbox' ? readNodeSandboxProfile(ln) : undefined,
         endpointUrl: ln.endpointUrl,
         hostname: ln.hostname,
         cpuCores: ln.cpuCores,
@@ -530,6 +534,35 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
                 sandboxTotalSlots,
                 sandboxTotalQueued,
                 sandboxMaxWaitP95Ms,
+                sandboxPools: summarizeSandboxPools(
+                  nodes.map((n) => ({
+                    nodeId: n.nodeId,
+                    nodeRole: n.nodeRole,
+                    tenancyMode: n.tenancyMode,
+                    tier: n.tier,
+                    sandboxProfile: n.sandboxProfile,
+                    endpointUrl: n.endpointUrl,
+                    hostname: n.hostname,
+                    status: n.status,
+                    cpuCores: n.cpuCores,
+                    cpuPct: n.cpuPct,
+                    load1m: n.load1m,
+                    memTotalMb: n.memTotalMb,
+                    memUsedMb: n.memUsedMb,
+                    memPct: n.memPct,
+                    nodeRssMb: n.nodeRssMb,
+                    eventLoopP99Ms: n.eventLoopP99Ms,
+                    activeUsers: n.activeUsers,
+                    activeWs: n.activeWs,
+                    activeAgents: n.activeAgents,
+                    activeSandboxes: n.activeSandboxes,
+                    sandboxQueued: n.sandboxQueued,
+                    version: n.version,
+                    startedAt: n.createdAt,
+                    updatedAt: n.lastHeartbeat,
+                    metadata: n.metadata,
+                  })),
+                ),
                 totalGatewayLoadShed,
                 totalGatewayLoginLimited,
                 hostCpuCores,
@@ -760,8 +793,9 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
 
           // (d) Sandbox Pool & Live Executions + Force Kill
           if (sub === 'sandboxes' && method === 'GET') {
-            const [nodes, redisExecs] = await Promise.all([
+            const [nodes, liveNodes, redisExecs] = await Promise.all([
               mergedClusterNodes(),
+              bus.listLiveNodes('sandbox'),
               bus.listSandboxExecs(),
             ])
             const sandboxNodes = nodes.filter((n) => n.nodeRole === 'sandbox')
@@ -784,6 +818,7 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
             )
 
             sendJson(res, 200, {
+              pools: summarizeSandboxPools(liveNodes),
               nodes: sandboxNodes,
               executions: redisExecs,
               liveNodeSnapshots: liveDetails.filter(Boolean),
@@ -1006,12 +1041,23 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
           if (sub === 'autoscale/sandbox-limits' && method === 'POST') {
             const body = await readJsonBody<{
               sandboxNodeId?: string
+              sandboxProfile?: string
               maxConcurrentGlobal?: number
               maxConcurrentPerUser?: number
               reason?: string
             }>(req)
+            let sandboxProfile: 'light' | 'heavy' | undefined
+            if (body.sandboxProfile !== undefined) {
+              const norm = String(body.sandboxProfile).trim().toLowerCase()
+              if (norm !== 'light' && norm !== 'heavy') {
+                sendJson(res, 400, { error: 'sandboxProfile must be "light" or "heavy"' })
+                return
+              }
+              sandboxProfile = norm
+            }
             await coordinator.applySandboxLimits({
               sandboxNodeId: body.sandboxNodeId,
+              sandboxProfile,
               maxConcurrentGlobal: body.maxConcurrentGlobal,
               maxConcurrentPerUser: body.maxConcurrentPerUser,
               reason: body.reason ?? `admin:${admin.user.username}`,

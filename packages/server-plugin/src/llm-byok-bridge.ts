@@ -720,7 +720,7 @@ export function installLlmByokBridge(
         if (!benchMockUrl) {
           return rawSelect.call(aux, task, warn, primary, signal)
         }
-        const mockModel = (process.env.DSH_MOCK_LLM_MODEL ?? '').trim() || 'tbench-replay-v1'
+        const mockModel = (process.env.DSH_MOCK_LLM_MODEL ?? '').trim() || 'mock-llm-v1'
         const mockRoute = { provider: 'openai-compatible', model: mockModel }
         // Run native AuxiliaryModel.select() against an isolated per-call config object so
         // real `capture()` / `configure()` semantics stay intact while NEVER querying
@@ -761,7 +761,7 @@ export function installLlmByokBridge(
       aux.previewAutomatic = (catalog) => {
         const benchMockUrl = (process.env.DSH_MOCK_LLM_URL ?? '').trim()
         if (benchMockUrl) {
-          const mockModel = (process.env.DSH_MOCK_LLM_MODEL ?? '').trim() || 'tbench-replay-v1'
+          const mockModel = (process.env.DSH_MOCK_LLM_MODEL ?? '').trim() || 'mock-llm-v1'
           return { provider: 'openai-compatible', model: mockModel }
         }
         return origPreviewAutomatic(catalog)

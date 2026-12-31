@@ -23,6 +23,7 @@ export interface SandboxStreamSpec {
   userId: string
   username?: string
   sessionId?: string
+  profile?: 'light' | 'heavy'
   mode: 'read-only' | 'workspace-write'
   workspaceRoot: string
   cwd: string

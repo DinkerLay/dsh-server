@@ -64,6 +64,8 @@ COPY sql/ ./sql/
 RUN chmod +x packages/sandbox/scripts/bwrap-runner.sh && pnpm install --frozen-lockfile && pnpm run build
 
 ENV NODE_ENV=production \
+    DSH_SANDBOX_PROFILE=heavy \
+    DSH_SANDBOX_QUEUE_TIMEOUT_MS=60000 \
     DSH_HOME=/var/lib/dsh-server \
     DSH_USERS_ROOT=/var/lib/dsh-server/users \
     MPLBACKEND=Agg \
