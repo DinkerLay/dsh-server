@@ -326,9 +326,18 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
             `/containers/${encodeURIComponent(existing.Id)}/json`,
           ).catch(() => null)
           const exHost = exInsp && exInsp.status >= 200 && exInsp.status < 300 ? exInsp.data.HostConfig : undefined
+          const exEnv = new Map<string, string>()
+          for (const e of (exInsp && exInsp.status >= 200 && exInsp.status < 300 ? exInsp.data.Config?.Env : undefined) ?? []) {
+            const eq = e.indexOf('=')
+            if (eq > 0) exEnv.set(e.slice(0, eq), e.slice(eq + 1))
+          }
+          const tplUv = envMap.get('UV_THREADPOOL_SIZE') ?? ''
+          const exUv = exEnv.get('UV_THREADPOOL_SIZE') ?? ''
           const isolationMatches =
             !exHost ||
-            ((exHost.CgroupParent ?? '') === tplCgroupParent && (exHost.CpusetCpus ?? '') === tplCpusetCpus)
+            ((exHost.CgroupParent ?? '') === tplCgroupParent &&
+              (exHost.CpusetCpus ?? '') === tplCpusetCpus &&
+              exUv === tplUv)
           if (isolationMatches) {
             return { ok: true, nodeId, containerId: existing.Id, port }
           }
@@ -473,6 +482,7 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
       const tplEnv = parseEnv(template.Config?.Env)
       const tplMock = (tplEnv.get('DSH_MOCK_LLM_URL') ?? '').trim()
       const tplPrivate = tplEnv.get('DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS') ?? ''
+      const tplUv = tplEnv.get('UV_THREADPOOL_SIZE') ?? ''
       const tplCgroup = template.HostConfig?.CgroupParent ?? ''
       const tplCpuset = template.HostConfig?.CpusetCpus ?? ''
 
@@ -487,9 +497,16 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
         const wEnv = parseEnv(insp.data.Config?.Env)
         const wMock = (wEnv.get('DSH_MOCK_LLM_URL') ?? '').trim()
         const wPrivate = wEnv.get('DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS') ?? ''
+        const wUv = wEnv.get('UV_THREADPOOL_SIZE') ?? ''
         const wCgroup = insp.data.HostConfig?.CgroupParent ?? ''
         const wCpuset = insp.data.HostConfig?.CpusetCpus ?? ''
-        if (wMock !== tplMock || wPrivate !== tplPrivate || wCgroup !== tplCgroup || wCpuset !== tplCpuset) {
+        if (
+          wMock !== tplMock ||
+          wPrivate !== tplPrivate ||
+          wUv !== tplUv ||
+          wCgroup !== tplCgroup ||
+          wCpuset !== tplCpuset
+        ) {
           drifted.push(w.nodeId)
         }
       }

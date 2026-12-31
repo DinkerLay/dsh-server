@@ -209,6 +209,7 @@ services:
       WORKER_PORT: 3081
       DSH_NODE_ENDPOINT_URL: http://worker-1:3081
       PG_POOL_MAX: ${PG_POOL_MAX:-12}
+      UV_THREADPOOL_SIZE: ${UV_THREADPOOL_SIZE:-16}
       NODE_OPTIONS: "--max-old-space-size=1280"
     volumes:
       - dsh_data:/var/lib/dsh-server
@@ -253,6 +254,7 @@ services:
       WORKER_PORT: 3082
       DSH_NODE_ENDPOINT_URL: http://worker-2:3082
       PG_POOL_MAX: ${PG_POOL_MAX:-12}
+      UV_THREADPOOL_SIZE: ${UV_THREADPOOL_SIZE:-16}
       NODE_OPTIONS: "--max-old-space-size=1280"
     volumes:
       - dsh_data:/var/lib/dsh-server
