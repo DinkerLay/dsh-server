@@ -150,6 +150,7 @@ run_bwrap() {
     --setenv TERM xterm-256color \
     --setenv DSH_SANDBOX_MODE "$MODE" \
     --setenv MPLBACKEND Agg \
+    --setenv MPLCONFIGDIR /tmp/mplconfig \
     --setenv OPENBLAS_NUM_THREADS 1 \
     --setenv OMP_NUM_THREADS 1 \
     --setenv MKL_NUM_THREADS 1 \
@@ -181,6 +182,8 @@ run_bwrap() {
     --ro-bind-try /etc/mime.types /etc/mime.types \
     --ro-bind-try /etc/protocols /etc/protocols \
     --ro-bind-try /etc/services /etc/services \
+    --ro-bind-try /etc/matplotlibrc /etc/matplotlibrc \
+    --ro-bind-try /etc/fonts /etc/fonts \
     "$@"
 
   # Allowlisted OS binary & library directories (preserve Debian/Ubuntu merged-usr symlinks)
