@@ -3,7 +3,7 @@
 # Runs a Dual-Tier HA allowlist-bwrap Sandbox Compute Fleet connected to VM-1's Redis cluster bus
 # over GCP VPC internal networking (<0.3ms RTT), ALL sharing the exact same user workspaces over
 # VPC-internal NFSv4.2 (`/var/lib/dsh-server`):
-#   - `sandbox-light-1` (:4103, profile=light)  : Lean image, high concurrency (24 slots, 128 queue),
+#   - `sandbox-light-1` (:4103, profile=light)  : Unified image with light resource caps (24 slots, 128 queue),
 #                                                 handles fast CLI/git/finance/research/HTML steps
 #                                                 with ZERO head-of-line blocking behind compilers/pytest.
 #   - `sandbox-heavy-1` (:4101, profile=heavy)  : Heavy image (`gcc`/`g++`/`catch2`/`pytest`/`sklearn`/
@@ -66,12 +66,13 @@ services:
     <<: *sandbox-base-security
     build:
       context: ..
-      dockerfile: deploy/Dockerfile.sandbox-light
-    image: dsh-sandbox-light:v2
+      dockerfile: deploy/Dockerfile.sandbox-heavy
+    image: dsh-sandbox-heavy:v2
     cpu_shares: 1024
     mem_limit: 2g
     volumes:
       - /var/lib/dsh-server:/var/lib/dsh-server
+      - ${DSH_SWE_REPOS_DIR:-/opt/swe-repos}:/opt/swe-repos:ro
     ports:
       - "${DSH_SANDBOX_VPC_IP:?Set DSH_SANDBOX_VPC_IP in .env.sandbox}:4103:4103"
     environment:
@@ -90,9 +91,10 @@ services:
       DSH_SANDBOX_MAX_CONCURRENT_PER_USER: ${DSH_SANDBOX_LIGHT_MAX_CONCURRENT_PER_USER:-10}
       DSH_SANDBOX_MAX_QUEUED: ${DSH_SANDBOX_LIGHT_MAX_QUEUED:-128}
       DSH_SANDBOX_QUEUE_TIMEOUT_MS: ${DSH_SANDBOX_QUEUE_TIMEOUT_MS:-60000}
-      DSH_SANDBOX_MAX_MEMORY_MB: 256
+      DSH_SANDBOX_MAX_MEMORY_MB: 512
       DSH_SANDBOX_MAX_CPU_SEC: 30
       DSH_SANDBOX_MAX_PROCS: 32
+      DSH_SANDBOX_NODE_MAX_OLD_SPACE_MB: 256
       NODE_OPTIONS: "--max-old-space-size=384"
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4103/health >/dev/null"]

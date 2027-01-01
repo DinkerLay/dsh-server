@@ -30,6 +30,7 @@ export type { ClassifySandboxProfileOptions, SandboxProfile } from './sandbox-pr
 export {
   ClusterNodeReporter,
   countCpusetSpec,
+  detectContainerMemoryLimitMb,
   parseCgroupV2CpuStatUsageUsec,
   parseCgroupV2EffectiveCpus,
   parseProcSelfCgroupV2Path,

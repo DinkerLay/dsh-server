@@ -341,6 +341,28 @@ export class QuotaConcurrencyManager {
     }
   }
 
+  /** Refresh last-activity timestamp for an active root session so legitimate long turns (>15m) are never stale-pruned. */
+  touchSessionActivity(userId: string, sessionId: string): void {
+    if (this.userRootSessions.get(userId)?.has(sessionId)) {
+      this.sessionStartTimes.set(sessionId, Date.now())
+    }
+  }
+
+  /**
+   * Authoritatively re-attach a running root session (e.g. if a slow-starting turn fired `turn/start`
+   * after the 30s pending-start safety timer released the initial lease) so quota state never diverges
+   * from `activeTurnSessions` (P1-2).
+   */
+  ensureRootSessionTracked(userId: string, sessionId: string): void {
+    let set = this.userRootSessions.get(userId)
+    if (!set) {
+      set = new Set<string>()
+      this.userRootSessions.set(userId, set)
+    }
+    set.add(sessionId)
+    this.sessionStartTimes.set(sessionId, Date.now())
+  }
+
   admitSubagent(
     user: Pick<UserRecord, 'id' | 'role'>,
     quota: UserQuota,

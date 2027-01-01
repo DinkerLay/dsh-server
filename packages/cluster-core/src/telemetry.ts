@@ -162,6 +162,43 @@ async function readCgroupV2EffectiveCpus(cgroupDir: string | null, fallbackCores
   return parseCgroupV2EffectiveCpus(cpuMaxRaw, cpusetEffRaw?.trim() ? cpusetEffRaw : cpusetRaw, fallbackCores)
 }
 
+async function readCgroupV2MemoryLimitMb(cgroupDir: string | null, hostTotalMb: number): Promise<number | undefined> {
+  if (!cgroupDir) return undefined
+  try {
+    const raw = (await fs.readFile(`${cgroupDir}/memory.max`, 'utf8')).trim()
+    if (!raw || raw === 'max') return undefined
+    const bytes = Number(raw)
+    if (!Number.isFinite(bytes) || bytes <= 0) return undefined
+    const mb = round1(bytes / (1024 * 1024))
+    // Ignore absurdly large kernel defaults exceeding host RAM
+    if (hostTotalMb > 0 && mb > hostTotalMb * 1.05) return undefined
+    return mb
+  } catch {
+    return undefined
+  }
+}
+
+/** Read total cgroup v2 container memory usage (`memory.current`), including all child `bwrap` processes (P1-6). */
+async function readCgroupV2MemoryCurrentMb(cgroupDir: string | null): Promise<number | undefined> {
+  if (!cgroupDir) return undefined
+  try {
+    const raw = (await fs.readFile(`${cgroupDir}/memory.current`, 'utf8')).trim()
+    if (!raw) return undefined
+    const bytes = Number(raw)
+    if (!Number.isFinite(bytes) || bytes < 0) return undefined
+    return round1(bytes / (1024 * 1024))
+  } catch {
+    return undefined
+  }
+}
+
+/** Detect this container's cgroup v2 memory limit in MiB (returns undefined outside a memory-limited container). */
+export async function detectContainerMemoryLimitMb(): Promise<number | undefined> {
+  const dir = await resolveContainerCgroupV2Dir()
+  const hostTotalMb = Math.round((os.totalmem() / (1024 * 1024)) * 10) / 10
+  return readCgroupV2MemoryLimitMb(dir, hostTotalMb)
+}
+
 async function readProcStatTicks(): Promise<CpuTicks | null> {
   try {
     const raw = await fs.readFile('/proc/stat', 'utf8')
@@ -446,6 +483,10 @@ export class ClusterNodeReporter {
       this.collectSample(false),
       this.sampleContainerCpu(cpuCores),
     ])
+    const [containerMemLimitMb, containerMemUsedMb] = await Promise.all([
+      readCgroupV2MemoryLimitMb(this.resolvedCgroupDir ?? null, sample.memTotalMb),
+      readCgroupV2MemoryCurrentMb(this.resolvedCgroupDir ?? null),
+    ])
     const counts = this.opts.getLiveCounts()
     const status = this.opts.getStatus ? this.opts.getStatus() : 'online'
     const hb: LiveNodeHeartbeat = {
@@ -467,6 +508,8 @@ export class ClusterNodeReporter {
       memTotalMb: sample.memTotalMb,
       memUsedMb: sample.memUsedMb,
       memPct: sample.memPct,
+      ...(containerMemLimitMb !== undefined ? { containerMemLimitMb } : {}),
+      ...(containerMemUsedMb !== undefined ? { containerMemUsedMb } : {}),
       nodeRssMb: sample.nodeRssMb,
       eventLoopP99Ms: sample.eventLoopP99Ms,
       activeUsers: sample.activeUsers,

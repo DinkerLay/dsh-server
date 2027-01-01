@@ -33,6 +33,7 @@ export interface TenantBridgeOptions {
   workspaceRoot: string
   onTurnStart: () => void
   onTurnEnd: () => void
+  onTurnActivity?: (activeTurns: number) => void
 }
 
 const BLOCKED_PRESET_PLUGIN_IDS = new Set([
@@ -83,7 +84,12 @@ const stripBlockedPresetRows = (rows: unknown): unknown => {
 export function mountTenantBridge(
   ctx: Context,
   opts: TenantBridgeOptions,
-): { getUserPeer: () => PeerScope | null; updateQuota: (nextQuota: UserQuota) => void } {
+): {
+  getUserPeer: () => PeerScope | null
+  updateQuota: (nextQuota: UserQuota) => void
+  getActiveTurnCount: () => number
+  releaseAllActiveTurns: () => void
+} {
   let cachedPeer: PeerScope | null = null
   const staticUserCtx: { readonly user: UserRecord; quota: UserQuota } = {
     user: opts.user,
@@ -229,6 +235,114 @@ export function mountTenantBridge(
     }, 'tenant-bridge: bind user peer')
   })
 
+  // 5b. Authoritative turn lifecycle state (INV-T1: Single Source of Truth, declared before RPC hooks to avoid TDZ)
+  const activeTurnSessions = new Set<string>()
+  const pendingStartTimers = new Map<string, NodeJS.Timeout>()
+  const cancelFallbackTimers = new Map<string, NodeJS.Timeout>()
+
+  const clearTimersFor = (sid: string): void => {
+    const pt = pendingStartTimers.get(sid)
+    if (pt) {
+      clearTimeout(pt)
+      pendingStartTimers.delete(sid)
+    }
+    const ct = cancelFallbackTimers.get(sid)
+    if (ct) {
+      clearTimeout(ct)
+      cancelFallbackTimers.delete(sid)
+    }
+  }
+
+  const pendingStartGen = new Map<string, number>()
+  const admittedRootSessions = new Set<string>()
+  let pendingGenSeq = 0
+
+  const markTurnEnded = (sid: string): void => {
+    clearTimersFor(sid)
+    pendingStartGen.delete(sid)
+    const existed = activeTurnSessions.delete(sid)
+    if (admittedRootSessions.has(sid)) {
+      opts.quotaManager.releaseRootSession(opts.user.id, sid)
+    }
+    if (existed) {
+      opts.onTurnEnd()
+    }
+  }
+
+  const markTurnActive = (sid: string, mode: 'pending' | 'started'): number => {
+    const ct = cancelFallbackTimers.get(sid)
+    if (ct) {
+      clearTimeout(ct)
+      cancelFallbackTimers.delete(sid)
+    }
+    const added = !activeTurnSessions.has(sid)
+    activeTurnSessions.add(sid)
+    let gen = pendingStartGen.get(sid) ?? 0
+    if (mode === 'started') {
+      const pt = pendingStartTimers.get(sid)
+      if (pt) {
+        clearTimeout(pt)
+        pendingStartTimers.delete(sid)
+      }
+      pendingStartGen.delete(sid)
+      // Only re-attach root quota lease for sessions admitted via root `session.prompt` — never for subagent child turns (R2-P1-3)
+      if (admittedRootSessions.has(sid)) {
+        opts.quotaManager.ensureRootSessionTracked(opts.user.id, sid)
+      }
+    } else {
+      admittedRootSessions.add(sid)
+      gen = ++pendingGenSeq
+      pendingStartGen.set(sid, gen)
+      const prevPt = pendingStartTimers.get(sid)
+      if (prevPt) clearTimeout(prevPt)
+      // Safety net: if an accepted `session.prompt` never reaches `turn/start` within 30s,
+      // auto-release so activeTurns and quota slots can never leak.
+      const timer = setTimeout(() => {
+        if (pendingStartGen.get(sid) !== gen) return
+        pendingStartTimers.delete(sid)
+        pendingStartGen.delete(sid)
+        markTurnEnded(sid)
+      }, 30_000)
+      timer.unref()
+      pendingStartTimers.set(sid, timer)
+    }
+    if (added) {
+      opts.onTurnStart()
+    } else {
+      opts.onTurnActivity?.(activeTurnSessions.size)
+    }
+    return gen
+  }
+
+  const armTurnCleanupFallback = (sid: string, delayMs: number): void => {
+    if (!activeTurnSessions.has(sid)) {
+      if (admittedRootSessions.has(sid)) {
+        opts.quotaManager.releaseRootSession(opts.user.id, sid)
+      }
+      return
+    }
+    if (cancelFallbackTimers.has(sid)) return
+    const timer = setTimeout(() => {
+      cancelFallbackTimers.delete(sid)
+      markTurnEnded(sid)
+    }, delayMs)
+    timer.unref()
+    cancelFallbackTimers.set(sid, timer)
+  }
+
+  const releaseAllActiveTurns = (): void => {
+    for (const sid of [...activeTurnSessions]) {
+      markTurnEnded(sid)
+    }
+    for (const t of pendingStartTimers.values()) clearTimeout(t)
+    pendingStartTimers.clear()
+    pendingStartGen.clear()
+    admittedRootSessions.clear()
+    for (const t of cancelFallbackTimers.values()) clearTimeout(t)
+    cancelFallbackTimers.clear()
+    opts.quotaManager.releaseAllUserSessions(opts.user.id)
+  }
+
   // 6. Wrap typertGateway.dispatchRpc inside permanent UserRequestContext + clamp paths + track active turns
   ctx.inject(['typertGateway'], (gwCtx) => {
     const gw = getTypertGatewayService(gwCtx)
@@ -328,16 +442,29 @@ export function mountTenantBridge(
                 },
               }
             }
-            opts.onTurnStart()
+            const wasAlreadyRunning = activeTurnSessions.has(sessionId)
+            const myPendingGen = wasAlreadyRunning ? 0 : markTurnActive(sessionId, 'pending')
             void opts.store
               .recordUsage({ userId: opts.user.id, sessionId, action: 'prompt' })
               .catch((err) => logWarn('tenant-bridge', `recordUsage failed for user=${opts.user.id}`, err))
             opts.quotaManager.bumpCachedUsage(opts.user.id, 1, 0)
             try {
-              return await runWithUserContext(staticUserCtx, () => origDispatch(endpoint, input, ...rest))
-            } finally {
-              opts.onTurnEnd()
-              opts.quotaManager.releaseRootSession(opts.user.id, sessionId)
+              const rpcResult = await runWithUserContext(staticUserCtx, () => origDispatch(endpoint, input, ...rest))
+              const failedBeforeStart =
+                rpcResult &&
+                typeof rpcResult === 'object' &&
+                (rpcResult as { ok?: unknown }).ok === false
+              // Release ONLY if this exact prompt attempt failed before emitting `turn/start`.
+              // Per-call generation token ensures a failed earlier prompt cannot roll back a newer prompt (P1-2).
+              if (failedBeforeStart && !wasAlreadyRunning && pendingStartGen.get(sessionId) === myPendingGen) {
+                markTurnEnded(sessionId)
+              }
+              return rpcResult
+            } catch (err) {
+              if (!wasAlreadyRunning && pendingStartGen.get(sessionId) === myPendingGen) {
+                markTurnEnded(sessionId)
+              }
+              throw err
             }
           })()
         }
@@ -388,8 +515,8 @@ export function mountTenantBridge(
 
         if (normalized === 'session.cancel') {
           const fields = extractRpcFields(input)
-          if (typeof fields.sessionId === 'string') {
-            opts.quotaManager.releaseRootSession(opts.user.id, fields.sessionId)
+          if (typeof fields.sessionId === 'string' && fields.sessionId.trim()) {
+            armTurnCleanupFallback(fields.sessionId.trim(), 5_000)
           }
         }
 
@@ -445,7 +572,44 @@ export function mountTenantBridge(
     }
   })
 
-  // 7. Track internal Cordis subagent & turn lifecycle events for QuotaConcurrencyManager accounting
+  // 7. Subscribe to authoritative Cordis session & subagent lifecycle events (INV-T1)
+  subscribeCordisEvent(ctx, 'session/event', (sessionArg: unknown, eventArg: unknown) => {
+    const sid =
+      sessionArg && typeof sessionArg === 'object' && 'id' in sessionArg
+        ? String((sessionArg as { id?: unknown }).id ?? '')
+        : ''
+    if (!sid) return
+    const evType =
+      eventArg && typeof eventArg === 'object' && 'type' in eventArg
+        ? String((eventArg as { type?: unknown }).type ?? '')
+        : ''
+    if (evType === 'turn/start') {
+      markTurnActive(sid, 'started')
+    } else if (evType === 'turn/end') {
+      markTurnEnded(sid)
+    } else if (activeTurnSessions.has(sid)) {
+      // Any ongoing streaming frame proves the turn is still live (e.g. steered turn) — clear stale cancel fallback (P1-2)
+      const ct = cancelFallbackTimers.get(sid)
+      if (ct) {
+        clearTimeout(ct)
+        cancelFallbackTimers.delete(sid)
+      }
+      opts.quotaManager.touchSessionActivity(opts.user.id, sid)
+      opts.onTurnActivity?.(activeTurnSessions.size)
+    }
+  })
+
+  subscribeCordisEvent(ctx, 'session/disposed', (sessionArg: unknown) => {
+    const sid =
+      sessionArg && typeof sessionArg === 'object' && 'id' in sessionArg
+        ? String((sessionArg as { id?: unknown }).id ?? '')
+        : ''
+    if (sid) {
+      markTurnEnded(sid)
+      admittedRootSessions.delete(sid)
+    }
+  })
+
   subscribeCordisEvent(ctx, 'subagent/start', (info: unknown) => {
     if (!info || typeof info !== 'object') return
     const rec = info as { rootSessionId?: string; parentSessionId?: string; childId?: string }
@@ -467,12 +631,12 @@ export function mountTenantBridge(
     const childId = rec.childId
     if (rootId && childId) opts.quotaManager.releaseSubagent(opts.user.id, rootId, childId)
   })
-  subscribeCordisEvent(ctx, 'agent/turn-stopping', (info: unknown) => {
-    if (!info || typeof info !== 'object') return
-    const rec = info as { sessionId?: string; agent?: { session?: { id?: string } } }
-    const sid = rec.sessionId ?? rec.agent?.session?.id
-    if (sid) opts.quotaManager.releaseRootSession(opts.user.id, sid)
-  })
+  // Note: Do NOT arm a force-release timer on `agent/turn-stopping` — DSH stop hooks (todo/goal steering)
+  // can legally continue the SAME turn without emitting a new `turn/start` (P1-2). Authoritative turn
+  // release comes from `session/event (turn/end)` and `session/disposed`.
+  ctx.effect(() => () => {
+    releaseAllActiveTurns()
+  }, 'tenant-bridge: release active turns on UserHost dispose')
 
   // 8. Mount LLM BYOK & Platform Allowed-Models Bridge permanently scoped to this user
   installLlmByokBridge(ctx, opts.store, opts.quotaManager, {
@@ -482,13 +646,15 @@ export function mountTenantBridge(
   // 9. Mount dual-layer SSRF guard for `web_fetch` tool inside this UserHost
   installSsrfGuard(ctx)
 
-  // 10. Ensure user's default workspace directory exists on disk
+  // 10. Ensure user's default workspace & persistent per-user env directories exist on disk
   void fs
     .mkdir(path.join(opts.workspaceRoot, 'default'), { recursive: true, mode: 0o750 })
     .catch((err) => logWarn('tenant-bridge', `Failed ensuring default workspace dir for user=${opts.user.id}`, err))
 
   return {
     getUserPeer: () => cachedPeer,
+    getActiveTurnCount: () => activeTurnSessions.size,
+    releaseAllActiveTurns,
     updateQuota: (nextQuota: UserQuota) => {
       staticUserCtx.quota = nextQuota
     },

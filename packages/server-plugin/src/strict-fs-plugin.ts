@@ -282,15 +282,18 @@ export class StrictUserSandboxedFileSystem extends SandboxedFileSystem {
   }
 
   private async scanQuotaRoots(workspace: string, userTmp: string): Promise<number> {
+    const userEnv = canonicalizeWithAncestors(path.resolve(path.dirname(workspace), 'env'))
     if (this.customSizeScanner) {
-      const wsBytes = await this.customSizeScanner(workspace)
+      let total = await this.customSizeScanner(workspace)
       if (userTmp !== workspace) {
-        const tmpBytes = await calculateDirectorySizeBytes(userTmp)
-        return wsBytes + tmpBytes
+        total += await calculateDirectorySizeBytes(userTmp)
       }
-      return wsBytes
+      if (userEnv !== workspace && userEnv !== userTmp) {
+        total += await calculateDirectorySizeBytes(userEnv)
+      }
+      return total
     }
-    return calculateRootsSizeBytes([workspace, userTmp])
+    return calculateRootsSizeBytes([workspace, userTmp, userEnv])
   }
 
   private setDirSizeCacheEntry(quotaKey: string, bytes: number, ts: number): void {

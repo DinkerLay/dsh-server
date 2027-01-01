@@ -99,9 +99,62 @@ if [ -z "$USER_WS" ]; then
   fi
 fi
 
-if [ ! -d "$USER_WS" ]; then
-  printf 'dsh-sandbox: user workspace does not exist: %s\n' "$USER_WS" >&2
+if [ ! -d "$USER_WS" ] || [ -L "$USER_WS" ]; then
+  printf 'dsh-sandbox: user workspace does not exist or is invalid: %s\n' "$USER_WS" >&2
   exit 126
+fi
+
+USER_ROOT="$(dirname "$USER_WS")"
+if [ -L "$USER_ROOT" ]; then
+  printf 'dsh-sandbox: refusing symlink user root: %s\n' "$USER_ROOT" >&2
+  exit 126
+fi
+
+# Strictly isolated per-user persistent package environment ($USERS_ROOT/<uid>/env -> /opt/user-env)
+USER_ENV="$USER_ROOT/env"
+USER_ENV_READY=0
+assert_safe_env_path() {
+  _target="$1"
+  if [ -L "$_target" ]; then
+    printf 'dsh-sandbox: refusing symlink inside user env: %s\n' "$_target" >&2
+    exit 126
+  fi
+  _canon="$(realpath -m -- "$_target")"
+  case "$_canon" in
+    "$USER_ENV"|"$USER_ENV"/*)
+      return 0
+      ;;
+    *)
+      printf 'dsh-sandbox: refusing user env path outside tenant root: %s\n' "$_target" >&2
+      exit 126
+      ;;
+  esac
+}
+
+# Host-side ONLY validates/creates top-level `$USER_ENV` (`$USER_ROOT/env`).
+# `$USER_ROOT` is never mounted inside `bwrap`, so tenants cannot swap `$USER_ENV` itself.
+# All subpath scaffolding (`/opt/user-env/venv`, `bin`, `cache`, `npm-global`) executes strictly
+# INSIDE `bwrap` (`--tmpfs /`, `--cap-drop ALL`) with atomic temp-file + `mv`/`ln -snf` so host root
+# NEVER writes, `chmod`s, or creates symlinks inside a tenant-writable directory (fixes P0-1 & P1-1).
+if [ -L "$USER_ENV" ]; then
+  printf 'dsh-sandbox: refusing symlink user env root: %s\n' "$USER_ENV" >&2
+  exit 126
+fi
+
+if [ "$MODE" = "workspace-write" ]; then
+  assert_safe_env_path "$USER_ENV"
+  if [ ! -e "$USER_ENV" ]; then
+    mkdir -m 0750 "$USER_ENV" 2>/dev/null || true
+  fi
+  if [ -L "$USER_ENV" ] || [ ! -d "$USER_ENV" ]; then
+    printf 'dsh-sandbox: refusing invalid user env root: %s\n' "$USER_ENV" >&2
+    exit 126
+  fi
+  assert_safe_env_path "$USER_ENV"
+  USER_ENV_READY=1
+elif [ -d "$USER_ENV" ]; then
+  assert_safe_env_path "$USER_ENV"
+  USER_ENV_READY=1
 fi
 
 PWD_CANON="$(realpath -m -- "$CUR_DIR")"
@@ -114,17 +167,25 @@ case "$PWD_CANON" in
     ;;
 esac
 
-SAFE_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+BASE_SAFE_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 NVM_NODE_DIR=""
 if [ -d "/opt/nvm/versions/node/v24.24.0" ]; then
   NVM_NODE_DIR="/opt/nvm/versions/node/v24.24.0"
-  SAFE_PATH="${NVM_NODE_DIR}/bin:${SAFE_PATH}"
+  BASE_SAFE_PATH="${NVM_NODE_DIR}/bin:${BASE_SAFE_PATH}"
+fi
+if [ "$USER_ENV_READY" -eq 1 ]; then
+  SAFE_PATH="/opt/user-env/venv/bin:/opt/user-env/npm-global/bin:/opt/user-env/bin:${BASE_SAFE_PATH}"
+else
+  SAFE_PATH="$BASE_SAFE_PATH"
 fi
 
 CPU_SEC="${DSH_SANDBOX_MAX_CPU_SEC:-120}"
 MAX_PROCS="${DSH_SANDBOX_MAX_PROCS:-64}"
 MAX_FILE_BYTES="${DSH_SANDBOX_MAX_FILE_BYTES:-268435456}"
 NODE_HEAP_MB="${DSH_SANDBOX_NODE_MAX_OLD_SPACE_MB:-512}"
+
+# In-sandbox atomic PEP 405 venv & cache bootstrapper (runs strictly inside bwrap namespace; uses mktemp since $$ is always 2 under --unshare-pid; R2-P1-1).
+IN_SANDBOX_ENV_INIT='if [ ! -f /opt/user-env/venv/pyvenv.cfg ] || [ ! -x /opt/user-env/venv/bin/python3 ] || [ ! -x /opt/user-env/venv/bin/pip ]; then mkdir -p /opt/user-env/bin /opt/user-env/npm-global/bin /opt/user-env/cache/pip /opt/user-env/cache/npm /opt/user-env/venv/bin 2>/dev/null || true; _py=""; if [ -x /usr/bin/python3 ]; then _py="/usr/bin/python3"; elif [ -x /usr/local/bin/python3 ]; then _py="/usr/local/bin/python3"; fi; if [ -n "$_py" ] && [ -d /opt/user-env/venv/bin ]; then _t="$(mktemp /opt/user-env/venv/.pyvenv.XXXXXX 2>/dev/null || true)"; if [ -n "$_t" ]; then if printf "home = %s\ninclude-system-site-packages = true\n" "${_py%/*}" > "$_t" 2>/dev/null; then chmod 0644 "$_t" 2>/dev/null || true; mv -f "$_t" /opt/user-env/venv/pyvenv.cfg 2>/dev/null || rm -f "$_t" 2>/dev/null || true; else rm -f "$_t" 2>/dev/null || true; fi; fi; ln -snf "$_py" /opt/user-env/venv/bin/python3 2>/dev/null || true; ln -snf python3 /opt/user-env/venv/bin/python 2>/dev/null || true; for _p in pip pip3; do _tp="$(mktemp "/opt/user-env/venv/bin/.${_p}.XXXXXX" 2>/dev/null || true)"; if [ -n "$_tp" ]; then if printf "#!/bin/sh\nexec /opt/user-env/venv/bin/python3 -m pip \"\$@\"\n" > "$_tp" 2>/dev/null; then chmod 0755 "$_tp" 2>/dev/null || true; mv -f "$_tp" "/opt/user-env/venv/bin/${_p}" 2>/dev/null || rm -f "$_tp" 2>/dev/null || true; else rm -f "$_tp" 2>/dev/null || true; fi; fi; done; fi; fi; exec "$@"'
 
 run_bwrap() {
   if [ "$MODE" = "workspace-write" ]; then
@@ -133,17 +194,36 @@ run_bwrap() {
     WS_BIND_FLAG="--ro-bind"
   fi
 
+  # Scaffold /opt/user-env strictly inside bwrap namespace on workspace-write runs (P0-1/P1-1)
+  if [ "$MODE" = "workspace-write" ] && [ "$USER_ENV_READY" -eq 1 ]; then
+    set -- /bin/sh -c "$IN_SANDBOX_ENV_INIT" dsh-env-init "$@"
+  fi
+
   # Prepend prlimit if available
   if [ -x /usr/bin/prlimit ]; then
     set -- /usr/bin/prlimit "--cpu=$CPU_SEC" "--nproc=$MAX_PROCS" "--fsize=$MAX_FILE_BYTES" -- "$@"
   fi
 
-  # Prepend `--` and hardened environment
+  # Prepend `--` and hardened environment (only export /opt/user-env vars when USER_ENV_READY=1; P2-2)
+  if [ "$USER_ENV_READY" -eq 1 ]; then
+    set -- \
+      --setenv DSH_USER_ENV "/opt/user-env" \
+      --setenv VIRTUAL_ENV "/opt/user-env/venv" \
+      --setenv PIP_CACHE_DIR "/opt/user-env/cache/pip" \
+      --setenv PIP_BREAK_SYSTEM_PACKAGES "1" \
+      --setenv NPM_CONFIG_PREFIX "/opt/user-env/npm-global" \
+      --setenv NPM_CONFIG_CACHE "/opt/user-env/cache/npm" \
+      -- "$@"
+  else
+    set -- -- "$@"
+  fi
+
   set -- \
     --chdir "$TARGET_CWD" \
     --clearenv \
     --setenv PATH "$SAFE_PATH" \
     --setenv HOME "$USER_WS" \
+    --setenv DSH_WORKSPACE "/workspace" \
     --setenv TMPDIR /tmp \
     --setenv LANG C.UTF-8 \
     --setenv LC_ALL C.UTF-8 \
@@ -156,10 +236,14 @@ run_bwrap() {
     --setenv OMP_NUM_THREADS 1 \
     --setenv MKL_NUM_THREADS 1 \
     --setenv NODE_OPTIONS "--max-old-space-size=$NODE_HEAP_MB" \
-    -- "$@"
+    "$@"
 
-  # Bind ONLY this user's own workspace (bwrap auto-creates empty parent dirs on tmpfs /)
-  set -- "$WS_BIND_FLAG" "$USER_WS" "$USER_WS" "$@"
+  # Bind ONLY this user's own workspace at both canonical $USER_WS and standard /workspace alias,
+  # plus their isolated persistent /opt/user-env overlay (INV-T4: zero cross-user leakage).
+  if [ "$USER_ENV_READY" -eq 1 ]; then
+    set -- --dir /opt "$WS_BIND_FLAG" "$USER_ENV" /opt/user-env "$@"
+  fi
+  set -- "$WS_BIND_FLAG" "$USER_WS" /workspace "$WS_BIND_FLAG" "$USER_WS" "$USER_WS" "$@"
 
   # Optional devbox nvm Node runtime (read-only)
   if [ -n "$NVM_NODE_DIR" ]; then

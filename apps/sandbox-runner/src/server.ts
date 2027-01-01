@@ -104,6 +104,9 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
   const bus = opts.redisUrl ? new RedisClusterBus(opts.redisUrl) : null
 
   let nodeStatus: ClusterNodeStatus = 'online'
+  let totalCompleted = 0
+  let totalExitedNonZero = 0
+  let totalInfraFailed = 0
   const active = new Map<string, ActiveExecution>()
   const recent: LiveSandboxExecRecord[] = []
   const queueWaitSamples: Array<{ ts: number; waitMs: number }> = []
@@ -234,6 +237,9 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
             totalQueued: qSnap.totalQueued,
             totalTimedOut: qSnap.totalTimedOut,
             totalRejectedFull: qSnap.totalRejectedFull,
+            totalCompleted,
+            totalExitedNonZero,
+            totalInfraFailed,
             queueWaitP95Ms: getQueueWaitP95Ms(),
             limits: qSnap.limits,
             uptimeSec: Math.round(process.uptime()),
@@ -258,6 +264,9 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
             queuedUsers: qSnap.queuedUsers,
             totalTimedOut: qSnap.totalTimedOut,
             totalRejectedFull: qSnap.totalRejectedFull,
+            totalCompleted,
+            totalExitedNonZero,
+            totalInfraFailed,
             queueWaitP95Ms: getQueueWaitP95Ms(),
             limits: qSnap.limits,
           })
@@ -448,10 +457,18 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
     let earlyBytes = head.length
     const MAX_EARLY_BYTES = 1024 * 1024
 
+    let killEscalationTimer: NodeJS.Timeout | null = null
+    const clearKillEscalation = () => {
+      if (killEscalationTimer) {
+        clearTimeout(killEscalationTimer)
+        killEscalationTimer = null
+      }
+    }
     const terminateChild = () => {
       if (spawnedChild && spawnedChild.exitCode === null && spawnedChild.signalCode === null && spawnedChild.pid) {
+        const pid = spawnedChild.pid
         try {
-          process.kill(-spawnedChild.pid, 'SIGTERM')
+          process.kill(-pid, 'SIGTERM')
         } catch {
           try {
             spawnedChild.kill('SIGTERM')
@@ -459,12 +476,35 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
             // already exited
           }
         }
+        // Escalate to SIGKILL after 3s if child traps/ignores SIGTERM so sandbox slots never leak (P1-5)
+        if (!killEscalationTimer) {
+          killEscalationTimer = setTimeout(() => {
+            killEscalationTimer = null
+            if (spawnedChild && spawnedChild.exitCode === null && spawnedChild.signalCode === null) {
+              try {
+                process.kill(-pid, 'SIGKILL')
+              } catch {
+                try {
+                  spawnedChild.kill('SIGKILL')
+                } catch {
+                  // already exited
+                }
+              }
+            }
+          }, 3_000)
+          killEscalationTimer.unref()
+        }
       }
     }
     const onSocketClosed = () => {
       if (clientClosed) return
       clientClosed = true
       abortCtrl.abort()
+      const liveEntry = active.get(execId)
+      if (liveEntry) {
+        liveEntry.killed = true
+        liveEntry.record.status = 'killed'
+      }
       terminateChild()
     }
     socket.once('end', onSocketClosed)
@@ -488,12 +528,16 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
         recordQueueWait(Date.now() - enqueuedAt)
       } catch (err) {
         recordQueueWait(Date.now() - enqueuedAt)
-        record.status = 'failed'
+        const isClientAbort = clientClosed || abortCtrl.signal.aborted
+        record.status = isClientAbort ? 'killed' : 'failed'
+        record.exitCode = isClientAbort ? 130 : 126
+        record.errorMessage = err instanceof Error ? err.message : String(err)
+        if (!isClientAbort) totalInfraFailed++
         record.updatedAt = new Date().toISOString()
         syncExecToRedis(record, 60)
         recordRecent(record)
-        safeWrite(socket, encodeFrame(FrameType.ERROR, err instanceof Error ? err.message : String(err)))
-        safeWrite(socket, encodeFrame(FrameType.EXIT, JSON.stringify({ code: 126, signal: null })))
+        safeWrite(socket, encodeFrame(FrameType.ERROR, record.errorMessage))
+        safeWrite(socket, encodeFrame(FrameType.EXIT, JSON.stringify({ code: record.exitCode, signal: null })))
         safeEnd(socket)
         return
       }
@@ -502,7 +546,8 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
         if (clientClosed || socket.destroyed || socket.readableEnded) {
           releaseSlot()
           releaseSlot = null
-          record.status = 'failed'
+          record.status = 'killed'
+          record.exitCode = 130
           record.updatedAt = new Date().toISOString()
           syncExecToRedis(record, 60)
           recordRecent(record)
@@ -515,7 +560,8 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
         if (clientClosed || socket.destroyed || socket.readableEnded) {
           releaseSlot()
           releaseSlot = null
-          record.status = 'failed'
+          record.status = 'killed'
+          record.exitCode = 130
           record.updatedAt = new Date().toISOString()
           syncExecToRedis(record, 60)
           recordRecent(record)
@@ -560,7 +606,7 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
             DSH_USERS_ROOT: usersRootCanon,
             DSH_SANDBOX_ALLOW_NETWORK: spec.allowNetwork ? 'true' : 'false',
             DSH_SANDBOX_MAX_MEMORY_MB:
-              process.env.DSH_SANDBOX_MAX_MEMORY_MB ?? (sandboxProfile === 'light' ? '256' : '1024'),
+              process.env.DSH_SANDBOX_MAX_MEMORY_MB ?? (sandboxProfile === 'light' ? '512' : '1024'),
             DSH_SANDBOX_MAX_CPU_SEC: process.env.DSH_SANDBOX_MAX_CPU_SEC ?? '120',
             DSH_SANDBOX_MAX_PROCS: process.env.DSH_SANDBOX_MAX_PROCS ?? '64',
             DSH_SANDBOX_MAX_FILE_BYTES: process.env.DSH_SANDBOX_MAX_FILE_BYTES ?? '268435456',
@@ -578,6 +624,8 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
         syncExecToRedis(record, 300)
 
         if (clientClosed || socket.destroyed) {
+          entry.killed = true
+          record.status = 'killed'
           terminateChild()
         }
 
@@ -632,38 +680,61 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
 
         const finish = (code: number | null, signal: NodeJS.Signals | null, errMsg?: string) => {
           clearInterval(keepAlive)
+          clearKillEscalation()
           if (!active.delete(execId)) return
           releaseSlot?.()
           releaseSlot = null
 
-          record.exitCode = entry.killed ? 137 : code
+          const wasCancelled = entry.killed || clientClosed
+          record.exitCode = wasCancelled ? (clientClosed ? 130 : 137) : code
           record.durationMs = Date.now() - new Date(record.startedAt).getTime()
           record.updatedAt = new Date().toISOString()
-          if (!entry.killed) {
-            record.status = errMsg || (code !== 0 && code !== null) ? 'failed' : 'completed'
+          if (wasCancelled) {
+            record.status = 'killed'
+          } else if (errMsg || code === 126 || code === 137 || signal === 'SIGKILL' || signal === 'SIGXCPU') {
+            // Genuine sandbox infra/resource failure: spawn error, wrapper refusal (126), OOM (SIGKILL/137), or CPU cap (SIGXCPU) (P1-5)
+            record.status = 'failed'
+            record.errorMessage =
+              errMsg ??
+              (signal
+                ? `sandbox terminated by ${signal} (OOM/CPU limit)`
+                : code === 137
+                  ? 'sandbox killed (exit 137 / OOM)'
+                  : 'bwrap sandbox setup failure (exit 126)')
+            totalInfraFailed++
+          } else if (code === 0 || (code === null && !signal)) {
+            record.status = 'completed'
+            totalCompleted++
+          } else {
+            // Sandbox executed cleanly; user command itself returned a non-zero exit code (e.g. exit 1 / 127)
+            record.status = 'exited_nonzero'
+            totalExitedNonZero++
           }
           syncExecToRedis(record, 60)
           recordRecent(record)
 
-          if (!entry.killed) {
+          if (!wasCancelled) {
             if (errMsg) safeWrite(socket, encodeFrame(FrameType.ERROR, errMsg))
             safeWrite(socket, encodeFrame(FrameType.EXIT, JSON.stringify({ code: code ?? 1, signal })))
             safeEnd(socket)
           }
         }
 
-        child.on('error', (err) => finish(127, null, err.message))
+        child.on('error', (err) => finish(126, null, err.message))
         child.on('close', (code, signal) => finish(code, signal))
       } catch (err) {
         active.delete(execId)
         releaseSlot?.()
         releaseSlot = null
         record.status = 'failed'
+        record.exitCode = 126
+        record.errorMessage = err instanceof Error ? err.message : String(err)
+        totalInfraFailed++
         record.updatedAt = new Date().toISOString()
         syncExecToRedis(record, 60)
         recordRecent(record)
         logWarn('sandbox-runner', `Sandbox launch failed for execId=${execId}`, err)
-        safeWrite(socket, encodeFrame(FrameType.ERROR, err instanceof Error ? err.message : String(err)))
+        safeWrite(socket, encodeFrame(FrameType.ERROR, record.errorMessage))
         safeWrite(socket, encodeFrame(FrameType.EXIT, JSON.stringify({ code: 126, signal: null })))
         safeEnd(socket)
       }
@@ -699,6 +770,9 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
           totalQueued: qSnap.totalQueued,
           totalTimedOut: qSnap.totalTimedOut,
           totalRejectedFull: qSnap.totalRejectedFull,
+          totalCompleted,
+          totalExitedNonZero,
+          totalInfraFailed,
           queueWaitP95Ms: getQueueWaitP95Ms(),
         },
       }

@@ -346,8 +346,12 @@ export class PgClusterRepository {
       sampledAt: string
       hostCpuPct: number
       hostCpuAvgPct: number
+      appHostCpuPct: number
+      sandboxHostCpuPct: number | null
       load1m: number
       memPct: number
+      appMemPct: number
+      sandboxMemPct: number | null
       nodeRssMb: number
       workerRssTotalMb: number
       workerRssMaxMb: number
@@ -404,8 +408,12 @@ export class PgClusterRepository {
          bucket_ts,
          ROUND(COALESCE(MAX(cpu_pct), 0)::numeric, 1)::float8 AS host_cpu_pct,
          ROUND(COALESCE(AVG(cpu_pct), 0)::numeric, 1)::float8 AS host_cpu_avg_pct,
+         ROUND(COALESCE(MAX(CASE WHEN node_role != 'sandbox' THEN cpu_pct ELSE NULL END), MAX(cpu_pct), 0)::numeric, 1)::float8 AS app_host_cpu_pct,
+         ROUND(MAX(CASE WHEN node_role = 'sandbox' THEN cpu_pct ELSE NULL END)::numeric, 1)::float8 AS sandbox_host_cpu_pct,
          ROUND(COALESCE(MAX(load_1m), 0)::numeric, 2)::float8 AS load_1m,
          ROUND(COALESCE(MAX(mem_pct), 0)::numeric, 1)::float8 AS mem_pct,
+         ROUND(COALESCE(MAX(CASE WHEN node_role != 'sandbox' THEN mem_pct ELSE NULL END), MAX(mem_pct), 0)::numeric, 1)::float8 AS app_mem_pct,
+         ROUND(MAX(CASE WHEN node_role = 'sandbox' THEN mem_pct ELSE NULL END)::numeric, 1)::float8 AS sandbox_mem_pct,
          ROUND(COALESCE(MAX(rss_mb), 0)::numeric, 1)::float8 AS node_rss_mb,
          ROUND(COALESCE(SUM(CASE WHEN node_role = 'worker' THEN rss_mb ELSE 0 END), 0)::numeric, 1)::float8 AS worker_rss_total_mb,
          ROUND(COALESCE(MAX(CASE WHEN node_role = 'worker' THEN rss_mb ELSE NULL END), MAX(rss_mb), 0)::numeric, 1)::float8 AS worker_rss_max_mb,
@@ -430,8 +438,12 @@ export class PgClusterRepository {
         sampledAt: new Date(r.bucket_ts as string | Date).toISOString(),
         hostCpuPct: Number(r.host_cpu_pct ?? 0),
         hostCpuAvgPct: Number(r.host_cpu_avg_pct ?? 0),
+        appHostCpuPct: Number(r.app_host_cpu_pct ?? r.host_cpu_pct ?? 0),
+        sandboxHostCpuPct: r.sandbox_host_cpu_pct != null ? Number(r.sandbox_host_cpu_pct) : null,
         load1m: Number(r.load_1m ?? 0),
         memPct: Number(r.mem_pct ?? 0),
+        appMemPct: Number(r.app_mem_pct ?? r.mem_pct ?? 0),
+        sandboxMemPct: r.sandbox_mem_pct != null ? Number(r.sandbox_mem_pct) : null,
         nodeRssMb: Number(r.node_rss_mb ?? 0),
         workerRssTotalMb: Number(r.worker_rss_total_mb ?? 0),
         workerRssMaxMb: Number(r.worker_rss_max_mb ?? 0),

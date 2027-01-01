@@ -465,9 +465,12 @@ export function renderControlPlaneHtml(admin: UserRecord): string {
           <div class="card-hd">
             <span class="card-title">活跃用户统计与实时列表 &amp; 连通性探针</span>
             <div class="row">
+              <input id="userSearchInput" placeholder="搜用户/节点…" style="width:110px;padding:2.5px 6px;font-size:10.5px" />
+              <select id="userWorkerSelect" style="padding:2.5px 5px;font-size:10.5px"><option value="">全部Worker</option></select>
               <div class="seg xs" id="userFilterSeg">
                 <button class="active" data-ufilter="all">全部</button>
-                <button data-ufilter="live">仅在线</button>
+                <button data-ufilter="running">对话中</button>
+                <button data-ufilter="live">在线WS</button>
               </div>
               <span class="card-meta mono" id="routeCountMeta">-</span>
             </div>
@@ -489,8 +492,15 @@ export function renderControlPlaneHtml(admin: UserRecord): string {
       <div class="bento-6-6">
         <div class="card">
           <div class="card-hd">
-            <span class="card-title">独立沙盒执行池（白名单 bwrap）&amp; 实时命令流</span>
-            <span class="card-meta mono" id="sbxExecMeta">-</span>
+            <span class="card-title">独立沙盒执行池（统一镜像 bwrap）&amp; 实时命令流</span>
+            <div class="row">
+              <div class="seg xs" id="sbxFilterSeg">
+                <button class="active" data-sfilter="all">全部</button>
+                <button data-sfilter="running">运行中</button>
+                <button data-sfilter="infra_err">仅故障</button>
+              </div>
+              <span class="card-meta mono" id="sbxExecMeta">-</span>
+            </div>
           </div>
           <div class="probe-strip" id="sbxNodeStrip"></div>
           <div class="scroll">
@@ -601,9 +611,13 @@ let activeTab = 'cockpit';
 let monRange = '1h';
 let monNodeId = '';
 let userFilter = 'all';
+let userSearch = '';
+let userWorkerFilter = '';
+let sbxFilter = 'all';
 let toastTimer = null;
 let lastMetricsHistory = null;
 let lastActiveUsers = [];
+let lastSbxExecs = [];
 
 function notify(msg, isErr = false) {
   const el = $('toast');
@@ -640,6 +654,14 @@ function userStatusBadge(u) {
   if (u.status === 'running' || u.activeTurns > 0) return '<span class="pill ok">对话中</span>';
   if (u.status === 'online' || u.wsCount > 0) return '<span class="pill info">在线WS</span>';
   return '<span class="pill">空闲绑定</span>';
+}
+function sbxStatusBadge(e) {
+  if (e.status === 'running') return '<span class="pill ok">RUN</span>';
+  if (e.status === 'queued') return '<span class="pill info">QUEUED</span>';
+  if (e.status === 'completed') return '<span class="pill ok">OK</span>';
+  if (e.status === 'exited_nonzero') return '<span class="pill" title="沙盒运行正常，命令自身返回非零退出码">EXIT ' + esc(e.exitCode ?? '≠0') + '</span>';
+  if (e.status === 'killed') return '<span class="pill warn">KILL</span>';
+  return '<span class="pill crit" title="' + esc(e.errorMessage || '沙盒基础设施或队列错误') + '">INFRA ERR</span>';
 }
 function cssVar(name, fallback) {
   const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -713,23 +735,32 @@ function renderAllCharts(payload) {
   if (!payload) return;
   const { history, llmThroughput, hostCpuCores, sbxSlotCap, scaleUpElP99Ms } = payload;
   const cores = Math.max(1, Number(hostCpuCores) || 8);
+  const hasDualSbx = !monNodeId && history.some((p) => p.sandboxHostCpuPct != null);
 
   // 1. Business Concurrency: Cordis instances, Active Sessions/Turns, Live WS
   $('svgBiz').innerHTML = renderSvgChart(history, [
     { label: 'Cordis 实例', color: '#7c3aed', get: (p) => p.cordisInstances ?? p.activeUsers ?? 0 },
-    { label: '活跃 Session', color: '#059669', get: (p) => p.activeSessions ?? p.activeAgents ?? 0 },
+    { label: '活跃 Turn', color: '#059669', get: (p) => p.activeSessions ?? p.activeAgents ?? 0 },
     { label: '在线 WS', color: '#2563eb', get: (p) => p.activeWs ?? 0 },
   ]);
 
-  // 2. CPU % & Normalized Load (Load 1m / cores * 100%) — zero confusing Load×25!
-  $('svgCpu').innerHTML = renderSvgChart(history, [
+  // 2. Dual-Host CPU % (AppVM vs SandboxVM) & Normalized Load
+  $('svgCpu').innerHTML = renderSvgChart(history, hasDualSbx ? [
+    { label: 'AppVM CPU %', color: '#2563eb', get: (p) => p.appHostCpuPct ?? p.hostCpuPct },
+    { label: 'SandboxVM CPU %', color: '#059669', get: (p) => p.sandboxHostCpuPct ?? 0 },
+    { label: '负载率(Load/核%)', color: '#d97706', get: (p) => Math.min(100, Math.round((Number(p.load1m || 0) / cores) * 1000) / 10) },
+  ] : [
     { label: '峰值 CPU %', color: '#2563eb', get: (p) => p.hostCpuPct },
     { label: '平均 CPU %', color: '#0891b2', get: (p) => p.hostCpuAvgPct ?? p.hostCpuPct },
     { label: '负载率(Load/核%)', color: '#d97706', get: (p) => Math.min(100, Math.round((Number(p.load1m || 0) / cores) * 1000) / 10) },
   ], 100, { value: 82, label: '争抢线 82%', color: '#dc2626' });
 
-  // 3. Memory Watermark % & Worker RSS (cluster total / peak — zero multi-node sawtooth!)
-  $('svgMem').innerHTML = renderSvgChart(history, [
+  // 3. Dual-Host RAM % (AppVM vs SandboxVM) & Worker RSS
+  $('svgMem').innerHTML = renderSvgChart(history, hasDualSbx ? [
+    { label: 'AppVM RAM %', color: '#059669', get: (p) => p.appMemPct ?? p.memPct },
+    { label: 'SandboxVM RAM %', color: '#0891b2', get: (p) => p.sandboxMemPct ?? 0 },
+    { label: 'Worker 总RSS(×100M)', color: '#7c3aed', get: (p) => Math.round(((p.workerRssTotalMb ?? p.nodeRssMb ?? 0) / 100) * 10) / 10 },
+  ] : [
     { label: '宿主机 RAM %', color: '#059669', get: (p) => p.memPct },
     { label: 'Worker 总RSS(×100M)', color: '#7c3aed', get: (p) => Math.round(((p.workerRssTotalMb ?? p.nodeRssMb ?? 0) / 100) * 10) / 10 },
     { label: '单节点峰值RSS(×100M)', color: '#2563eb', get: (p) => Math.round(((p.workerRssMaxMb ?? p.nodeRssMb ?? 0) / 100) * 10) / 10 },
@@ -762,22 +793,80 @@ function renderAllCharts(payload) {
 }
 
 function renderActiveUsersTable() {
-  const list = userFilter === 'live'
-    ? lastActiveUsers.filter((u) => u.activeTurns > 0 || u.wsCount > 0)
-    : lastActiveUsers;
-  $('routesTbody').innerHTML = list.length === 0
+  const q = userSearch.trim().toLowerCase();
+  const filtered = lastActiveUsers.filter((u) => {
+    if (userFilter === 'running' && !(u.activeTurns > 0 || u.status === 'running')) return false;
+    if (userFilter === 'live' && !(u.activeTurns > 0 || u.wsCount > 0)) return false;
+    if (userWorkerFilter && u.nodeId !== userWorkerFilter) return false;
+    if (q) {
+      const hay = ((u.username || '') + ' ' + (u.userId || '') + ' ' + (u.nodeId || '')).toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  const MAX_ROWS = 100;
+  const visible = filtered.slice(0, MAX_ROWS);
+  const tailNote = filtered.length > MAX_ROWS
+    ? '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:8px">已展示前 ' + MAX_ROWS + ' / ' + filtered.length + ' 名匹配用户（可通过上方搜索框或 Worker 筛选精准定位）</td></tr>'
+    : '';
+  $('routesTbody').innerHTML = visible.length === 0
     ? '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:14px">' +
-      (userFilter === 'live' ? '当前无实时在线 WS 或执行中用户（可切换「全部」查看粘性绑定）' : '暂无活跃或已绑定用户') +
+      (userFilter === 'running' ? '当前无正在执行 Turn 的用户' : userFilter === 'live' ? '当前无实时在线 WS 用户' : '无匹配用户') +
       '</td></tr>'
-    : list.map((u) => '<tr>' +
+    : visible.map((u) => '<tr>' +
         '<td><strong>'+esc(u.username||u.userId)+'</strong>'+(u.role==='admin'?' <span class="pill violet" style="font-size:9.5px;padding:0 5px">adm</span>':'')+'</td>' +
         '<td>'+userStatusBadge(u)+'</td>' +
         '<td><span class="pill ok mono">'+esc(u.nodeId)+'</span></td>' +
         '<td class="mono">'+u.wsCount+' / '+u.activeTurns+'</td>' +
         '<td class="mono" style="color:var(--muted)">'+fmtTime(u.lastSeenAt)+'</td>' +
-        '<td class="row"><button class="btn xs warn" onclick="routeAction(\\''+esc(u.userId)+'\\',\\'reroute\\')">切机</button><button class="btn xs danger" onclick="routeAction(\\''+esc(u.userId)+'\\',\\'kick\\')">踢人</button></td>' +
-      '</tr>').join('');
+        '<td class="row"><button class="btn xs warn" data-route-act="reroute" data-uid="'+esc(u.userId)+'">切机</button><button class="btn xs danger" data-route-act="kick" data-uid="'+esc(u.userId)+'">踢人</button></td>' +
+      '</tr>').join('') + tailNote;
 }
+
+function renderSandboxExecsTable() {
+  const list = lastSbxExecs.filter((e) => {
+    if (sbxFilter === 'running') return e.status === 'running' || e.status === 'queued';
+    if (sbxFilter === 'infra_err') return e.status === 'failed' || e.status === 'killed';
+    return true;
+  });
+  const MAX_SBX_ROWS = 120;
+  const shown = list.slice(0, MAX_SBX_ROWS);
+  $('sbxExecMeta').textContent = list.length > MAX_SBX_ROWS
+    ? ('展示前 ' + MAX_SBX_ROWS + ' / ' + list.length + ' 条（总计 ' + lastSbxExecs.length + '）')
+    : ('展示 ' + list.length + ' / ' + lastSbxExecs.length + ' 条');
+  const sbxTail = list.length > MAX_SBX_ROWS
+    ? '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:8px">已截断展示前 ' + MAX_SBX_ROWS + ' / ' + list.length + ' 条记录</td></tr>'
+    : '';
+  $('sbxExecsTbody').innerHTML = shown.length === 0
+    ? '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:14px">' +
+      (sbxFilter === 'infra_err' ? '当前无沙盒基础设施故障（业务命令 exit≠0 属正常执行，已归入中性状态）' : '当前无匹配沙盒命令') +
+      '</td></tr>'
+    : shown.map((e) => '<tr>' +
+        '<td class="mono">'+esc(e.execId.slice(0,12))+'</td>' +
+        '<td class="mono">'+esc(e.sandboxNodeId)+(e.sandboxProfile?' <span class="pill '+(e.sandboxProfile==='light'?'ok':'info')+'">'+esc(e.sandboxProfile[0].toUpperCase())+'</span>':'')+'</td>' +
+        '<td>'+esc(e.username || e.userId)+'</td>' +
+        '<td class="mono" style="max-width:170px;overflow:hidden;text-overflow:ellipsis" title="'+esc(e.command)+'">'+esc(e.command)+'</td>' +
+        '<td>'+sbxStatusBadge(e)+'</td>' +
+        '<td class="mono">'+(e.durationMs!=null?(e.durationMs+'ms'):'-')+'</td>' +
+        '<td>'+(e.status==='running'?'<button class="btn xs danger" data-sbx-kill="'+esc(e.execId)+'" data-sbx-node="'+esc(e.sandboxNodeId)+'">SIGKILL</button>':'<span style="color:var(--dim)">exit '+esc(e.exitCode??'-')+'</span>')+'</td>' +
+      '</tr>').join('') + sbxTail;
+}
+
+$('routesTbody').addEventListener('click', (ev) => {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-route-act]') : null;
+  if (!btn) return;
+  routeAction(btn.getAttribute('data-uid') || '', btn.getAttribute('data-route-act') || '');
+});
+$('sbxExecsTbody').addEventListener('click', (ev) => {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-sbx-kill]') : null;
+  if (!btn) return;
+  killSandbox(btn.getAttribute('data-sbx-kill') || '', btn.getAttribute('data-sbx-node') || '');
+});
+$('nodesTbody').addEventListener('click', (ev) => {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-node-act]') : null;
+  if (!btn) return;
+  nodeAction(btn.getAttribute('data-node-id') || '', btn.getAttribute('data-node-act') || '');
+});
 
 async function loadCockpit() {
   const qs = 'range=' + encodeURIComponent(monRange) + (monNodeId ? '&nodeId=' + encodeURIComponent(monNodeId) : '');
@@ -825,6 +914,16 @@ async function loadCockpit() {
   const sbxW95 = s.sandboxMaxWaitP95Ms || 0;
   const gwShed = s.totalGatewayLoadShed || 0;
   const gw429 = s.totalGatewayLoginLimited || 0;
+  const pools = sbx.pools || s.sandboxPools;
+  const sbxNormalTotal = pools ? ((pools.totalCompleted || 0) + (pools.totalExitedNonZero || 0)) : 0;
+  // Note: totalInfraFailed already includes queue timeouts (execQueue timeout increments both totalTimedOut and totalInfraFailed),
+  // whereas HTTP 429 queue-full rejections only increment totalRejectedFull (R2-P1-4).
+  const sbxInfraBad = pools
+    ? ((pools.totalInfraFailed || 0) + (pools.totalRejectedFull || 0))
+    : 0;
+  const sbxDoneTotal = sbxNormalTotal + sbxInfraBad;
+  const sbxInfraHealthPct = sbxDoneTotal > 0 ? Math.round((sbxNormalTotal / sbxDoneTotal) * 1000) / 10 : 100;
+  const sbxExit0Pct = sbxNormalTotal > 0 ? Math.round(((pools.totalCompleted || 0) / sbxNormalTotal) * 1000) / 10 : 100;
 
   $('kpiStrip').innerHTML = [
     {
@@ -833,8 +932,8 @@ async function loadCockpit() {
       sub: 'Drain ' + s.drainingNodes + ' · Offline ' + s.offlineNodes + (auto ? (' · 协调 ' + auto.regime) : ''),
     },
     {
-      lbl: 'Cordis 实例 & 活跃会话', tag: s.totalActiveWs + ' WS',
-      val: cordisCnt + ' Cordis · ' + s.totalActiveAgents + ' 会话',
+      lbl: 'Cordis 实例 & 活跃 Turn', tag: s.totalActiveWs + ' WS',
+      val: cordisCnt + ' Cordis · ' + s.totalActiveAgents + ' Turn',
       sub: avgCordisMb + ' · 粘性绑定 ' + s.stickyRoutes,
     },
     {
@@ -843,9 +942,9 @@ async function loadCockpit() {
       sub: '粘性绑定 ' + uSum.boundUsers + ' 人 · 今日新增 +' + t.newUsers + 'U / +' + t.newSessions + 'S',
     },
     {
-      lbl: '独立沙盒执行池', tag: 'W95 ' + sbxW95 + 'ms',
+      lbl: '独立沙盒执行池', tag: '健康 ' + sbxInfraHealthPct + '% · W95 ' + sbxW95 + 'ms',
       val: s.runningSandboxes + ' / ' + (sbxCap || '-') + ' 槽',
-      sub: '排队 ' + sbxQ + ' · 在线节点 ' + s.sandboxNodes + ' · 近期 ' + sbx.executions.length + ' 条',
+      sub: '排队 ' + sbxQ + ' · Infra错 ' + sbxInfraBad + ' · exit0 ' + sbxExit0Pct + '%',
     },
     {
       lbl: '核心连通 & 网关防护', tag: okNodes + '/' + conn.nodes.length + ' 节点 OK',
@@ -878,9 +977,13 @@ async function loadCockpit() {
   const llmArr = Array.isArray(metrics.llmThroughput) ? metrics.llmThroughput : [];
   const latestLlm = llmArr[llmArr.length - 1];
 
-  $('bizChartMeta').textContent = latest ? ('Cordis ' + (latest.cordisInstances ?? latest.activeUsers ?? 0) + ' · Sess ' + (latest.activeSessions ?? latest.activeAgents ?? 0) + ' · WS ' + latest.activeWs) : '-';
-  $('cpuChartMeta').textContent = latest ? ('峰值 ' + latest.hostCpuPct + '% · Load 1m: ' + latest.load1m + '/' + hostCores + '核 (' + bucketTag + ')') : bucketTag;
-  $('memChartMeta').textContent = latest ? ('RAM ' + latest.memPct + '% · Worker总 ' + (latest.workerRssTotalMb ?? latest.nodeRssMb) + 'MB / 峰 ' + (latest.workerRssMaxMb ?? latest.nodeRssMb) + 'MB') : '-';
+  $('bizChartMeta').textContent = latest ? ('Cordis ' + (latest.cordisInstances ?? latest.activeUsers ?? 0) + ' · Turn ' + (latest.activeSessions ?? latest.activeAgents ?? 0) + ' · WS ' + latest.activeWs) : '-';
+  $('cpuChartMeta').textContent = latest
+    ? ('App ' + (latest.appHostCpuPct ?? latest.hostCpuPct) + '%' + (latest.sandboxHostCpuPct != null ? (' · Sbx ' + latest.sandboxHostCpuPct + '%') : '') + ' · Load ' + latest.load1m + '/' + hostCores + '核')
+    : bucketTag;
+  $('memChartMeta').textContent = latest
+    ? ('App ' + (latest.appMemPct ?? latest.memPct) + '%' + (latest.sandboxMemPct != null ? (' · Sbx ' + latest.sandboxMemPct + '%') : '') + ' · W总 ' + (latest.workerRssTotalMb ?? latest.nodeRssMb) + 'M')
+    : '-';
   $('loopChartMeta').textContent = latest ? ('EL p99 ' + latest.eventLoopP99Ms + 'ms · Worker ' + (latest.workerCount ?? s.sharedWorkers) + '台') : '-';
   $('sbxChartMeta').textContent = latest ? ('Run ' + (latest.sandboxRunning ?? 0) + '/' + (sbxCap || '-') + ' · Q ' + (latest.sandboxQueued ?? 0) + ' · W95 ' + sbxW95 + 'ms') : '-';
   $('llmChartMeta').textContent = latestLlm
@@ -896,21 +999,35 @@ async function loadCockpit() {
   };
   renderAllCharts(lastChartPayload);
 
-  // Row 3 Left: Compact Cluster Node Fleet (tight layout so Drain button never clips!)
+  // Row 3 Left: Compact Cluster Node Fleet (true cgroup container RAM % + Worker skew indicator!)
+  const onlineWorkers = cluster.nodes.filter((n) => n.nodeRole === 'worker' && n.healthy && n.status === 'online');
+  const avgWorkerUsers = onlineWorkers.length > 0
+    ? onlineWorkers.reduce((acc, w) => acc + (Number(w.activeUsers) || 0), 0) / onlineWorkers.length
+    : 0;
   $('clusterNodeMeta').textContent = 'CP: ' + cluster.controlPlaneNodeId + ' · Redis ' + s.redisLatencyMs + 'ms';
   $('nodesTbody').innerHTML = cluster.nodes.map((n) => {
     const canDrain = n.nodeRole === 'worker' || n.nodeRole === 'sandbox';
     const actBtn = canDrain
       ? (n.status === 'draining'
-          ? '<button class="btn xs primary" onclick="nodeAction(\\''+esc(n.nodeId)+'\\',\\'resume\\')">恢复</button>'
-          : '<button class="btn xs warn" onclick="nodeAction(\\''+esc(n.nodeId)+'\\',\\'drain\\')">Drain</button>')
+          ? '<button class="btn xs primary" data-node-act="resume" data-node-id="'+esc(n.nodeId)+'">恢复</button>'
+          : '<button class="btn xs warn" data-node-act="drain" data-node-id="'+esc(n.nodeId)+'">Drain</button>')
       : '<span style="color:var(--dim)">-</span>';
     const hasContainerCpu = n.containerCpuPct != null && isFinite(Number(n.containerCpuPct));
     const cpuPct = Math.min(100, Math.max(0, Number(hasContainerCpu ? n.containerCpuPct : n.cpuPct) || 0));
     const hostCpu = Math.min(100, Math.max(0, Number(n.cpuPct) || 0));
     const coreTxt = n.containerCpuCores != null && isFinite(Number(n.containerCpuCores)) ? (' ' + Number(n.containerCpuCores).toFixed(2) + 'c') : '';
     const cpuTip = hasContainerCpu ? ('容器真实 CPU: ' + cpuPct + '%' + coreTxt + ' · 宿主机 CPU: ' + hostCpu + '%') : ('宿主机 CPU: ' + hostCpu + '%');
-    const memPct = Math.min(100, Math.max(0, Number(n.memPct) || 0));
+    const hostMemPct = Math.min(100, Math.max(0, Number(n.memPct) || 0));
+    const hasContainerMem = n.containerMemLimitMb != null && Number(n.containerMemLimitMb) > 0;
+    const hasCgroupUsed = n.containerMemUsedMb != null && isFinite(Number(n.containerMemUsedMb));
+    const memUsedDisplayMb = Math.round(hasCgroupUsed ? Number(n.containerMemUsedMb) : (Number(n.nodeRssMb) || 0));
+    const displayMemPct = hasContainerMem
+      ? Math.min(100, Math.round((memUsedDisplayMb / Number(n.containerMemLimitMb)) * 100))
+      : hostMemPct;
+    const memTip = hasContainerMem
+      ? ('容器真实内存(cgroup): ' + memUsedDisplayMb + 'M / 上限 ' + Math.round(Number(n.containerMemLimitMb)) + 'M (' + displayMemPct + '%) · 进程 RSS: ' + n.nodeRssMb + 'M · 宿主机 RAM: ' + hostMemPct + '%')
+      : ('宿主机 RAM: ' + hostMemPct + '% · 进程 RSS: ' + n.nodeRssMb + 'M');
+    const isSkewed = n.nodeRole === 'worker' && onlineWorkers.length >= 2 && avgWorkerUsers >= 4 && Number(n.activeUsers) > avgWorkerUsers * 1.5;
     const roleBadge = n.nodeRole === 'sandbox'
       ? '<span class="pill '+(n.sandboxProfile==='light'?'ok':'info')+'">'+esc(n.nodeRole)+':'+esc((n.sandboxProfile||'heavy').toUpperCase())+'</span>'
       : '<span class="pill info">'+esc(n.nodeRole)+'</span>';
@@ -919,9 +1036,9 @@ async function loadCockpit() {
       '<td>'+roleBadge+'</td>' +
       '<td>'+statusBadge(n.status, n.healthy)+'</td>' +
       '<td title="'+esc(cpuTip)+'"><div class="meter"><span class="mono">'+cpuPct+'%</span><div class="bar-bg"><div class="bar-fill '+barCls(cpuPct)+'" style="width:'+cpuPct+'%"></div></div>'+(coreTxt?'<span class="mono" style="color:var(--muted)">'+esc(coreTxt.trim())+'</span>':'')+'</div></td>' +
-      '<td><div class="meter"><span class="mono">'+memPct+'%</span><div class="bar-bg"><div class="bar-fill '+barCls(memPct)+'" style="width:'+memPct+'%"></div></div><span class="mono" style="color:var(--muted)">'+n.nodeRssMb+'M</span></div></td>' +
+      '<td title="'+esc(memTip)+'"><div class="meter"><span class="mono">'+displayMemPct+'%</span><div class="bar-bg"><div class="bar-fill '+barCls(displayMemPct)+'" style="width:'+displayMemPct+'%"></div></div><span class="mono" style="color:var(--muted)">'+memUsedDisplayMb+'M</span></div></td>' +
       '<td class="mono">'+n.eventLoopP99Ms+'ms</td>' +
-      '<td class="mono">'+n.activeUsers+'/'+n.activeWs+'/'+n.activeAgents+'/'+n.activeSandboxes+'</td>' +
+      '<td class="mono">'+(isSkewed?'<span class="c-warn" title="用户数超过平均 1.5 倍">⚠ </span>':'')+n.activeUsers+'/'+n.activeWs+'/'+n.activeAgents+'/'+n.activeSandboxes+'</td>' +
       '<td class="mono" style="color:var(--muted)">'+fmtTime(n.lastHeartbeat)+'</td>' +
       '<td>'+actBtn+'</td>' +
     '</tr>';
@@ -946,7 +1063,7 @@ async function loadCockpit() {
     $('vipSlotNote').innerHTML = '<span><strong>VIP 独享容器槽位 (Layer 2B)</strong>：'+esc(cluster.vipPoolSlot.reservedCapacity)+'</span><span class="mono">支持动态注册发现</span>';
   }
 
-  // Row 3 Right: Active Users Summary + Inline Connectivity Probes + Live Active Users List
+  // Row 3 Right: Active Users Summary + Inline Connectivity Probes + Live Active Users List (500-user ready)
   $('activeUserKpis').innerHTML = [
     { lbl: '对话执行中', val: uSum.runningTurnUsers + ' 人', sub: uSum.totalActiveTurns + ' 活跃 Turn', cls: uSum.runningTurnUsers > 0 ? 'live' : '' },
     { lbl: '在线 WS 用户', val: uSum.onlineWsUsers + ' 人', sub: uSum.totalActiveWs + ' 条连接', cls: uSum.onlineWsUsers > 0 ? 'info' : '' },
@@ -984,15 +1101,21 @@ async function loadCockpit() {
         status: 'idle',
         lastSeenAt: r.lastSeenAt,
       }));
+  const wSel = $('userWorkerSelect');
+  const prevW = wSel.value;
+  const workerIds = [...new Set(lastActiveUsers.map((u) => u.nodeId).filter(Boolean))].sort();
+  wSel.innerHTML = '<option value="">全部Worker</option>' + workerIds.map((id) => '<option value="'+esc(id)+'">'+esc(id)+'</option>').join('');
+  wSel.value = workerIds.includes(prevW) ? prevW : '';
+  userWorkerFilter = wSel.value;
   $('routeCountMeta').textContent = '在线 ' + uSum.onlineWsUsers + ' / 绑定 ' + lastActiveUsers.length;
   renderActiveUsersTable();
 
-  // Row 4 Left: Sandbox Pool Nodes Strip (Dual-Tier Light/Heavy + Fair Queue Telemetry) + Live Executions
-  const pools = sbx.pools || s.sandboxPools;
+  // Row 4 Left: Sandbox Pool Nodes Strip (Unified Base Image, Dual-Tier Quotas & Infra Health) + Live Executions
   const tierChips = pools
     ? [
-        '<span class="probe-chip '+(pools.light.onlineNodes>0?'ok':'warn')+'"><span class="pill ok">LIGHT池</span> <span class="mono">'+pools.light.onlineNodes+'节点 · Run '+pools.light.running+'/'+pools.light.capacity+' · Q '+pools.light.queued+'/'+pools.light.maxQueued+' · W95 '+pools.light.queueWaitP95Ms+'ms'+(pools.light.totalTimedOut||pools.light.totalRejectedFull?(' · T/O '+pools.light.totalTimedOut+' Full '+pools.light.totalRejectedFull):'')+'</span></span>',
-        '<span class="probe-chip '+(pools.heavy.onlineNodes>0?'ok':'fail')+'"><span class="pill info">HEAVY池</span> <span class="mono">'+pools.heavy.onlineNodes+'节点 · Run '+pools.heavy.running+'/'+pools.heavy.capacity+' · Q '+pools.heavy.queued+'/'+pools.heavy.maxQueued+' · W95 '+pools.heavy.queueWaitP95Ms+'ms'+(pools.heavy.totalTimedOut||pools.heavy.totalRejectedFull?(' · T/O '+pools.heavy.totalTimedOut+' Full '+pools.heavy.totalRejectedFull):'')+'</span></span>',
+        '<span class="probe-chip '+(pools.light.onlineNodes>0?'ok':'warn')+'"><span class="pill ok">LIGHT池</span> <span class="mono">'+pools.light.onlineNodes+'节点 · Run '+pools.light.running+'/'+pools.light.capacity+' · Q '+pools.light.queued+'/'+pools.light.maxQueued+' · W95 '+pools.light.queueWaitP95Ms+'ms · T/O '+(pools.light.totalTimedOut||0)+' · Full '+(pools.light.totalRejectedFull||0)+' · Err '+(pools.light.totalInfraFailed||0)+'</span></span>',
+        '<span class="probe-chip '+(pools.heavy.onlineNodes>0?'ok':'fail')+'"><span class="pill info">HEAVY池</span> <span class="mono">'+pools.heavy.onlineNodes+'节点 · Run '+pools.heavy.running+'/'+pools.heavy.capacity+' · Q '+pools.heavy.queued+'/'+pools.heavy.maxQueued+' · W95 '+pools.heavy.queueWaitP95Ms+'ms · T/O '+(pools.heavy.totalTimedOut||0)+' · Full '+(pools.heavy.totalRejectedFull||0)+' · Err '+(pools.heavy.totalInfraFailed||0)+'</span></span>',
+        '<span class="probe-chip '+(sbxInfraBad>0?'fail':'ok')+'"><span class="mono">沙盒健康 '+sbxInfraHealthPct+'% · OK '+(pools.totalCompleted||0)+' · Exit≠0 '+(pools.totalExitedNonZero||0)+' · Infra错 '+sbxInfraBad+'</span></span>',
       ]
     : [];
   $('sbxNodeStrip').innerHTML = sbx.nodes.length === 0
@@ -1010,18 +1133,8 @@ async function loadCockpit() {
           ' <span class="mono">Run '+n.activeSandboxes+'/'+esc(lim)+' · Q '+n.sandboxQueued+'/'+esc(maxQ)+esc(w95)+'</span>' +
         '</span>';
       })).join('');
-  $('sbxExecMeta').textContent = '活跃/近期 ' + sbx.executions.length + ' 条';
-  $('sbxExecsTbody').innerHTML = sbx.executions.length === 0
-    ? '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:14px">当前无活跃或近期沙盒命令</td></tr>'
-    : sbx.executions.map((e) => '<tr>' +
-        '<td class="mono">'+esc(e.execId.slice(0,12))+'</td>' +
-        '<td class="mono">'+esc(e.sandboxNodeId)+(e.sandboxProfile?' <span class="pill '+(e.sandboxProfile==='light'?'ok':'info')+'">'+esc(e.sandboxProfile[0].toUpperCase())+'</span>':'')+'</td>' +
-        '<td>'+esc(e.username || e.userId)+'</td>' +
-        '<td class="mono" style="max-width:170px;overflow:hidden;text-overflow:ellipsis" title="'+esc(e.command)+'">'+esc(e.command)+'</td>' +
-        '<td>'+(e.status==='running'?'<span class="pill ok">RUN</span>':e.status==='queued'?'<span class="pill info">QUEUED</span>':e.status==='killed'?'<span class="pill crit">KILL</span>':e.status==='failed'?'<span class="pill warn">FAIL</span>':'<span class="pill">'+esc(e.status.toUpperCase())+'</span>')+'</td>' +
-        '<td class="mono">'+(e.durationMs!=null?(e.durationMs+'ms'):'-')+'</td>' +
-        '<td>'+(e.status==='running'?'<button class="btn xs danger" onclick="killSandbox(\\''+esc(e.execId)+'\\',\\''+esc(e.sandboxNodeId)+'\\')">SIGKILL</button>':'<span style="color:var(--dim)">exit '+esc(e.exitCode??'-')+'</span>')+'</td>' +
-      '</tr>').join('');
+  lastSbxExecs = Array.isArray(sbx.executions) ? sbx.executions : [];
+  renderSandboxExecsTable();
 
   // Row 4 Right: 14-day Inventory + PG Table Breakdown
   $('invAttMeta').textContent = '附件: ' + inv.attachments.driver + ' (' + inv.attachments.totalCount + ' 项) · PG ' + t.pgDbSizeMb + 'MB';
@@ -1203,6 +1316,22 @@ document.querySelectorAll('[data-ufilter]').forEach((btn) => {
     btn.classList.add('active');
     userFilter = btn.dataset.ufilter;
     renderActiveUsersTable();
+  });
+});
+$('userSearchInput').addEventListener('input', (e) => {
+  userSearch = e.target.value || '';
+  renderActiveUsersTable();
+});
+$('userWorkerSelect').addEventListener('change', (e) => {
+  userWorkerFilter = e.target.value || '';
+  renderActiveUsersTable();
+});
+document.querySelectorAll('[data-sfilter]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('[data-sfilter]').forEach((b) => b.classList.remove('active'));
+    btn.classList.add('active');
+    sbxFilter = btn.dataset.sfilter;
+    renderSandboxExecsTable();
   });
 });
 

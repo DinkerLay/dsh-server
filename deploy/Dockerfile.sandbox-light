@@ -1,33 +1,58 @@
-# Dedicated Lightweight Shared Sandbox Image for VPC Compute Node (VM-2: dsh-sandbox-vm)
+# Dedicated Lightweight Tier Sandbox Image (INV-T3: Identical Unified Base Toolchain, Light Tier Quotas)
 #
-# Lean allowlist-bwrap runtime optimized for high-concurrency, low-latency tasks
-# (filesystem/git metadata, text/JSON/SQLite inspection, stdlib Python finance &
-# synthesis scripts, Node.js HTML structural checks) so heavy compilers / pytest /
-# scientific Python builds NEVER head-of-line block lightweight agent steps.
-#
-# Shares the exact same VPC NFSv4.2 `/var/lib/dsh-server/users/<uid>/workspace` mount
-# as `Dockerfile.sandbox-heavy`, so sequential light -> heavy tasks for the same user
-# operate seamlessly in the identical workspace directory with zero cross-user leakage.
+# Uses the EXACT SAME OS/Python/Node/C++ toolchain as `Dockerfile.sandbox-heavy` so a user's
+# sequential commands across `light` and `heavy` tiers ALWAYS see 100% identical system packages,
+# while `light` nodes enforce high-concurrency, low-latency slot & memory quotas to prevent
+# head-of-line blocking behind long compilers/pytest runs.
 FROM node:24-bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bc \
     bubblewrap \
     ca-certificates \
+    catch2 \
+    cmake \
     curl \
+    diffutils \
+    file \
+    g++ \
+    gcc \
+    gdb \
     git \
     jq \
+    libc6-dev \
+    make \
+    patch \
+    procps \
     python-is-python3 \
     python3 \
+    python3-bs4 \
+    python3-cryptography \
+    python3-matplotlib \
+    python3-numpy \
+    python3-pandas \
+    python3-pil \
+    python3-pip \
+    python3-pytest \
+    python3-requests \
+    python3-scipy \
+    python3-seaborn \
+    python3-sklearn \
+    python3-tz \
+    python3-venv \
     python3-yaml \
     ripgrep \
     sqlite3 \
+    tree \
     unzip \
     util-linux \
     zip \
-  && rm -rf /var/lib/apt/lists/*
+  && rm -rf /var/lib/apt/lists/* \
+  && pip3 install --break-system-packages --no-cache-dir faker \
+  && mkdir -p /usr/local/lib \
+  && printf '#define CATCH_CONFIG_MAIN\n#include <catch2/catch.hpp>\n' | g++ -std=c++17 -O2 -x c++ -c - -o /usr/local/lib/catch2_main.o
 
-RUN npm install -g pnpm@12.21.0
+RUN npm install -g pnpm@12.21.0 typescript esbuild vite
 
 WORKDIR /app
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
@@ -46,10 +71,11 @@ ENV NODE_ENV=production \
     DSH_SANDBOX_MAX_CONCURRENT_PER_USER=10 \
     DSH_SANDBOX_MAX_QUEUED=128 \
     DSH_SANDBOX_QUEUE_TIMEOUT_MS=60000 \
-    DSH_SANDBOX_MAX_MEMORY_MB=256 \
+    DSH_SANDBOX_MAX_MEMORY_MB=512 \
     DSH_SANDBOX_MAX_CPU_SEC=30 \
     DSH_SANDBOX_MAX_PROCS=32 \
     DSH_SANDBOX_NODE_MAX_OLD_SPACE_MB=256 \
+    MPLBACKEND=Agg \
     NODE_OPTIONS="--max-old-space-size=384"
 
 VOLUME ["/var/lib/dsh-server"]

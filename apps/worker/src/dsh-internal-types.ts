@@ -115,7 +115,7 @@ export function getTypertGatewayService(ctx: Context): CordisTypertGatewayServic
 export function subscribeCordisEvent(
   ctx: Context,
   event: string,
-  cb: (info: unknown) => void,
+  cb: (...args: unknown[]) => void,
 ): (() => void) | undefined {
   const on = (ctx as { on?: (ev: string, handler: (...args: unknown[]) => unknown) => () => void }).on
   if (typeof on !== 'function') return undefined

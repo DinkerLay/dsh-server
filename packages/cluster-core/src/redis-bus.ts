@@ -20,6 +20,8 @@ export interface LiveNodeHeartbeat {
   memTotalMb: number
   memUsedMb: number
   memPct: number
+  containerMemLimitMb?: number
+  containerMemUsedMb?: number
   nodeRssMb: number
   eventLoopP99Ms: number
   activeUsers: number
@@ -55,11 +57,12 @@ export interface LiveSandboxExecRecord {
   mode: 'read-only' | 'workspace-write'
   command: string
   pid?: number
-  status: 'queued' | 'running' | 'completed' | 'killed' | 'failed'
+  status: 'queued' | 'running' | 'completed' | 'exited_nonzero' | 'killed' | 'failed'
   startedAt: string
   updatedAt: string
   durationMs?: number
   exitCode?: number | null
+  errorMessage?: string
 }
 
 export interface PickSandboxCandidatesOptions {
@@ -81,6 +84,9 @@ export interface SandboxPoolTierSummary {
   totalQueued: number
   totalTimedOut: number
   totalRejectedFull: number
+  totalCompleted: number
+  totalExitedNonZero: number
+  totalInfraFailed: number
 }
 
 export interface SandboxPoolsSummary {
@@ -91,6 +97,11 @@ export interface SandboxPoolsSummary {
   totalCapacity: number
   totalQueued: number
   totalMaxQueued: number
+  totalTimedOut: number
+  totalRejectedFull: number
+  totalCompleted: number
+  totalExitedNonZero: number
+  totalInfraFailed: number
 }
 
 export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): SandboxPoolsSummary {
@@ -106,6 +117,9 @@ export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): Sand
     totalQueued: 0,
     totalTimedOut: 0,
     totalRejectedFull: 0,
+    totalCompleted: 0,
+    totalExitedNonZero: 0,
+    totalInfraFailed: 0,
   })
   const light = emptyTier('light')
   const heavy = emptyTier('heavy')
@@ -124,6 +138,9 @@ export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): Sand
           totalQueued?: unknown
           totalTimedOut?: unknown
           totalRejectedFull?: unknown
+          totalCompleted?: unknown
+          totalExitedNonZero?: unknown
+          totalInfraFailed?: unknown
         }
       | undefined
     const rawCap =
@@ -148,6 +165,14 @@ export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): Sand
     const timedOut = typeof meta?.totalTimedOut === 'number' && Number.isFinite(meta.totalTimedOut) ? meta.totalTimedOut : 0
     const rejFull =
       typeof meta?.totalRejectedFull === 'number' && Number.isFinite(meta.totalRejectedFull) ? meta.totalRejectedFull : 0
+    const completed =
+      typeof meta?.totalCompleted === 'number' && Number.isFinite(meta.totalCompleted) ? meta.totalCompleted : 0
+    const exitedNonZero =
+      typeof meta?.totalExitedNonZero === 'number' && Number.isFinite(meta.totalExitedNonZero)
+        ? meta.totalExitedNonZero
+        : 0
+    const infraFailed =
+      typeof meta?.totalInfraFailed === 'number' && Number.isFinite(meta.totalInfraFailed) ? meta.totalInfraFailed : 0
 
     bucket.onlineNodes += 1
     bucket.running += Math.max(0, Number(n.activeSandboxes) || 0)
@@ -159,6 +184,9 @@ export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): Sand
     bucket.totalQueued += queuedTotal
     bucket.totalTimedOut += timedOut
     bucket.totalRejectedFull += rejFull
+    bucket.totalCompleted += completed
+    bucket.totalExitedNonZero += exitedNonZero
+    bucket.totalInfraFailed += infraFailed
   }
 
   return {
@@ -169,6 +197,11 @@ export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): Sand
     totalCapacity: light.capacity + heavy.capacity,
     totalQueued: light.queued + heavy.queued,
     totalMaxQueued: light.maxQueued + heavy.maxQueued,
+    totalTimedOut: light.totalTimedOut + heavy.totalTimedOut,
+    totalRejectedFull: light.totalRejectedFull + heavy.totalRejectedFull,
+    totalCompleted: light.totalCompleted + heavy.totalCompleted,
+    totalExitedNonZero: light.totalExitedNonZero + heavy.totalExitedNonZero,
+    totalInfraFailed: light.totalInfraFailed + heavy.totalInfraFailed,
   }
 }
 
@@ -445,11 +478,14 @@ export class RedisClusterBus {
    */
   private rrCounter = 0
   private readonly recentAssignments = new Map<string, number[]>()
+  private boundCountsCache: { counts: Map<string, number>; cachedAt: number } | null = null
+  private boundCountsInflight: Promise<Map<string, number>> | null = null
+  private readonly boundCountsTtlMs = 2_000
 
-  private countRecentAssignments(nodeId: string, now: number): number {
+  private countRecentAssignments(nodeId: string, now: number, windowMs = 6_000): number {
     const list = this.recentAssignments.get(nodeId)
     if (!list || list.length === 0) return 0
-    const cutoff = now - 6_000
+    const cutoff = now - windowMs
     const fresh = list.filter((ts) => ts >= cutoff)
     if (fresh.length === 0) this.recentAssignments.delete(nodeId)
     else this.recentAssignments.set(nodeId, fresh)
@@ -461,12 +497,52 @@ export class RedisClusterBus {
     const list = this.recentAssignments.get(nodeId) ?? []
     list.push(now)
     this.recentAssignments.set(nodeId, list)
+    if (this.boundCountsCache) {
+      this.boundCountsCache.counts.set(nodeId, (this.boundCountsCache.counts.get(nodeId) ?? 0) + 1)
+    }
+  }
+
+  private rollbackAssignment(nodeId: string): void {
+    const list = this.recentAssignments.get(nodeId)
+    if (list && list.length > 0) {
+      list.pop()
+      if (list.length === 0) this.recentAssignments.delete(nodeId)
+    }
+    if (this.boundCountsCache) {
+      const cur = this.boundCountsCache.counts.get(nodeId) ?? 0
+      if (cur <= 1) this.boundCountsCache.counts.delete(nodeId)
+      else this.boundCountsCache.counts.set(nodeId, cur - 1)
+    }
+  }
+
+  private async getBoundUserCountsByWorker(): Promise<Map<string, number>> {
+    const now = Date.now()
+    if (this.boundCountsCache && now - this.boundCountsCache.cachedAt < this.boundCountsTtlMs) {
+      return this.boundCountsCache.counts
+    }
+    if (!this.boundCountsInflight) {
+      this.boundCountsInflight = this.listAllUserRoutes()
+        .then((routes) => {
+          const counts = new Map<string, number>()
+          for (const r of routes) {
+            counts.set(r.nodeId, (counts.get(r.nodeId) ?? 0) + 1)
+          }
+          this.boundCountsCache = { counts, cachedAt: Date.now() }
+          return counts
+        })
+        .catch(() => this.boundCountsCache?.counts ?? new Map<string, number>())
+        .finally(() => {
+          this.boundCountsInflight = null
+        })
+    }
+    return this.boundCountsInflight
   }
 
   pickLeastLoadedNode(
     nodes: readonly LiveNodeHeartbeat[],
     excludeNodeId?: string,
     tieBreakKey?: string,
+    boundUsersByNode?: ReadonlyMap<string, number>,
   ): LiveNodeHeartbeat | null {
     const candidates = nodes
       .filter((n) => n.status === 'online' && n.tier === 'shared' && (!excludeNodeId || n.nodeId !== excludeNodeId))
@@ -486,7 +562,7 @@ export class RedisClusterBus {
               ? meta.maxConcurrentGlobal
               : 0
         const maxSlots = rawCap >= 1 ? rawCap : Math.max(1, n.activeSandboxes + 4)
-        const recent = this.countRecentAssignments(n.nodeId, now)
+        const recent = this.countRecentAssignments(n.nodeId, now, 6_000)
         const effectiveRunning = n.activeSandboxes + recent
         const utilPct = Math.round((effectiveRunning / maxSlots) * 100)
         return (
@@ -496,13 +572,27 @@ export class RedisClusterBus {
           Math.floor(n.cpuPct / 15) * 5
         )
       }
+      // Worker selection (INV-T2): when Redis bound-user counts are available, `recordAssignment()`
+      // already updates `boundCountsCache` synchronously — so use `max(activeUsers, boundUsers)`
+      // without double-counting a 30s `recent` window on top of 5s heartbeats during scale-out (P1-4).
+      // Ignore minor healthy EL jitter (<=80ms) to eliminate 2:1 herd skew, while applying a steep
+      // protective cliff when a worker is genuinely degraded (elP99 >= 150ms or CPU >= 90%).
+      const boundUsers = boundUsersByNode?.get(n.nodeId) ?? 0
+      const effectiveUsers = boundUsersByNode
+        ? Math.max(n.activeUsers, boundUsers)
+        : n.activeUsers + this.countRecentAssignments(n.nodeId, now, 6_000)
       const elPenalty =
-        n.eventLoopP99Ms > 40 ? Math.floor((n.eventLoopP99Ms - 40) / 10) * 12 : 0
+        n.eventLoopP99Ms >= 150
+          ? 400 + Math.min(400, Math.floor((n.eventLoopP99Ms - 150) * 2))
+          : n.eventLoopP99Ms > 80
+            ? Math.floor((n.eventLoopP99Ms - 80) / 10) * 10
+            : 0
+      const cpuPenalty = (n.cpuPct >= 90 ? 300 : 0) + Math.floor(n.cpuPct / 20) * 3
       return (
-        (n.activeUsers + this.countRecentAssignments(n.nodeId, now)) * 12 +
-        n.activeAgents * 25 +
+        effectiveUsers * 20 +
+        n.activeAgents * 12 +
         elPenalty +
-        Math.floor(n.cpuPct / 15) * 5
+        cpuPenalty
       )
     }
 
@@ -511,7 +601,8 @@ export class RedisClusterBus {
       const s = scoreOf(c)
       if (s < minScore) minScore = s
     }
-    const tied = candidates.filter((c) => scoreOf(c) - minScore <= 5)
+    const tieBand = candidates[0]?.nodeRole === 'sandbox' ? 5 : 2
+    const tied = candidates.filter((c) => scoreOf(c) - minScore <= tieBand)
     if (tied.length === 1) return tied[0] ?? null
 
     if (tieBreakKey) {
@@ -611,7 +702,8 @@ export class RedisClusterBus {
       this.stickyRouteCache.delete(userId)
     }
 
-    const chosen = this.pickLeastLoadedNode(workers, opts?.excludeNodeId, userId)
+    const boundUsersByNode = await this.getBoundUserCountsByWorker()
+    const chosen = this.pickLeastLoadedNode(workers, opts?.excludeNodeId, userId, boundUsersByNode)
     if (!chosen) return null
     this.recordAssignment(chosen.nodeId)
 
@@ -626,16 +718,30 @@ export class RedisClusterBus {
       lastSeenAt: now,
     }
 
-    const res = (await this.redis.eval(
-      CAS_ROUTE_LUA,
-      2,
-      `${ROUTE_KEY_PREFIX}${userId}`,
-      ROUTE_INDEX_KEY,
-      userId,
-      expectedOldNode,
-      JSON.stringify(desired),
-      String(ttlSec),
-    )) as [number, string]
+    let res: [number, string]
+    try {
+      res = (await this.redis.eval(
+        CAS_ROUTE_LUA,
+        2,
+        `${ROUTE_KEY_PREFIX}${userId}`,
+        ROUTE_INDEX_KEY,
+        userId,
+        expectedOldNode,
+        JSON.stringify(desired),
+        String(ttlSec),
+      )) as [number, string]
+    } catch (err) {
+      this.rollbackAssignment(chosen.nodeId)
+      throw err
+    }
+
+    if (Number(res[0]) !== 1) {
+      this.rollbackAssignment(chosen.nodeId)
+    } else if (expectedOldNode && expectedOldNode !== chosen.nodeId && this.boundCountsCache) {
+      const prev = this.boundCountsCache.counts.get(expectedOldNode) ?? 0
+      if (prev <= 1) this.boundCountsCache.counts.delete(expectedOldNode)
+      else this.boundCountsCache.counts.set(expectedOldNode, prev - 1)
+    }
 
     try {
       const winning = JSON.parse(res[1]) as StickyUserRoute
@@ -654,6 +760,7 @@ export class RedisClusterBus {
 
   async deleteUserRoute(userId: string): Promise<void> {
     this.invalidateStickyRouteCache(userId)
+    this.boundCountsCache = null
     const pipe = this.redis.pipeline()
     pipe.del(`${ROUTE_KEY_PREFIX}${userId}`)
     pipe.srem(ROUTE_INDEX_KEY, userId)

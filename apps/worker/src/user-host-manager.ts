@@ -29,7 +29,7 @@ import {
 import { PROFILE_TEMPLATES } from '@deepseek-ai/dsh-official-bundles'
 import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol'
 import type pg from 'pg'
-import { logWarn, type RedisClusterBus } from '@dsh-server/cluster-core'
+import { detectContainerMemoryLimitMb, logWarn, type RedisClusterBus } from '@dsh-server/cluster-core'
 import { QuotaConcurrencyManager } from '@dsh-server/quota'
 import {
   DshServerStore,
@@ -546,6 +546,8 @@ export class UserHostManager {
   private readonly bootWaiters: Array<() => void> = []
   private reaperTimer: NodeJS.Timeout | null = null
   private leaseTimer: NodeJS.Timeout | null = null
+  private containerMemLimitMb: number | undefined
+  private containerMemLimitProbed = false
   private draining = false
   private drainInFlight: Promise<void> | null = null
 
@@ -558,9 +560,11 @@ export class UserHostManager {
     const autoBoots = Math.max(1, Math.min(4, Math.floor(os.cpus().length / 2)))
     const rawBoots = Number(process.env.DSH_MAX_CONCURRENT_BOOTS ?? autoBoots)
     this.maxConcurrentBoots = Number.isFinite(rawBoots) && rawBoots >= 1 ? Math.min(8, Math.floor(rawBoots)) : autoBoots
+    // Check idle hosts at most every 30s (faster when idleTtlMs is short) so rotating-user memory stays bounded.
+    const reaperIntervalMs = Math.min(30_000, Math.max(5_000, Math.floor(this.idleTtlMs / 2)))
     this.reaperTimer = setInterval(() => {
       void this.reapIdleHosts().catch((err) => logWarn('user-host-manager', 'reapIdleHosts failed', err))
-    }, 60_000)
+    }, reaperIntervalMs)
     this.reaperTimer.unref()
     this.leaseTimer = setInterval(() => {
       void this.renewAllHostLeases().catch((err) =>
@@ -680,11 +684,29 @@ export class UserHostManager {
     }
   }
 
+  private readonly evicting = new Map<string, Promise<void>>()
+  private readonly acquireWaiters = new Map<string, number>()
+  private reapInFlight: Promise<number> | null = null
+
   getIfLoaded(userId: string): UserHostInstance | undefined {
     return this.hosts.get(userId)
   }
 
   async acquire(user: UserRecord, quota: UserQuota): Promise<UserHostInstance> {
+    // Wait for any in-flight eviction of this user to finish flushing PG owner_fence before booting (P1-3 / R2-P1-2).
+    // Increment acquireWaiters so idle eviction preserves the Redis route when traffic arrives mid-dispose.
+    if (this.evicting.has(user.id)) {
+      this.acquireWaiters.set(user.id, (this.acquireWaiters.get(user.id) ?? 0) + 1)
+      try {
+        while (this.evicting.has(user.id)) {
+          await this.evicting.get(user.id)
+        }
+      } finally {
+        const rem = (this.acquireWaiters.get(user.id) ?? 1) - 1
+        if (rem <= 0) this.acquireWaiters.delete(user.id)
+        else this.acquireWaiters.set(user.id, rem)
+      }
+    }
     const existing = this.hosts.get(user.id)
     if (existing) {
       if (existing.role !== user.role) {
@@ -756,9 +778,10 @@ export class UserHostManager {
     let webServer!: ScopedWebServer
     let persistence!: TenantPgSessionPersistenceService
     let getUserPeer: () => PeerScope | null = () => null
+    let getActiveTurnCount: () => number = () => 0
+    let releaseAllActiveTurns: () => void = () => {}
     let liveQuota: UserQuota = quota
     let bridgeUpdateQuota: (nextQuota: UserQuota) => void = () => {}
-    let activeTurns = 0
     let lastActivityAt = Date.now()
 
     const patches = [
@@ -826,7 +849,7 @@ export class UserHostManager {
         sandboxPoolUrl: this.opts.sandboxPoolUrl,
       })
 
-      // 6. Per-User FS jail, Peer binding, BYOK LLM & active-turn counter
+      // 6. Per-User FS jail, Peer binding, BYOK LLM & authoritative active-turn tracking (INV-T1)
       const bridge = mountTenantBridge(hostCtx, {
         store: this.opts.store,
         quotaManager: this.opts.quotaManager,
@@ -835,15 +858,18 @@ export class UserHostManager {
         usersRoot: this.opts.usersRoot,
         workspaceRoot,
         onTurnStart: () => {
-          activeTurns++
           lastActivityAt = Date.now()
         },
         onTurnEnd: () => {
-          activeTurns = Math.max(0, activeTurns - 1)
+          lastActivityAt = Date.now()
+        },
+        onTurnActivity: () => {
           lastActivityAt = Date.now()
         },
       })
       getUserPeer = bridge.getUserPeer
+      getActiveTurnCount = bridge.getActiveTurnCount
+      releaseAllActiveTurns = bridge.releaseAllActiveTurns
       bridgeUpdateQuota = bridge.updateQuota
     })
 
@@ -877,6 +903,7 @@ export class UserHostManager {
         'user-host-manager',
         `UserHost for user=${user.id} booted incomplete (missing: ${missingCore.join(', ')}); disposing instead of caching`,
       )
+      releaseAllActiveTurns()
       await webServer.closeAllUpgradedSockets().catch(() => {})
       await persistence.flushAndReleaseAll().catch(() => {})
       await Promise.race([
@@ -910,7 +937,7 @@ export class UserHostManager {
         lastActivityAt = v
       },
       get activeTurns() {
-        return activeTurns
+        return getActiveTurnCount()
       },
       get inFlightHttpRequests() {
         return inFlightHttpRequests
@@ -929,6 +956,11 @@ export class UserHostManager {
       getWsCount: () => webServer.activeUpgradeSocketCount,
       dispose: async () => {
         this.hosts.delete(user.id)
+        try {
+          releaseAllActiveTurns()
+        } catch (err) {
+          logWarn('user-host-manager', `releaseAllActiveTurns failed for user=${user.id}`, err)
+        }
         try {
           await webServer.closeAllUpgradedSockets()
         } catch (err) {
@@ -962,6 +994,11 @@ export class UserHostManager {
     requireZeroWs = false,
     minIdleMs = 0,
   ): Promise<boolean> {
+    const existingEvict = this.evicting.get(userId)
+    if (existingEvict) {
+      await existingEvict
+      return false
+    }
     const inst = this.hosts.get(userId)
     if (onlyIfIdle) {
       if (
@@ -974,22 +1011,57 @@ export class UserHostManager {
         return false
       }
     }
-    // Synchronously detach from live map BEFORE any await so no concurrent turn can attach
-    // and so `inst.dispose()` flushes/releases PG owner_fence BEFORE deleting the Redis route (fixes P0-4 TOCTOU).
+    // Synchronously detach from live map AND register in `evicting` BEFORE any await so concurrent
+    // `acquire(userId)` waits for PG owner_fence flush/release + Redis route delete (fixes P0-4 & P1-3).
     if (inst) {
       this.hosts.delete(userId)
       this.opts.quotaManager.invalidateDailyUsage(userId)
-      await inst.dispose()
     }
-    if (clearRedisRoute && this.opts.bus) {
-      await this.opts.bus
-        .deleteUserRoute(userId)
-        .catch((err) => logWarn('user-host-manager', `deleteUserRoute failed during evict user=${userId}`, err))
+    let resolveBarrier!: () => void
+    const barrier = new Promise<void>((r) => {
+      resolveBarrier = r
+    })
+    this.evicting.set(userId, barrier)
+    try {
+      if (inst) {
+        await inst.dispose()
+      }
+      const hasIncomingWaiter = onlyIfIdle && !this.draining && (this.acquireWaiters.get(userId) ?? 0) > 0
+      if (clearRedisRoute && this.opts.bus && !this.hosts.has(userId) && !this.booting.has(userId) && !hasIncomingWaiter) {
+        await this.opts.bus
+          .deleteUserRoute(userId)
+          .catch((err) => logWarn('user-host-manager', `deleteUserRoute failed during evict user=${userId}`, err))
+      }
+      return Boolean(inst)
+    } finally {
+      this.evicting.delete(userId)
+      resolveBarrier()
     }
-    return Boolean(inst)
   }
 
   async reapIdleHosts(): Promise<number> {
+    if (this.reapInFlight) return this.reapInFlight
+    this.reapInFlight = this.reapIdleHostsInner().finally(() => {
+      this.reapInFlight = null
+    })
+    return this.reapInFlight
+  }
+
+  private async reapIdleHostsInner(): Promise<number> {
+    if (!this.containerMemLimitProbed) {
+      this.containerMemLimitProbed = true
+      this.containerMemLimitMb = await detectContainerMemoryLimitMb().catch(() => undefined)
+    }
+    const rssMb = process.memoryUsage().rss / (1024 * 1024)
+    const underMemoryPressure =
+      typeof this.containerMemLimitMb === 'number' &&
+      this.containerMemLimitMb > 0 &&
+      rssMb >= this.containerMemLimitMb * 0.7
+    // Under container RAM pressure (>=70% of cgroup memory.max), tighten idle eviction strictly
+    // for completely offline hosts (0 WS, 0 active turns, 0 in-flight HTTP) to 30s so rotating-user
+    // clusters reclaim memory promptly without ever disturbing active sessions.
+    const effectiveIdleTtlMs = underMemoryPressure ? Math.min(this.idleTtlMs, 30_000) : this.idleTtlMs
+
     const now = Date.now()
     let evicted = 0
     for (const [uid, inst] of [...this.hosts.entries()]) {
@@ -997,11 +1069,16 @@ export class UserHostManager {
         inst.getWsCount() === 0 &&
         inst.activeTurns === 0 &&
         (inst.inFlightHttpRequests ?? 0) === 0 &&
-        now - inst.lastActivityAt >= this.idleTtlMs
+        now - inst.lastActivityAt >= effectiveIdleTtlMs
       ) {
-        const ok = await this.evict(uid, true, true, true, this.idleTtlMs)
+        const ok = await this.evict(uid, true, true, true, effectiveIdleTtlMs)
         if (ok) evicted++
       }
+    }
+    if (evicted > 0 && underMemoryPressure) {
+      console.log(
+        `[user-host-manager] ${this.opts.nodeId} memory-pressure reap evicted=${evicted} idle host(s) (rss=${Math.round(rssMb)}MB / limit=${Math.round(this.containerMemLimitMb ?? 0)}MB, remaining=${this.hosts.size})`,
+      )
     }
     return evicted
   }
