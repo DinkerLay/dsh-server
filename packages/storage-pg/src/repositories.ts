@@ -165,9 +165,44 @@ class TimedLruCache<T> {
     this.map.delete(key)
   }
 
+  deleteByPrefix(prefix: string): void {
+    for (const key of [...this.map.keys()]) {
+      if (key.startsWith(prefix)) this.map.delete(key)
+    }
+  }
+
+  deleteWhere(predicate: (value: T, key: string) => boolean): void {
+    for (const [key, entry] of [...this.map.entries()]) {
+      if (predicate(entry.value, key)) this.map.delete(key)
+    }
+  }
+
   clear(): void {
     this.map.clear()
   }
+}
+
+interface PendingUsageEntry {
+  userId: string
+  sessionId: string | null
+  action: string
+  model: string
+  promptTokens: number
+  completionTokens: number
+  latencyMs: number
+  resolve: () => void
+  reject: (err: unknown) => void
+}
+
+const MAX_PENDING_USAGE_ROWS = 10_000
+const USAGE_BATCH_MAX_SIZE = 100
+const KEY_LAST_USED_THROTTLE_MS = 60_000
+const KEY_LAST_USED_FLUSH_DELAY_MS = 5_000
+
+function resolveUsageBatchMs(): number {
+  const raw = Number(process.env.DSH_USAGE_BATCH_MS ?? 250)
+  if (!Number.isFinite(raw)) return 250
+  return Math.max(0, Math.min(5_000, Math.floor(raw)))
 }
 
 function mapUserRow(row: Record<string, unknown>): UserRecord {
@@ -212,18 +247,218 @@ export function sanitizeUsername(raw: string): string {
   return trimmed
 }
 
+function clampPgInt4(val: unknown): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return 0
+  const n = Math.trunc(val)
+  if (n < 0) return 0
+  if (n > 2_147_483_647) return 2_147_483_647
+  return n
+}
+
+function isPgBatchRowError(err: unknown): boolean {
+  const code = (err as { code?: unknown })?.code
+  return typeof code === 'string' && (code.startsWith('22') || code.startsWith('23'))
+}
+
+function bumpGenMap(map: Map<string, number>, key: string): void {
+  map.set(key, (map.get(key) ?? 0) + 1)
+  if (map.size > 4096) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
+  }
+}
+
 export class DshServerStore {
   private readonly authCache = new TimedLruCache<VerifiedAuthSession>(1024, 15_000)
+  private readonly userCache = new TimedLruCache<UserWithQuota>(1024, 15_000)
+  private readonly providerKeyCache = new TimedLruCache<ResolvedProviderKey | null>(2048, 20_000)
   private readonly ownerCache = new TimedLruCache<string | null>(4096, 60_000)
+
+  // P1-1: Monotonic invalidation generations prevent stale in-flight DB reads from re-poisoning security caches
+  private authGlobalGen = 0
+  private readonly authTokenGen = new Map<string, number>()
+  private userGlobalGen = 0
+  private userAnyInvalidationGen = 0
+  private readonly userGen = new Map<string, number>()
+  private providerKeyGlobalGen = 0
+  private readonly providerKeyUserGen = new Map<string, number>()
+
+  private readonly pendingUsageRows: PendingUsageEntry[] = []
+  private readonly usageBatchMs: number
+  private usageBatchTimer: NodeJS.Timeout | null = null
+  private usageFlushChain: Promise<void> = Promise.resolve()
+
+  private readonly pendingKeyLastUsed = new Set<string>()
+  private readonly keyLastUsedFlushedAt = new Map<string, number>()
+  private keyLastUsedTimer: NodeJS.Timeout | null = null
 
   constructor(
     public readonly pool: pg.Pool,
     public readonly usersRoot: string,
     private readonly defaultQuotas: DefaultQuotaConfig = DEFAULT_QUOTAS,
-  ) {}
+  ) {
+    this.usageBatchMs = resolveUsageBatchMs()
+  }
 
   invalidateAuthCache(): void {
+    this.authGlobalGen++
     this.authCache.clear()
+    this.authTokenGen.clear()
+  }
+
+  /**
+   * Surgically invalidate user, quota, auth session, and resolved key caches for a single user
+   * (or all users when `userId` is omitted). Invoked locally on mutations AND cluster-wide via
+   * Redis Pub/Sub (`invalidate_user` / `kick_user`).
+   */
+  invalidateUserCache(userId?: string): void {
+    this.userAnyInvalidationGen++
+    if (!userId) {
+      this.userGlobalGen++
+      this.providerKeyGlobalGen++
+      this.authGlobalGen++
+      this.userCache.clear()
+      this.userGen.clear()
+      this.providerKeyCache.clear()
+      this.providerKeyUserGen.clear()
+      this.authCache.clear()
+      this.authTokenGen.clear()
+      return
+    }
+    bumpGenMap(this.userGen, userId)
+    bumpGenMap(this.providerKeyUserGen, userId)
+    this.userCache.delete(userId)
+    this.providerKeyCache.deleteByPrefix(`${userId}:`)
+    this.authCache.deleteWhere((sess) => sess.user.id === userId)
+  }
+
+  /**
+   * Invalidate resolved BYOK/platform API key cache entries (`userId` for user-scoped keys,
+   * or omit `userId` to flush all entries when a platform-scoped key changes).
+   */
+  invalidateProviderKeyCache(userId?: string): void {
+    if (!userId) {
+      this.providerKeyGlobalGen++
+      this.providerKeyCache.clear()
+      this.providerKeyUserGen.clear()
+      return
+    }
+    bumpGenMap(this.providerKeyUserGen, userId)
+    this.providerKeyCache.deleteByPrefix(`${userId}:`)
+  }
+
+  private touchProviderKeyLastUsed(keyId: string): void {
+    const now = Date.now()
+    const prev = this.keyLastUsedFlushedAt.get(keyId) ?? 0
+    if (now - prev < KEY_LAST_USED_THROTTLE_MS) return
+    this.keyLastUsedFlushedAt.set(keyId, now)
+    if (this.keyLastUsedFlushedAt.size > 4096) {
+      const oldest = this.keyLastUsedFlushedAt.keys().next().value
+      if (oldest) this.keyLastUsedFlushedAt.delete(oldest)
+    }
+    this.pendingKeyLastUsed.add(keyId)
+    if (!this.keyLastUsedTimer) {
+      this.keyLastUsedTimer = setTimeout(() => {
+        this.keyLastUsedTimer = null
+        void this.flushKeyLastUsed().catch((err) => {
+          console.warn(
+            '[storage-pg] Throttled provider_keys last_used_at batch update failed:',
+            err instanceof Error ? err.message : String(err),
+          )
+        })
+      }, KEY_LAST_USED_FLUSH_DELAY_MS)
+      this.keyLastUsedTimer.unref()
+    }
+  }
+
+  async flushKeyLastUsed(): Promise<void> {
+    if (this.keyLastUsedTimer) {
+      clearTimeout(this.keyLastUsedTimer)
+      this.keyLastUsedTimer = null
+    }
+    if (this.pendingKeyLastUsed.size === 0) return
+    const ids = [...this.pendingKeyLastUsed]
+    this.pendingKeyLastUsed.clear()
+    await this.pool.query('UPDATE provider_keys SET last_used_at = NOW() WHERE id = ANY($1::text[])', [ids])
+  }
+
+  /** Ensure both queued AND already in-flight batched `usage_logs` inserts commit before reading (P1-5). */
+  private async ensureUsageLogsFlushed(): Promise<void> {
+    if (this.pendingUsageRows.length > 0) {
+      await this.flushUsageLogs()
+    } else {
+      await this.usageFlushChain
+    }
+  }
+
+  async flushUsageLogs(): Promise<void> {
+    if (this.usageBatchTimer) {
+      clearTimeout(this.usageBatchTimer)
+      this.usageBatchTimer = null
+    }
+    const op = this.usageFlushChain.then(async () => {
+      while (this.pendingUsageRows.length > 0) {
+        const batch = this.pendingUsageRows.splice(0, USAGE_BATCH_MAX_SIZE)
+        try {
+          await this.pool.query(
+            `INSERT INTO usage_logs (user_id, session_id, action, model, prompt_tokens, completion_tokens, latency_ms)
+             SELECT u.user_id, u.session_id, u.action, u.model, u.prompt_tokens, u.completion_tokens, u.latency_ms
+             FROM UNNEST(
+               $1::text[], $2::text[], $3::text[], $4::text[], $5::int[], $6::int[], $7::int[]
+             ) AS u(user_id, session_id, action, model, prompt_tokens, completion_tokens, latency_ms)
+             JOIN users usr ON usr.id = u.user_id`,
+            [
+              batch.map((r) => r.userId),
+              batch.map((r) => r.sessionId),
+              batch.map((r) => r.action),
+              batch.map((r) => r.model),
+              batch.map((r) => r.promptTokens),
+              batch.map((r) => r.completionTokens),
+              batch.map((r) => r.latencyMs),
+            ],
+          )
+          for (const entry of batch) entry.resolve()
+        } catch (err) {
+          // P1-5: Isolate per-row data/FK exceptions (`22*`/`23*`) so one bad/deleted tenant row
+          // NEVER rolls back sibling tenants' usage rows in the same micro-batch!
+          if (isPgBatchRowError(err) && batch.length > 1) {
+            for (const entry of batch) {
+              try {
+                await this.pool.query(
+                  `INSERT INTO usage_logs (user_id, session_id, action, model, prompt_tokens, completion_tokens, latency_ms)
+                   SELECT $1, $2, $3, $4, $5, $6, $7
+                   FROM users WHERE id = $1`,
+                  [
+                    entry.userId,
+                    entry.sessionId,
+                    entry.action,
+                    entry.model,
+                    entry.promptTokens,
+                    entry.completionTokens,
+                    entry.latencyMs,
+                  ],
+                )
+                entry.resolve()
+              } catch (rowErr) {
+                entry.reject(rowErr)
+              }
+            }
+          } else {
+            for (const entry of batch) entry.reject(err)
+          }
+        }
+      }
+    })
+    this.usageFlushChain = op.then(
+      () => undefined,
+      () => undefined,
+    )
+    await op
+  }
+
+  /** Flush all buffered telemetry (`usage_logs` + throttled `provider_keys.last_used_at`) on shutdown. */
+  async flushPendingWrites(): Promise<void> {
+    await Promise.allSettled([this.flushUsageLogs(), this.flushKeyLastUsed()])
   }
 
   userSandboxPath(userId: string): string {
@@ -309,7 +544,15 @@ export class DshServerStore {
     }
   }
 
-  async findUserById(userId: string): Promise<UserWithQuota | undefined> {
+  async findUserById(userId: string, opts?: { bypassCache?: boolean }): Promise<UserWithQuota | undefined> {
+    if (!opts?.bypassCache) {
+      const cached = this.userCache.get(userId)
+      if (cached) {
+        return { ...cached, quota: { ...cached.quota } }
+      }
+    }
+    const startUserGlobalGen = this.userGlobalGen
+    const startUserGen = this.userGen.get(userId) ?? 0
     const { rows } = await this.pool.query(
       `SELECT u.*, q.max_active_sessions, q.max_subagents_per_tree, q.max_total_active_agents,
               q.daily_request_limit, q.daily_token_limit, q.workspace_quota_mb,
@@ -320,9 +563,16 @@ export class DshServerStore {
        WHERE u.id = $1`,
       [userId],
     )
-    if (!rows[0]) return undefined
+    if (!rows[0]) {
+      this.userCache.delete(userId)
+      return undefined
+    }
     const user = mapUserRow(rows[0])
-    return { ...user, quota: mapQuotaRow(rows[0], user.id) }
+    const full: UserWithQuota = { ...user, quota: mapQuotaRow(rows[0], user.id) }
+    if (this.userGlobalGen === startUserGlobalGen && (this.userGen.get(userId) ?? 0) === startUserGen) {
+      this.userCache.set(userId, full)
+    }
+    return { ...full, quota: { ...full.quota } }
   }
 
   async findUserByUsername(username: string): Promise<UserWithQuota | undefined> {
@@ -364,6 +614,7 @@ export class DshServerStore {
   }
 
   async listUsers(): Promise<UserWithQuota[]> {
+    await this.ensureUsageLogsFlushed()
     const { rows } = await this.pool.query(`
       SELECT u.*,
              q.max_active_sessions, q.max_subagents_per_tree, q.max_total_active_agents,
@@ -451,13 +702,13 @@ export class DshServerStore {
     if (patch.status === 'disabled' || patch.password !== undefined) {
       await this.revokeAllAuthSessionsForUser(userId)
     }
-    this.authCache.clear()
-    return this.findUserById(userId)
+    this.invalidateUserCache(userId)
+    return this.findUserById(userId, { bypassCache: true })
   }
 
   async deleteUser(userId: string): Promise<boolean> {
     const { rowCount } = await this.pool.query('DELETE FROM users WHERE id = $1', [userId])
-    this.authCache.clear()
+    this.invalidateUserCache(userId)
     this.ownerCache.clear()
     return Boolean(rowCount && rowCount > 0)
   }
@@ -466,7 +717,7 @@ export class DshServerStore {
     userId: string,
     patch: Partial<Omit<UserQuota, 'userId' | 'updatedAt'>>,
   ): Promise<UserQuota | undefined> {
-    const current = await this.findUserById(userId)
+    const current = await this.findUserById(userId, { bypassCache: true })
     if (!current) return undefined
     const next = { ...current.quota, ...patch }
     const { rows } = await this.pool.query(
@@ -502,7 +753,7 @@ export class DshServerStore {
         next.allowPlatformKeys,
       ],
     )
-    this.authCache.clear()
+    this.invalidateUserCache(userId)
     return mapQuotaRow(rows[0]!, userId)
   }
 
@@ -678,6 +929,10 @@ export class DshServerStore {
       this.authCache.delete(tokenHash)
     }
 
+    const startAuthGlobalGen = this.authGlobalGen
+    const startTokenGen = this.authTokenGen.get(tokenHash) ?? 0
+    const startUserAnyGen = this.userAnyInvalidationGen
+
     const { rows } = await this.pool.query(
       `SELECT s.id AS auth_session_id, s.expires_at,
               u.*, q.max_active_sessions, q.max_subagents_per_tree, q.max_total_active_agents,
@@ -703,19 +958,27 @@ export class DshServerStore {
       quota: mapQuotaRow(row, user.id),
       expiresAt: new Date(row.expires_at as string | Date),
     }
-    const remainingMs = Math.max(1000, verified.expiresAt.getTime() - Date.now())
-    this.authCache.set(tokenHash, verified, Math.min(15_000, remainingMs))
+    if (
+      this.authGlobalGen === startAuthGlobalGen &&
+      (this.authTokenGen.get(tokenHash) ?? 0) === startTokenGen &&
+      this.userAnyInvalidationGen === startUserAnyGen
+    ) {
+      const remainingMs = Math.max(1000, verified.expiresAt.getTime() - Date.now())
+      this.authCache.set(tokenHash, verified, Math.min(15_000, remainingMs))
+    }
     return verified
   }
 
   invalidateAuthTokenHash(tokenHash: string): void {
+    bumpGenMap(this.authTokenGen, tokenHash)
     this.authCache.delete(tokenHash)
   }
 
   async revokeAuthTokenHash(tokenHash: string): Promise<void> {
     if (!tokenHash) return
-    this.authCache.delete(tokenHash)
+    this.invalidateAuthTokenHash(tokenHash)
     await this.pool.query('UPDATE auth_sessions SET revoked_at = NOW() WHERE token_hash = $1', [tokenHash])
+    this.invalidateAuthTokenHash(tokenHash)
   }
 
   async revokeAuthToken(rawToken: string): Promise<void> {
@@ -724,11 +987,12 @@ export class DshServerStore {
   }
 
   async revokeAllAuthSessionsForUser(userId: string): Promise<void> {
-    this.authCache.clear()
+    this.invalidateAuthCache()
     await this.pool.query(
       'UPDATE auth_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL',
       [userId],
     )
+    this.invalidateAuthCache()
   }
 
   // ── Resource Ownership ──────────────────────────────────────────────────────
@@ -798,22 +1062,59 @@ export class DshServerStore {
     completionTokens?: number
     latencyMs?: number
   }): Promise<void> {
-    await this.pool.query(
-      `INSERT INTO usage_logs (user_id, session_id, action, model, prompt_tokens, completion_tokens, latency_ms)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [
-        input.userId,
-        input.sessionId ?? null,
-        input.action,
-        input.model ?? '',
-        input.promptTokens ?? 0,
-        input.completionTokens ?? 0,
-        input.latencyMs ?? 0,
-      ],
-    )
+    const promptTokens = clampPgInt4(input.promptTokens)
+    const completionTokens = clampPgInt4(input.completionTokens)
+    const latencyMs = clampPgInt4(input.latencyMs)
+    if (this.usageBatchMs === 0) {
+      await this.pool.query(
+        `INSERT INTO usage_logs (user_id, session_id, action, model, prompt_tokens, completion_tokens, latency_ms)
+         SELECT $1, $2, $3, $4, $5, $6, $7
+         FROM users WHERE id = $1`,
+        [
+          input.userId,
+          input.sessionId ?? null,
+          input.action,
+          input.model ?? '',
+          promptTokens,
+          completionTokens,
+          latencyMs,
+        ],
+      )
+      return
+    }
+
+    // Bound memory under prolonged PG outage while preserving newest usage telemetry
+    if (this.pendingUsageRows.length >= MAX_PENDING_USAGE_ROWS) {
+      const dropped = this.pendingUsageRows.shift()
+      dropped?.resolve()
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      this.pendingUsageRows.push({
+        userId: input.userId,
+        sessionId: input.sessionId ?? null,
+        action: input.action,
+        model: input.model ?? '',
+        promptTokens,
+        completionTokens,
+        latencyMs,
+        resolve,
+        reject,
+      })
+      if (this.pendingUsageRows.length >= USAGE_BATCH_MAX_SIZE) {
+        void this.flushUsageLogs()
+      } else if (!this.usageBatchTimer) {
+        this.usageBatchTimer = setTimeout(() => {
+          this.usageBatchTimer = null
+          void this.flushUsageLogs()
+        }, this.usageBatchMs)
+        this.usageBatchTimer.unref()
+      }
+    })
   }
 
   async getDailyUsage(userId: string): Promise<{ requestCount: number; totalTokens: number }> {
+    await this.ensureUsageLogsFlushed()
     const { rows } = await this.pool.query<{ reqs: string; tokens: string }>(
       `SELECT COUNT(*)::text AS reqs,
               COALESCE(SUM(prompt_tokens + completion_tokens), 0)::text AS tokens
@@ -909,12 +1210,13 @@ export class DshServerStore {
     todayTokens: number
     activeAuthSessions: number
   }> {
+    await this.ensureUsageLogsFlushed()
     const { rows } = await this.pool.query(`
       SELECT
         (SELECT COUNT(*)::int FROM users) AS total_users,
         (SELECT COUNT(*)::int FROM users WHERE status = 'active') AS active_users,
         (SELECT COUNT(*)::int FROM session_meta) AS total_sessions,
-        (SELECT COUNT(*)::bigint FROM session_events) AS total_events,
+        (SELECT COALESCE(SUM(event_count), 0)::bigint FROM session_meta) AS total_events,
         (SELECT COUNT(*)::int FROM auth_sessions WHERE revoked_at IS NULL AND expires_at > NOW()) AS active_auth_sessions,
         (SELECT COUNT(*)::int FROM usage_logs WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS today_requests,
         (SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0)::bigint FROM usage_logs WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS today_tokens
@@ -1038,6 +1340,7 @@ export class DshServerStore {
         ],
       )
       await client.query('COMMIT')
+      this.invalidateProviderKeyCache(input.scope === 'user' && userId ? userId : undefined)
       return this.mapProviderKeyRow(rows[0]!)
     } catch (err) {
       await client.query('ROLLBACK')
@@ -1193,6 +1496,9 @@ export class DshServerStore {
         values,
       )
       await client.query('COMMIT')
+      this.invalidateProviderKeyCache(
+        existing.scope === 'user' && existing.user_id ? String(existing.user_id) : undefined,
+      )
       return rows[0] ? this.mapProviderKeyRow(rows[0]) : undefined
     } catch (err) {
       await client.query('ROLLBACK')
@@ -1213,7 +1519,13 @@ export class DshServerStore {
       throw new Error('Access denied: key belongs to another user')
     }
     const { rowCount } = await this.pool.query('DELETE FROM provider_keys WHERE id = $1', [keyId])
-    return Boolean(rowCount && rowCount > 0)
+    if (rowCount && rowCount > 0) {
+      this.invalidateProviderKeyCache(
+        existing.scope === 'user' && existing.user_id ? String(existing.user_id) : undefined,
+      )
+      return true
+    }
+    return false
   }
 
   /**
@@ -1221,14 +1533,43 @@ export class DshServerStore {
    *   1. User's own active BYOK key (if `quota.allowByok` is true)
    *   2. Fallback to Admin's active Platform key (if `quota.allowPlatformKeys` is true)
    * Plaintext is decrypted ONLY in memory and never exposed to other users or sandboxes.
+   *
+   * Hot-path invariants (INV-HP-2):
+   *   - Pure read: NEVER issues per-call `UPDATE provider_keys SET last_used_at` row locks!
+   *   - 20s bounded LRU cache (`providerKeyCache`) invalidated immediately on local & Pub/Sub mutations.
+   *   - `last_used_at` is updated asynchronously via a 60s-throttled batch flush (`touchProviderKeyLastUsed`).
    */
   async resolveEffectiveProviderKey(
     userId: string,
     rawProvider: string,
+    opts?: { bypassCache?: boolean },
   ): Promise<ResolvedProviderKey | undefined> {
     const provider = assertValidProvider(rawProvider)
-    const user = await this.findUserById(userId)
-    if (!user || user.status !== 'active') return undefined
+    const cacheKey = `${userId}:${provider}`
+    if (!opts?.bypassCache) {
+      const cached = this.providerKeyCache.get(cacheKey)
+      if (cached !== undefined) {
+        if (cached === null) return undefined
+        this.touchProviderKeyLastUsed(cached.id)
+        return { ...cached, allowedModels: [...cached.allowedModels] }
+      }
+    }
+
+    const startKeyGlobalGen = this.providerKeyGlobalGen
+    const startKeyUserGen = this.providerKeyUserGen.get(userId) ?? 0
+    const startUserGlobalGen = this.userGlobalGen
+    const startUserGen = this.userGen.get(userId) ?? 0
+    const canCache = (): boolean =>
+      this.providerKeyGlobalGen === startKeyGlobalGen &&
+      (this.providerKeyUserGen.get(userId) ?? 0) === startKeyUserGen &&
+      this.userGlobalGen === startUserGlobalGen &&
+      (this.userGen.get(userId) ?? 0) === startUserGen
+
+    const user = await this.findUserById(userId, opts)
+    if (!user || user.status !== 'active') {
+      if (canCache()) this.providerKeyCache.set(cacheKey, null)
+      return undefined
+    }
 
     if (user.quota.allowByok || user.role === 'admin') {
       const { rows } = await this.pool.query(
@@ -1240,10 +1581,7 @@ export class DshServerStore {
       )
       if (rows[0]) {
         const r = rows[0]
-        void this.pool
-          .query('UPDATE provider_keys SET last_used_at = NOW() WHERE id = $1', [r.id])
-          .catch((err) => console.warn(`[storage-pg] Failed updating user provider_key last_used_at id=${String(r.id)}:`, err instanceof Error ? err.message : String(err)))
-        return {
+        const resolved: ResolvedProviderKey = {
           id: String(r.id),
           scope: 'user',
           provider,
@@ -1253,6 +1591,9 @@ export class DshServerStore {
           defaultModel: String(r.default_model ?? ''),
           allowedModels: this.parseAllowedModels(r.allowed_models),
         }
+        if (canCache()) this.providerKeyCache.set(cacheKey, resolved)
+        this.touchProviderKeyLastUsed(resolved.id)
+        return { ...resolved, allowedModels: [...resolved.allowedModels] }
       }
     }
 
@@ -1266,10 +1607,7 @@ export class DshServerStore {
       )
       if (rows[0]) {
         const r = rows[0]
-        void this.pool
-          .query('UPDATE provider_keys SET last_used_at = NOW() WHERE id = $1', [r.id])
-          .catch((err) => console.warn(`[storage-pg] Failed updating platform provider_key last_used_at id=${String(r.id)}:`, err instanceof Error ? err.message : String(err)))
-        return {
+        const resolved: ResolvedProviderKey = {
           id: String(r.id),
           scope: 'platform',
           provider,
@@ -1279,9 +1617,13 @@ export class DshServerStore {
           defaultModel: String(r.default_model ?? ''),
           allowedModels: this.parseAllowedModels(r.allowed_models),
         }
+        if (canCache()) this.providerKeyCache.set(cacheKey, resolved)
+        this.touchProviderKeyLastUsed(resolved.id)
+        return { ...resolved, allowedModels: [...resolved.allowedModels] }
       }
     }
 
+    if (canCache()) this.providerKeyCache.set(cacheKey, null)
     return undefined
   }
 
@@ -1373,7 +1715,7 @@ export class DshServerStore {
       'UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2',
       [nextHash, userId],
     )
-    this.authCache.clear()
+    this.invalidateUserCache(userId)
     const keepHash = keepTokenHash?.trim() || (keepRawToken ? sha256Hex(keepRawToken) : '')
     if (keepHash) {
       await this.pool.query(
@@ -1397,6 +1739,7 @@ export class DshServerStore {
     period: { days: number; requests: number; promptTokens: number; completionTokens: number; totalTokens: number; sandboxExecs: number }
     daily: Array<{ date: string; requests: number; promptTokens: number; completionTokens: number; totalTokens: number; sandboxExecs: number }>
   }> {
+    await this.ensureUsageLogsFlushed()
     const safeDays = Math.min(90, Math.max(1, Math.floor(days)))
     const { rows } = await this.pool.query<{
       day: string

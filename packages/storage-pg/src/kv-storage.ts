@@ -1,4 +1,5 @@
 import type pg from 'pg'
+import { serializePgJson } from './json-sanitize.js'
 
 export const GLOBAL_TABLE = '__global__'
 export const GLOBAL_KEY = '__global__'
@@ -61,7 +62,7 @@ export class PgStorageRepository {
     recordKey: string,
     value: unknown,
   ): Promise<void> {
-    const json = JSON.stringify(value ?? null).replace(/\\u0000/g, '')
+    const json = serializePgJson(value ?? null)
     await this.pool.query(
       `INSERT INTO storage_kv (tenant_id, unit_name, table_name, record_key, unit_version, value_json, updated_at)
        VALUES ($1, $2, $3, $4, $5, $6::jsonb, NOW())

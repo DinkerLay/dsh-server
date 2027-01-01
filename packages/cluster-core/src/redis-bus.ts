@@ -202,6 +202,14 @@ export type ClusterControlEvent =
       reason?: string
       ts: number
     }
+  | { type: 'invalidate_user'; userId: string; reason?: string; ts: number }
+  | {
+      type: 'invalidate_provider_key'
+      scope: 'user' | 'platform'
+      userId?: string
+      provider?: string
+      ts: number
+    }
 
 export type ClusterControlEventInput =
   | { type: 'kick_user'; userId: string; reason?: string }
@@ -229,6 +237,13 @@ export type ClusterControlEventInput =
       sourceNodeId: string
       maxUsers: number
       reason?: string
+    }
+  | { type: 'invalidate_user'; userId: string; reason?: string }
+  | {
+      type: 'invalidate_provider_key'
+      scope: 'user' | 'platform'
+      userId?: string
+      provider?: string
     }
 
 const CONTROL_CHANNEL = 'dsh:control:events'
@@ -271,7 +286,24 @@ export class RedisClusterBus {
   private readonly handlers = new Set<(ev: ClusterControlEvent) => void>()
   private closed = false
 
+  private readonly nodeCacheTtlMs: number
+  private readonly routeCacheTtlMs: number
+  private allNodesCache: { nodes: LiveNodeHeartbeat[]; fetchedAt: number } | null = null
+  private allNodesInflight: Promise<LiveNodeHeartbeat[]> | null = null
+  private nodesCacheGen = 0
+  private routeCacheGlobalGen = 0
+  private readonly routeCacheUserGen = new Map<string, number>()
+  private readonly stickyRouteCache = new Map<
+    string,
+    { route: StickyUserRoute; cachedAt: number; lastRedisRefreshAt: number }
+  >()
+
   constructor(private readonly redisUrl: string) {
+    const rawNodeTtl = Number(process.env.DSH_REDIS_NODE_CACHE_MS ?? 1_000)
+    this.nodeCacheTtlMs = Number.isFinite(rawNodeTtl) ? Math.max(0, Math.min(10_000, Math.floor(rawNodeTtl))) : 1_000
+    const rawRouteTtl = Number(process.env.DSH_REDIS_ROUTE_CACHE_MS ?? 2_000)
+    this.routeCacheTtlMs = Number.isFinite(rawRouteTtl) ? Math.max(0, Math.min(15_000, Math.floor(rawRouteTtl))) : 2_000
+
     this.redis = new Redis(redisUrl, {
       maxRetriesPerRequest: 3,
       enableReadyCheck: true,
@@ -281,6 +313,38 @@ export class RedisClusterBus {
     this.redis.on('error', () => {
       // Errors are surfaced via ping / operations; avoid unhandled EventEmitter crashes
     })
+  }
+
+  invalidateNodeCache(): void {
+    this.nodesCacheGen++
+    this.allNodesCache = null
+    this.allNodesInflight = null
+  }
+
+  invalidateStickyRouteCache(userId?: string): void {
+    if (userId) {
+      this.stickyRouteCache.delete(userId)
+      this.routeCacheUserGen.set(userId, (this.routeCacheUserGen.get(userId) ?? 0) + 1)
+      if (this.routeCacheUserGen.size > 4096) {
+        const oldest = this.routeCacheUserGen.keys().next().value
+        if (oldest !== undefined) this.routeCacheUserGen.delete(oldest)
+      }
+    } else {
+      this.routeCacheGlobalGen++
+      this.stickyRouteCache.clear()
+      this.routeCacheUserGen.clear()
+    }
+  }
+
+  private setStickyRouteCache(userId: string, route: StickyUserRoute, lastRedisRefreshAt: number): void {
+    if (this.routeCacheTtlMs <= 0) return
+    if (this.stickyRouteCache.has(userId)) this.stickyRouteCache.delete(userId)
+    while (this.stickyRouteCache.size >= 4096) {
+      const oldest = this.stickyRouteCache.keys().next().value
+      if (oldest === undefined) break
+      this.stickyRouteCache.delete(oldest)
+    }
+    this.stickyRouteCache.set(userId, { route, cachedAt: Date.now(), lastRedisRefreshAt })
   }
 
   async pingMs(): Promise<{ ok: boolean; latencyMs: number; error?: string }> {
@@ -303,13 +367,15 @@ export class RedisClusterBus {
     pipe.set(key, JSON.stringify(hb), 'EX', ttlSec)
     pipe.sadd(NODES_INDEX_KEY, hb.nodeId)
     await pipe.exec()
+    this.invalidateNodeCache()
   }
 
   async removeNode(nodeId: string): Promise<void> {
     await this.redis.del(`${NODE_KEY_PREFIX}${nodeId}`)
+    this.invalidateNodeCache()
   }
 
-  async listLiveNodes(role?: ClusterNodeRole): Promise<LiveNodeHeartbeat[]> {
+  private async fetchAllLiveNodesUncached(): Promise<LiveNodeHeartbeat[]> {
     const ids = await this.redis.smembers(NODES_INDEX_KEY)
     if (ids.length === 0) return []
     const keys = ids.map((id) => `${NODE_KEY_PREFIX}${id}`)
@@ -318,15 +384,43 @@ export class RedisClusterBus {
     for (const raw of values) {
       if (!raw) continue
       try {
-        const parsed = JSON.parse(raw) as LiveNodeHeartbeat
-        if (!role || parsed.nodeRole === role) {
-          nodes.push(parsed)
-        }
+        nodes.push(JSON.parse(raw) as LiveNodeHeartbeat)
       } catch {
         // ignore corrupt entries
       }
     }
-    return nodes.sort((a, b) => a.nodeId.localeCompare(b.nodeId))
+    nodes.sort((a, b) => a.nodeId.localeCompare(b.nodeId))
+    return nodes
+  }
+
+  async listLiveNodes(role?: ClusterNodeRole, opts?: { bypassCache?: boolean }): Promise<LiveNodeHeartbeat[]> {
+    const now = Date.now()
+    let all: LiveNodeHeartbeat[]
+    if (
+      !opts?.bypassCache &&
+      this.nodeCacheTtlMs > 0 &&
+      this.allNodesCache &&
+      now - this.allNodesCache.fetchedAt < this.nodeCacheTtlMs
+    ) {
+      all = this.allNodesCache.nodes
+    } else if (!opts?.bypassCache && this.allNodesInflight) {
+      all = await this.allNodesInflight
+    } else {
+      const startGen = this.nodesCacheGen
+      const p = this.fetchAllLiveNodesUncached()
+        .then((nodes) => {
+          if (this.nodesCacheGen === startGen) {
+            this.allNodesCache = { nodes, fetchedAt: Date.now() }
+          }
+          return nodes
+        })
+        .finally(() => {
+          if (this.allNodesInflight === p) this.allNodesInflight = null
+        })
+      if (!opts?.bypassCache) this.allNodesInflight = p
+      all = await p
+    }
+    return role ? all.filter((n) => n.nodeRole === role) : [...all]
   }
 
   async getNode(nodeId: string): Promise<LiveNodeHeartbeat | null> {
@@ -453,8 +547,38 @@ export class RedisClusterBus {
     },
   ): Promise<{ route: StickyUserRoute; failoverFrom?: string } | null> {
     const ttlSec = opts?.ttlSec ?? 3600
-    const workers = await this.listLiveNodes('worker')
+    const startRouteGlobalGen = this.routeCacheGlobalGen
+    const startRouteUserGen = this.routeCacheUserGen.get(userId) ?? 0
+    const isRouteGenCurrent = (): boolean =>
+      this.routeCacheGlobalGen === startRouteGlobalGen &&
+      (this.routeCacheUserGen.get(userId) ?? 0) === startRouteUserGen
+
+    const workers = await this.listLiveNodes('worker', opts?.excludeNodeId ? { bypassCache: true } : undefined)
     const byId = new Map(workers.map((w) => [w.nodeId, w]))
+    const nowMs = Date.now()
+    const refreshIntervalMs = Math.min(300_000, Math.max(1_000, Math.floor((ttlSec * 1000) / 3)))
+
+    // Hot path: serve active sticky route from short 2s local cache with ZERO Redis round trips
+    // as long as the pinned Worker is still `online` in the live node snapshot and not excluded.
+    const cachedEntry = this.stickyRouteCache.get(userId)
+    if (
+      !opts?.excludeNodeId &&
+      isRouteGenCurrent() &&
+      cachedEntry &&
+      this.routeCacheTtlMs > 0 &&
+      nowMs - cachedEntry.cachedAt < this.routeCacheTtlMs
+    ) {
+      const node = byId.get(cachedEntry.route.nodeId)
+      if (node && node.status === 'online') {
+        const route: StickyUserRoute = {
+          ...cachedEntry.route,
+          username: opts?.username ?? cachedEntry.route.username,
+          endpointUrl: node.endpointUrl,
+        }
+        return { route }
+      }
+      this.stickyRouteCache.delete(userId)
+    }
 
     const existing = await this.getUserRoute(userId)
     let expectedOldNode = ''
@@ -466,19 +590,28 @@ export class RedisClusterBus {
           ...existing,
           username: opts?.username ?? existing.username,
           endpointUrl: node.endpointUrl,
-          lastSeenAt: new Date().toISOString(),
+          lastSeenAt: new Date(nowMs).toISOString(),
         }
-        await this.redis.set(`${ROUTE_KEY_PREFIX}${userId}`, JSON.stringify(refreshed), 'EX', ttlSec)
+        const prevRefreshAt = cachedEntry?.route.nodeId === existing.nodeId ? cachedEntry.lastRedisRefreshAt : 0
+        let nextRefreshAt = prevRefreshAt
+        if (isRouteGenCurrent() && nowMs - prevRefreshAt >= refreshIntervalMs) {
+          await this.redis.set(`${ROUTE_KEY_PREFIX}${userId}`, JSON.stringify(refreshed), 'EX', ttlSec)
+          nextRefreshAt = nowMs
+        }
+        if (isRouteGenCurrent()) {
+          this.setStickyRouteCache(userId, refreshed, nextRefreshAt)
+        }
         return { route: refreshed }
       }
       expectedOldNode = existing.nodeId
+      this.stickyRouteCache.delete(userId)
     }
 
     const chosen = this.pickLeastLoadedNode(workers, opts?.excludeNodeId, userId)
     if (!chosen) return null
     this.recordAssignment(chosen.nodeId)
 
-    const now = new Date().toISOString()
+    const now = new Date(nowMs).toISOString()
     const desired: StickyUserRoute = {
       userId,
       username: opts?.username,
@@ -502,14 +635,21 @@ export class RedisClusterBus {
 
     try {
       const winning = JSON.parse(res[1]) as StickyUserRoute
+      if (isRouteGenCurrent()) {
+        this.setStickyRouteCache(userId, winning, nowMs)
+      }
       const failoverFrom = expectedOldNode && expectedOldNode !== winning.nodeId ? expectedOldNode : undefined
       return { route: winning, failoverFrom }
     } catch {
+      if (isRouteGenCurrent()) {
+        this.setStickyRouteCache(userId, desired, nowMs)
+      }
       return { route: desired, failoverFrom: expectedOldNode || undefined }
     }
   }
 
   async deleteUserRoute(userId: string): Promise<void> {
+    this.invalidateStickyRouteCache(userId)
     const pipe = this.redis.pipeline()
     pipe.del(`${ROUTE_KEY_PREFIX}${userId}`)
     pipe.srem(ROUTE_INDEX_KEY, userId)
@@ -693,6 +833,14 @@ export class RedisClusterBus {
       this.sub.on('message', (_ch, msg) => {
         try {
           const parsed = JSON.parse(msg) as ClusterControlEvent
+          if (parsed.type === 'kick_user' || parsed.type === 'reroute_user') {
+            this.invalidateStickyRouteCache(parsed.userId)
+          } else if (parsed.type === 'drain_node' || parsed.type === 'resume_node') {
+            this.invalidateNodeCache()
+            if (parsed.type === 'drain_node') {
+              this.invalidateStickyRouteCache()
+            }
+          }
           for (const h of this.handlers) {
             try {
               h(parsed)

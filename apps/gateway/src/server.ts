@@ -927,7 +927,7 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
   bus.onControl((ev) => {
     if (ev.type === 'kick_user') {
       closeUserSockets(ev.userId)
-      store.invalidateAuthCache()
+      store.invalidateUserCache(ev.userId)
       void bus
         .deleteUserRoute(ev.userId)
         .catch((err) => logWarn('gateway', `Failed deleting route on kick_user=${ev.userId}`, err))
@@ -939,9 +939,15 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
     } else if (ev.type === 'revoke_token') {
       if (ev.tokenHash) {
         store.invalidateAuthTokenHash(ev.tokenHash)
+      } else if (ev.userId) {
+        store.invalidateUserCache(ev.userId)
       } else {
         store.invalidateAuthCache()
       }
+    } else if (ev.type === 'invalidate_user') {
+      store.invalidateUserCache(ev.userId)
+    } else if (ev.type === 'invalidate_provider_key') {
+      store.invalidateProviderKeyCache(ev.scope === 'user' ? ev.userId : undefined)
     } else if (ev.type === 'drain_node' && ev.nodeId === opts.nodeId) {
       nodeStatus = 'draining'
     } else if (ev.type === 'resume_node' && ev.nodeId === opts.nodeId) {
@@ -992,6 +998,7 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
       server.closeAllConnections()
     })
     upstreamAgent.destroy()
+    await store.flushPendingWrites()
     await bus.close()
     await pool.end()
   }

@@ -3,12 +3,14 @@
 # Prerequisite (run once on Linux host with Docker CgroupDriver=systemd + cgroup2fs):
 #   sudo bash deploy/setup-cgroups.sh
 #
-# Guarantees zero memory overcommit & zero SMT physical-core interference on 8 vCPU / 15.6 GiB RAM:
+# Guarantees zero memory overcommit & zero Tier-0 edge/DB physical-core interference on 8 vCPU / 15.6 GiB RAM:
 #   - OS + Kernel + Docker reserve : ~1.6 GiB
-#   - dsh-protected.slice          : Physical Core 0 (0,4), MemoryMax=4.5 GiB
-#       postgres (2g, cpus=1.2) + gateway (1g) + control-plane (640m) + redis (512m) + caddy (384m) = 4.50 GiB
-#   - dsh-elastic.slice            : Physical Cores 1-3 (1-3,5-7), MemoryMax=9.5 GiB, TasksMax=2048
-#       worker-1/2 + autoscaled worker-3..5 (1.8g each) + sandbox-1/2 (4g each, init=true, oom=+500)
+#   - dsh-protected.slice          : Physical Core 0 (0,4), MemoryMax=2.5 GiB
+#       gateway (1g) + control-plane (640m) + redis (512m) + caddy (384m) = 2.50 GiB
+#   - dsh-db.slice                 : Physical Core 1 (1,5), CPUWeight=500, MemoryMax=2.2 GiB
+#       postgres (2g, cpus=1.8) — isolated from Gateway/Redis on Core 0!
+#   - dsh-elastic.slice            : Physical Cores 1-3 (1-3,5-7), CPUWeight=100, MemoryMax=9.3 GiB, TasksMax=2048
+#       worker-1/2 + autoscaled worker-3..5 (1.8g each) + optional sandbox-1/2
 #   - Autoscaled workers spawned by DockerSocketNodeScaler automatically inherit `cgroup_parent` & `cpuset`
 #     from `worker-1`, ensuring zero escape from `dsh-elastic.slice`.
 #
@@ -20,8 +22,8 @@
 
 services:
   postgres:
-    cgroup_parent: dsh-protected.slice
-    cpuset: "${DSH_PROTECTED_CPUS:-0,4}"
+    cgroup_parent: dsh-db.slice
+    cpuset: "${DSH_DB_CPUS:-1,5}"
 
   redis:
     cgroup_parent: dsh-protected.slice

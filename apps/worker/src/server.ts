@@ -404,9 +404,41 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
         userHostManager.resume()
         void reporter?.pushHeartbeat().catch((err) => logWarn('worker', 'resume pushHeartbeat failed', err))
       } else if (ev.type === 'kick_user' || ev.type === 'reroute_user') {
+        if (ev.type === 'kick_user') {
+          store.invalidateUserCache(ev.userId)
+        }
+        quotaManager.invalidateDailyUsage(ev.userId)
+        userHostManager.invalidateUser(ev.userId, true)
         void userHostManager
           .evict(ev.userId, false)
           .catch((err) => logWarn('worker', `evict failed for user=${ev.userId}`, err))
+      } else if (ev.type === 'revoke_token') {
+        if (ev.tokenHash) {
+          store.invalidateAuthTokenHash(ev.tokenHash)
+        } else if (ev.userId) {
+          store.invalidateUserCache(ev.userId)
+        } else {
+          store.invalidateAuthCache()
+        }
+      } else if (ev.type === 'invalidate_user') {
+        store.invalidateUserCache(ev.userId)
+        quotaManager.invalidateDailyUsage(ev.userId)
+        userHostManager.invalidateUser(ev.userId)
+        const loaded = userHostManager.getIfLoaded(ev.userId)
+        if (loaded) {
+          void store
+            .findUserById(ev.userId, { bypassCache: true })
+            .then((fresh) => {
+              if (!fresh || fresh.status !== 'active' || fresh.role !== loaded.role) {
+                return userHostManager.evict(ev.userId, false)
+              }
+              loaded.updateQuota(fresh.quota)
+              return undefined
+            })
+            .catch((err) => logWarn('worker', `Failed refreshing live UserHost quota for user=${ev.userId}`, err))
+        }
+      } else if (ev.type === 'invalidate_provider_key') {
+        store.invalidateProviderKeyCache(ev.scope === 'user' ? ev.userId : undefined)
       } else if (ev.type === 'set_worker_boot_limit' && (!ev.nodeId || ev.nodeId === opts.nodeId)) {
         const updated = userHostManager.setMaxConcurrentBoots(ev.maxConcurrentBoots)
         console.log(
@@ -442,6 +474,7 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
       server.closeAllConnections()
     })
     await sharedShell.dispose()
+    await store.flushPendingWrites()
     await bus?.close()
     await pool.end()
   }

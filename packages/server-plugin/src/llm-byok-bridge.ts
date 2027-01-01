@@ -941,24 +941,26 @@ export function installLlmByokBridge(
         let promptTokens = 0
         let completionTokens = 0
 
-        const innerStream = reqCtx
-          ? runWithUserContext(
-              { ...reqCtx, sessionId: options?.sessionId ?? reqCtx.sessionId, provider: options?.provider },
-              () => next(),
-            )
+        const streamUserCtx: UserRequestContext | undefined = reqCtx
+          ? { ...reqCtx, sessionId: options?.sessionId ?? reqCtx.sessionId, provider: options?.provider }
+          : undefined
+        // In Per-User Cordis `UserHost` mode, `opts.defaultUserContext` permanently binds this host's
+        // `resolveUserCtx()` without needing per-SSE-chunk AsyncLocalStorage switches.
+        const needsPerChunkAls = Boolean(
+          streamUserCtx && (!opts?.defaultUserContext || opts.defaultUserContext.user.id !== streamUserCtx.user.id),
+        )
+
+        const innerStream = streamUserCtx
+          ? runWithUserContext(streamUserCtx, () => next())
           : next()
 
-        // Pull each chunk inside `runWithUserContext` so lazy async generators
-        // inside adapters (`resolveAuth`, `credentialStoreFrom.read`) always see this user!
         const iterator = innerStream[Symbol.asyncIterator]()
         try {
           while (true) {
-            const step = reqCtx
-              ? await runWithUserContext(
-                  { ...reqCtx, sessionId: options?.sessionId ?? reqCtx.sessionId, provider: options?.provider },
-                  () => iterator.next(),
-                )
-              : await iterator.next()
+            const step =
+              needsPerChunkAls && streamUserCtx
+                ? await runWithUserContext(streamUserCtx, () => iterator.next())
+                : await iterator.next()
             if (step.done) break
             const chunk = step.value
             if (chunk && chunk.type === 'usage' && chunk.usage) {
@@ -976,7 +978,7 @@ export function installLlmByokBridge(
         } finally {
           if (reqCtx && (promptTokens > 0 || completionTokens > 0)) {
             const totalTokens = promptTokens + completionTokens
-            quota.bumpCachedUsage(reqCtx.user.id, 0, totalTokens)
+            quota.bumpCachedUsage(reqCtx.user.id, 1, totalTokens)
             void store
               .recordUsage({
                 userId: reqCtx.user.id,

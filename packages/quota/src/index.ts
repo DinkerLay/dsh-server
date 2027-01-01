@@ -43,9 +43,20 @@ export interface LiveConcurrencySnapshot {
 }
 
 interface DailyUsageCache {
+  dayKey: string
   requestCount: number
   totalTokens: number
   fetchedAt: number
+}
+
+function currentUtcDayKey(now = Date.now()): string {
+  return new Date(now).toISOString().slice(0, 10)
+}
+
+function resolveDailyUsageCacheTtlMs(): number {
+  const raw = Number(process.env.DSH_DAILY_USAGE_CACHE_MS ?? 10_000)
+  if (!Number.isFinite(raw)) return 10_000
+  return Math.max(0, Math.min(60_000, Math.floor(raw)))
 }
 
 /**
@@ -59,6 +70,10 @@ export class QuotaConcurrencyManager {
   private readonly userSubagents = new Map<string, Map<string, Set<string>>>()
   private readonly userWsCounts = new Map<string, number>()
   private readonly dailyCache = new Map<string, DailyUsageCache>()
+  private readonly dailyUsageInflight = new Map<string, Promise<{ requestCount: number; totalTokens: number }>>()
+  private readonly dailyUsageUserGen = new Map<string, number>()
+  private dailyUsageGlobalGen = 0
+  private readonly dailyCacheTtlMs: number
   private totalWsConnections = 0
 
   public globalLimits: GlobalLimits
@@ -67,6 +82,7 @@ export class QuotaConcurrencyManager {
     private readonly store: DshServerStore,
     limits?: Partial<GlobalLimits>,
   ) {
+    this.dailyCacheTtlMs = resolveDailyUsageCacheTtlMs()
     this.globalLimits = {
       maxActiveAgents: limits?.maxActiveAgents ?? Number(process.env.DSH_GLOBAL_MAX_ACTIVE_AGENTS ?? 48),
       maxWsConnections: limits?.maxWsConnections ?? Number(process.env.DSH_GLOBAL_MAX_WS_CONNECTIONS ?? 300),
@@ -146,19 +162,73 @@ export class QuotaConcurrencyManager {
     }
   }
 
+  invalidateDailyUsage(userId?: string): void {
+    if (userId) {
+      this.dailyCache.delete(userId)
+      this.dailyUsageInflight.delete(userId)
+      this.dailyUsageUserGen.set(userId, (this.dailyUsageUserGen.get(userId) ?? 0) + 1)
+      if (this.dailyUsageUserGen.size > 4096) {
+        const oldest = this.dailyUsageUserGen.keys().next().value
+        if (oldest) this.dailyUsageUserGen.delete(oldest)
+      }
+    } else {
+      this.dailyUsageGlobalGen++
+      this.dailyCache.clear()
+      this.dailyUsageInflight.clear()
+      this.dailyUsageUserGen.clear()
+    }
+  }
+
   async getDailyUsageCached(userId: string): Promise<{ requestCount: number; totalTokens: number }> {
+    const now = Date.now()
+    const dayKey = currentUtcDayKey(now)
     const cached = this.dailyCache.get(userId)
-    if (cached && Date.now() - cached.fetchedAt < 5_000) {
+    if (
+      cached &&
+      this.dailyCacheTtlMs > 0 &&
+      cached.dayKey === dayKey &&
+      now - cached.fetchedAt < this.dailyCacheTtlMs
+    ) {
       return { requestCount: cached.requestCount, totalTokens: cached.totalTokens }
     }
-    const fresh = await this.store.getDailyUsage(userId)
-    this.dailyCache.set(userId, { ...fresh, fetchedAt: Date.now() })
-    return fresh
+    const inflight = this.dailyUsageInflight.get(userId)
+    if (inflight) return inflight
+
+    const startGlobalGen = this.dailyUsageGlobalGen
+    const startUserGen = this.dailyUsageUserGen.get(userId) ?? 0
+    const req = this.store
+      .getDailyUsage(userId)
+      .then((fresh) => {
+        if (
+          this.dailyUsageGlobalGen === startGlobalGen &&
+          (this.dailyUsageUserGen.get(userId) ?? 0) === startUserGen
+        ) {
+          if (this.dailyCache.has(userId)) this.dailyCache.delete(userId)
+          while (this.dailyCache.size >= 4096) {
+            const oldest = this.dailyCache.keys().next().value
+            if (oldest === undefined) break
+            this.dailyCache.delete(oldest)
+          }
+          this.dailyCache.set(userId, {
+            dayKey,
+            requestCount: fresh.requestCount,
+            totalTokens: fresh.totalTokens,
+            fetchedAt: Date.now(),
+          })
+        }
+        return fresh
+      })
+      .finally(() => {
+        if (this.dailyUsageInflight.get(userId) === req) {
+          this.dailyUsageInflight.delete(userId)
+        }
+      })
+    this.dailyUsageInflight.set(userId, req)
+    return req
   }
 
   async checkDailyBudget(userId: string, quota: UserQuota): Promise<AdmissionResult> {
-    const usage = await this.store.getDailyUsage(userId)
-    this.dailyCache.set(userId, { ...usage, fetchedAt: Date.now() })
+    const usage = await this.getDailyUsageCached(userId)
 
     if (usage.requestCount >= quota.dailyRequestLimit) {
       return {
@@ -179,9 +249,21 @@ export class QuotaConcurrencyManager {
 
   bumpCachedUsage(userId: string, requests = 1, tokens = 0): void {
     const cached = this.dailyCache.get(userId)
-    if (cached) {
+    const dayKey = currentUtcDayKey()
+    if (cached && cached.dayKey === dayKey) {
       cached.requestCount += requests
       cached.totalTokens += tokens
+    } else if (cached && cached.dayKey !== dayKey) {
+      this.dailyCache.delete(userId)
+    }
+    // If a DB read is currently in flight, advance user generation so the pre-bump
+    // snapshot cannot overwrite dailyCache with stale lower totals.
+    if (this.dailyUsageInflight.has(userId)) {
+      this.dailyUsageUserGen.set(userId, (this.dailyUsageUserGen.get(userId) ?? 0) + 1)
+      if (this.dailyUsageUserGen.size > 4096) {
+        const oldest = this.dailyUsageUserGen.keys().next().value
+        if (oldest) this.dailyUsageUserGen.delete(oldest)
+      }
     }
   }
 

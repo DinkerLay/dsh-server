@@ -21,13 +21,24 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const DEFAULT_NATIVE_PROXY_BIN = path.resolve(__dirname, '../../../sandbox-runner/dist/dsh-sandbox-proxy')
 const DEFAULT_JS_PROXY_BIN = path.resolve(__dirname, '../../../sandbox-runner/dist/proxy-client.js')
 
+const nativeProxyAvailabilityCache = new Map<string, { available: boolean; checkedAt: number }>()
+const NATIVE_PROXY_CACHE_TTL_MS = 30_000
+
 export function isNativeSandboxProxyAvailable(binPath = DEFAULT_NATIVE_PROXY_BIN): boolean {
+  const now = Date.now()
+  const cached = nativeProxyAvailabilityCache.get(binPath)
+  if (cached && now - cached.checkedAt < NATIVE_PROXY_CACHE_TTL_MS) {
+    return cached.available
+  }
+  let available = false
   try {
     fs.accessSync(binPath, fs.constants.X_OK)
-    return true
+    available = true
   } catch {
-    return false
+    available = false
   }
+  nativeProxyAvailabilityCache.set(binPath, { available, checkedAt: now })
+  return available
 }
 
 export interface RemoteSandboxProviderOptions {

@@ -895,6 +895,8 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
         })
 
         // Boot TWO independent Gateways to prove real cross-Gateway Redis Pub/Sub `revoke_token`!
+        // Note: all 7 servers share one Node event loop in this test, so raise local overload-shedding
+        // thresholds here to avoid host-CPU flakes (overload shedding itself is tested in elastic-dataplane.test.ts).
         gateway = await startGatewayServer({
           nodeId: 'gateway-test-1',
           host: '127.0.0.1',
@@ -903,6 +905,8 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
           databaseUrl: TEST_DB_URL,
           redisUrl: REDIS_URL,
           controlPlaneUrl: 'http://127.0.0.1:3190',
+          overloadElP99Ms: 5_000,
+          overloadCpuPct: 101,
         })
         gateway2 = await startGatewayServer({
           nodeId: 'gateway-test-2',
@@ -912,6 +916,8 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
           databaseUrl: TEST_DB_URL,
           redisUrl: REDIS_URL,
           controlPlaneUrl: 'http://127.0.0.1:3190',
+          overloadElP99Ms: 5_000,
+          overloadCpuPct: 101,
         })
 
         cp = await startControlPlaneServer({
@@ -1032,6 +1038,27 @@ describe('DSH Server v2 Distributed Multi-Container Architecture', () => {
           (await fetch('http://127.0.0.1:3189/api/dsh-server/auth/me', { headers: { cookie: `dsh_session=${bobSessReset.token}` } }))
             .status,
         ).toBe(401)
+
+        // P0-4: Control Plane MUST subscribe to `bus.onControl` so a logged-out admin cookie cached
+        // in Control Plane `authCache` is IMMEDIATELY rejected on `/api/ops/*`!
+        const adminLogoutSess = await cp.store.createAuthSession({ userId: admin.id, ttlSec: 3600 })
+        expect(
+          (await fetch('http://127.0.0.1:3190/api/ops/users', { headers: { cookie: `dsh_session=${adminLogoutSess.token}` } }))
+            .status,
+        ).toBe(200)
+        expect(
+          (
+            await fetch('http://127.0.0.1:3180/api/dsh-server/auth/logout', {
+              method: 'POST',
+              headers: { cookie: `dsh_session=${adminLogoutSess.token}` },
+            })
+          ).status,
+        ).toBe(200)
+        await new Promise((r) => setTimeout(r, 120))
+        expect(
+          (await fetch('http://127.0.0.1:3190/api/ops/users', { headers: { cookie: `dsh_session=${adminLogoutSess.token}` } }))
+            .status,
+        ).toBe(403)
 
         // ── 3. BRANCH 2: GET / renders __DSH_BOOT__ with ZERO UserHost wakeups ───────────
         const idxRes = await fetch('http://127.0.0.1:3180/', {

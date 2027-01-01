@@ -404,6 +404,16 @@ export async function handleSelfServiceRoutes(
         defaultModel: body.defaultModel,
         isDefault: Boolean(body.isDefault ?? true),
       })
+      if (bus) {
+        await bus
+          .publishControl({
+            type: 'invalidate_provider_key',
+            scope: created.scope,
+            userId: created.userId ?? undefined,
+            provider: created.provider,
+          })
+          .catch((err) => logWarn('worker', `Failed broadcasting invalidate_provider_key (create user=${auth.user.id})`, err))
+      }
       sendJson(res, 201, { key: created })
       return true
     }
@@ -433,6 +443,15 @@ export async function handleSelfServiceRoutes(
       const keyId = decodeURIComponent(keyMatch[1]!)
       if (method === 'DELETE') {
         const deleted = await store.deleteProviderKey(keyId, auth.user.id, auth.user.role === 'admin')
+        if (deleted && bus) {
+          await bus
+            .publishControl({
+              type: 'invalidate_provider_key',
+              scope: auth.user.role === 'admin' ? 'platform' : 'user',
+              userId: auth.user.role === 'admin' ? undefined : auth.user.id,
+            })
+            .catch((err) => logWarn('worker', `Failed broadcasting invalidate_provider_key (delete user=${auth.user.id})`, err))
+        }
         sendJson(res, deleted ? 200 : 404, { ok: deleted })
         return true
       }
@@ -454,6 +473,16 @@ export async function handleSelfServiceRoutes(
           }
         }
         const updated = await store.updateProviderKey(keyId, auth.user.id, auth.user.role === 'admin', body)
+        if (updated && bus) {
+          await bus
+            .publishControl({
+              type: 'invalidate_provider_key',
+              scope: updated.scope,
+              userId: updated.userId ?? undefined,
+              provider: updated.provider,
+            })
+            .catch((err) => logWarn('worker', `Failed broadcasting invalidate_provider_key (update user=${auth.user.id})`, err))
+        }
         sendJson(res, updated ? 200 : 404, updated ? { key: updated } : { error: 'Not found' })
         return true
       }

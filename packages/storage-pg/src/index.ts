@@ -36,12 +36,14 @@ export type {
   UserWithQuota,
   VerifiedAuthSession,
 } from './repositories.js'
-export { extractSearchText, PgSessionLogStore } from './session-persistence.js'
+export { sanitizePgJsonString, sanitizePgText, serializePgJson } from './json-sanitize.js'
+export { extractSearchText, PgSessionLogStore, prepareStoredEvent } from './session-persistence.js'
 export type {
   PgSessionSearchHit,
   PgSessionSnapshot,
   PgStoredEvent,
   PgStoredSessionHeader,
+  PreparedPgEvent,
 } from './session-persistence.js'
 export { GLOBAL_KEY, GLOBAL_TABLE, PgStorageRepository } from './kv-storage.js'
 export type { LoadedKvUnit } from './kv-storage.js'

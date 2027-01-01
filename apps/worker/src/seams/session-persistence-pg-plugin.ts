@@ -39,21 +39,26 @@ import type { SessionEvent, SessionHeader, SessionId, SessionLogOffset, SessionS
 import { logWarn } from '@dsh-server/cluster-core'
 import {
   PgSessionLogStore,
+  prepareStoredEvent,
   type PgStoredEvent,
   type PgStoredSessionHeader,
+  type PreparedPgEvent,
 } from '@dsh-server/storage-pg'
 import type pg from 'pg'
 
 const LIVE_EVENT_BATCH_MS = 200
+const RETRY_BASE_DELAY_MS = 500
+const RETRY_MAX_DELAY_MS = 5_000
 
 class TenantPgSessionHandle implements SessionHandle {
   private closed = false
   private closing?: Promise<void>
   private chain: Promise<void> = Promise.resolve()
-  private buffered: SessionEvent[] = []
   private batchTimer?: NodeJS.Timeout
   private draining?: Promise<void>
-  private drainPaused = false
+  private ownershipLost = false
+  private consecutiveFailures = 0
+  private lastErrorReporter?: (err: unknown) => void
 
   constructor(
     public readonly id: SessionId,
@@ -78,34 +83,84 @@ class TenantPgSessionHandle implements SessionHandle {
     return run
   }
 
-  private async persistBatch(events: readonly SessionEvent[]): Promise<void> {
-    if (events.length === 0) return
+  private async flushLogStoreOnce(): Promise<void> {
+    if (!this.logStore.isWriterHeld(String(this.id))) {
+      this.ownershipLost = true
+      throw new SessionOwnershipLostError(this.id)
+    }
+    if (!this.logStore.hasPending(String(this.id))) return
     try {
-      await this.logStore.appendEvents(String(this.id), events as unknown as readonly PgStoredEvent[])
+      await this.logStore.flushSession(String(this.id))
+      this.consecutiveFailures = 0
       this.onFlushed(this.id)
     } catch (err) {
       const code = (err as { code?: string }).code
       if (code === 'SESSION_OWNERSHIP_LOST' || code === 'SESSION_FENCE_STALE') {
+        this.ownershipLost = true
         throw new SessionOwnershipLostError(this.id)
       }
+      this.consecutiveFailures++
       throw err
     }
   }
 
-  /**
-   * Buffer one live `session/event` published after the session entered `dsh-session-store`
-   * and flush in bounded 200ms batches so high-rate LLM streaming does not issue one PG
-   * round-trip per token chunk while remaining durable on `session/flush` and `session/disposed`.
-   */
-  enqueueLive(event: SessionEvent, reportBackgroundFailure: (err: unknown) => void): void {
-    if (this.closed || this.access !== 'write') return
-    this.buffered.push(structuredClone(event))
-    if (this.batchTimer !== undefined || this.drainPaused) return
+  private async persistBatch(events: readonly SessionEvent[]): Promise<void> {
+    if (events.length === 0) return
+    const now = Date.now()
+    const prepared = events.map((ev) => prepareStoredEvent(ev as unknown as PgStoredEvent, now))
+    try {
+      await this.logStore.appendPreparedEvents(String(this.id), prepared)
+      this.consecutiveFailures = 0
+      this.onFlushed(this.id)
+    } catch (err) {
+      const code = (err as { code?: string }).code
+      if (code === 'SESSION_OWNERSHIP_LOST' || code === 'SESSION_FENCE_STALE') {
+        this.ownershipLost = true
+        throw new SessionOwnershipLostError(this.id)
+      }
+      this.consecutiveFailures++
+      throw err
+    }
+  }
+
+  private scheduleRetryBackoff(): void {
+    if (this.closed || this.ownershipLost || this.batchTimer !== undefined) return
+    if (!this.logStore.hasPending(String(this.id))) return
+    const backoff = Math.min(
+      RETRY_MAX_DELAY_MS,
+      RETRY_BASE_DELAY_MS * Math.pow(2, Math.min(4, this.consecutiveFailures)),
+    )
+    const reporter =
+      this.lastErrorReporter ??
+      ((err: unknown) => logWarn('session-persistence', `Retry flush failed for session=${String(this.id)}`, err))
+    this.scheduleBatchTimer(backoff, reporter)
+  }
+
+  private scheduleBatchTimer(delayMs: number, reportBackgroundFailure: (err: unknown) => void): void {
+    if (this.closed || this.ownershipLost || this.batchTimer !== undefined) return
     this.batchTimer = setTimeout(() => {
       this.batchTimer = undefined
-      this.drainLive().catch(reportBackgroundFailure)
-    }, LIVE_EVENT_BATCH_MS)
+      this.drainLive().catch((err) => {
+        reportBackgroundFailure(err)
+        this.scheduleRetryBackoff()
+      })
+    }, delayMs)
     this.batchTimer.unref()
+  }
+
+  /**
+   * Snapshot one live `session/event` into an immutable `PreparedPgEvent` ONCE at enqueue time
+   * directly into `logStore`'s single source-of-truth pending buffer (zero `structuredClone`,
+   * zero double-requeue), and flush in bounded 200ms batches with bounded retry backoff.
+   */
+  enqueueLive(event: SessionEvent, reportBackgroundFailure: (err: unknown) => void): void {
+    if (this.closed || this.ownershipLost || this.access !== 'write') return
+    this.lastErrorReporter = reportBackgroundFailure
+    if (!this.logStore.enqueuePrepared(String(this.id), prepareStoredEvent(event as unknown as PgStoredEvent))) {
+      this.ownershipLost = true
+      return
+    }
+    this.scheduleBatchTimer(LIVE_EVENT_BATCH_MS, reportBackgroundFailure)
   }
 
   /** Durably drain all buffered live events through the serialized write chain. */
@@ -120,19 +175,19 @@ class TenantPgSessionHandle implements SessionHandle {
       clearTimeout(this.batchTimer)
       this.batchTimer = undefined
     }
-    this.drainPaused = false
-    while (this.buffered.length > 0) {
-      await this.enqueueChain(async () => {
-        if (this.buffered.length === 0) return
-        const batch = this.buffered.splice(0, this.buffered.length)
-        try {
-          await this.persistBatch(batch)
-        } catch (err) {
-          this.buffered = batch.concat(this.buffered)
-          this.drainPaused = true
-          throw err
-        }
-      })
+    if (!this.logStore.isWriterHeld(String(this.id))) {
+      this.ownershipLost = true
+      throw new SessionOwnershipLostError(this.id)
+    }
+    try {
+      while (this.logStore.hasPending(String(this.id))) {
+        await this.enqueueChain(() => this.flushLogStoreOnce())
+      }
+    } catch (err) {
+      // P1-4: If direct `handle.flush()` cleared batchTimer and hit a transient PG error,
+      // reschedule retry backoff so buffered events are not orphaned if the session goes idle.
+      this.scheduleRetryBackoff()
+      throw err
     }
   }
 
@@ -155,20 +210,21 @@ class TenantPgSessionHandle implements SessionHandle {
   async flush(_options?: SessionHandleFlushOptions): Promise<void> {
     this.assertOpen('flush')
     if (this.access !== 'write') throw new SessionReadOnlyError(this.id, 'flush')
+    if (this.ownershipLost || !this.logStore.isWriterHeld(String(this.id))) {
+      this.ownershipLost = true
+      throw new SessionOwnershipLostError(this.id)
+    }
     await this.drainLive()
-    await this.enqueueChain(async () => {
-      await this.logStore.flushSession(String(this.id))
-      this.onFlushed(this.id)
-    })
+    await this.chain
   }
 
   async close(): Promise<void> {
     if (this.closing) return this.closing
     this.closing = (async () => {
       let drainErr: unknown
-      if (this.access === 'write') {
+      if (this.access === 'write' && !this.ownershipLost) {
         try {
-          while (this.buffered.length > 0 || this.draining) {
+          while (this.logStore.hasPending(String(this.id)) || this.draining) {
             await this.drainLive()
             await this.chain
           }
@@ -209,6 +265,11 @@ class TenantPgSessionHandle implements SessionHandle {
 export interface TenantPersistenceOptions {
   /** Optional cluster liveness probe used to decide whether a remote owner node died/drained before force-taking its fence. */
   isNodeAlive?: (nodeId: string) => Promise<boolean>
+  /**
+   * When true, lease renewal is driven by the Worker-level shared coordinator timer
+   * (`PgSessionLogStore.renewLeasesForStores`) instead of spawning a per-user `setInterval`.
+   */
+  disableLocalLeaseTimer?: boolean
 }
 
 export class TenantPgSessionPersistenceService extends SessionPersistence {
@@ -242,10 +303,7 @@ export class TenantPgSessionPersistenceService extends SessionPersistence {
         const sid = String(session.id)
         const writer = this.writers.get(sid)
         if (!writer) return undefined
-        return (async () => {
-          await writer.drainLive()
-          await writer.flush()
-        })()
+        return writer.flush()
       })
       const offDisposed = ctx.on('session/disposed', (session) => {
         const sid = String(session.id)
@@ -256,22 +314,24 @@ export class TenantPgSessionPersistenceService extends SessionPersistence {
         })
       })
 
-      this.leaseTimer = setInterval(() => {
-        void this.logStore
-          .renewLeases()
-          .then(({ lostSessionIds }) => {
-            if (lostSessionIds.length > 0) {
-              logWarn(
-                'session-persistence',
-                `Lost owner_fence for ${lostSessionIds.length} session(s) on node=${nodeId}: ${lostSessionIds.join(',')}`,
-              )
-            }
-          })
-          .catch((err) => {
-            logWarn('session-persistence', `Lease renewal failed on node=${nodeId}`, err)
-          })
-      }, 30_000)
-      this.leaseTimer.unref()
+      if (!options?.disableLocalLeaseTimer) {
+        this.leaseTimer = setInterval(() => {
+          void this.logStore
+            .renewLeases()
+            .then(({ lostSessionIds }) => {
+              if (lostSessionIds.length > 0) {
+                logWarn(
+                  'session-persistence',
+                  `Lost owner_fence for ${lostSessionIds.length} session(s) on node=${nodeId}: ${lostSessionIds.join(',')}`,
+                )
+              }
+            })
+            .catch((err) => {
+              logWarn('session-persistence', `Lease renewal failed on node=${nodeId}`, err)
+            })
+        }, 30_000)
+        this.leaseTimer.unref()
+      }
       return async () => {
         offEvent()
         offFlush()
@@ -392,7 +452,6 @@ export class TenantPgSessionPersistenceService extends SessionPersistence {
   async flush(): Promise<void> {
     for (const writer of [...this.writers.values()]) {
       try {
-        await writer.drainLive()
         await writer.flush()
       } catch (err) {
         if (!(err instanceof SessionHandleClosedError)) {

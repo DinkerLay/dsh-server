@@ -1,4 +1,5 @@
 import type pg from 'pg'
+import { sanitizePgText, serializePgJson } from './json-sanitize.js'
 
 export interface PgStoredSessionHeader {
   id: string
@@ -15,6 +16,18 @@ export interface PgStoredEvent {
   time?: number
   timestamp?: number
   [key: string]: unknown
+}
+
+/**
+ * Immutable, pre-serialized representation of a `PgStoredEvent` prepared ONCE at
+ * enqueue time (eliminating per-event `structuredClone` + redundant serialization).
+ */
+export interface PreparedPgEvent {
+  readonly seq: number
+  readonly eventType: string
+  readonly tsMs: number
+  readonly payloadJson: string
+  readonly searchText: string
 }
 
 export interface PgSessionSnapshot {
@@ -75,7 +88,61 @@ export function extractSearchText(ev: PgStoredEvent): string {
     }
   }
   visit(ev, 0)
-  return parts.join(' ').replace(/\u0000/g, '').replace(/\s+/g, ' ').trim().slice(0, 16_000)
+  return sanitizePgText(parts.join(' ').replace(/\s+/g, ' ').trim().slice(0, 16_000))
+}
+
+function sanitizePgInt32(val: unknown, fallback = 0): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback
+  const n = Math.trunc(val)
+  if (n < 0) return 0
+  if (n > 2_147_483_647) return 2_147_483_647
+  return n
+}
+
+function sanitizePgTimestampMs(val: unknown, fallback: number): number {
+  if (typeof val === 'number' && Number.isFinite(val)) return Math.trunc(val)
+  return Math.trunc(fallback)
+}
+
+/**
+ * Snapshot a live `PgStoredEvent` into an immutable, PostgreSQL-safe `PreparedPgEvent`
+ * in a single pass (zero `structuredClone`, zero lone-surrogate / NUL-byte jsonb errors).
+ */
+export function prepareStoredEvent(ev: PgStoredEvent, now = Date.now()): PreparedPgEvent {
+  const safeNow = Number.isFinite(now) ? Math.trunc(now) : Date.now()
+  const rawTs = typeof ev.time === 'number' && Number.isFinite(ev.time) ? ev.time : ev.timestamp
+  return {
+    seq: sanitizePgInt32(ev.seq, 0),
+    eventType: sanitizePgText(String(ev.type ?? 'unknown')),
+    tsMs: sanitizePgTimestampMs(rawTs, safeNow),
+    payloadJson: serializePgJson(ev),
+    searchText: extractSearchText(ev),
+  }
+}
+
+function isPgDataException(err: unknown): boolean {
+  const code = (err as { code?: unknown })?.code
+  return typeof code === 'string' && code.startsWith('22')
+}
+
+function buildSanitizedTombstone(ev: PreparedPgEvent, err: unknown): PreparedPgEvent {
+  const errCode = typeof (err as { code?: unknown })?.code === 'string' ? String((err as { code: string }).code) : 'DATA_EXCEPTION'
+  const safeSeq = sanitizePgInt32(ev.seq, 0)
+  const safeTs = sanitizePgTimestampMs(ev.tsMs, Date.now())
+  const safeType = sanitizePgText(ev.eventType || 'unknown') || 'unknown'
+  return {
+    seq: safeSeq,
+    eventType: safeType,
+    tsMs: safeTs,
+    payloadJson: serializePgJson({
+      seq: safeSeq,
+      type: safeType,
+      time: safeTs,
+      sanitizedPoisonPayload: true,
+      errorCode: errCode,
+    }),
+    searchText: '',
+  }
 }
 
 /**
@@ -84,24 +151,34 @@ export function extractSearchText(ev: PgStoredEvent): string {
  * v2 guarantees:
  * 1. DB-level fencing (`owner_node_id`, `owner_fence`, `lease_expires_at`) on `session_meta`
  *    prevents split-brain writes when a Worker crashes or freezes and another Worker takes over.
- * 2. Every batch flushes durably via a single atomic PostgreSQL CTE (zero restart loss).
- * 3. Extracts `search_text` into `session_events` so full-text & CJK substring search runs
- *    directly in PostgreSQL without per-user in-memory SQLite FTS indexes.
+ * 2. Every batch flushes via a single atomic PostgreSQL CTE (zero Worker-crash loss).
+ * 3. Pre-serialized immutable events + PG data-exception poison-pill isolation guarantee no single
+ *    malformed payload can ever permanently wedge a session's persistence pipeline.
  */
 export class PgSessionLogStore {
   private readonly activeWriters = new Set<string>()
   private readonly activeFences = new Map<string, number>()
-  private readonly pendingBuffers = new Map<string, PgStoredEvent[]>()
+  private readonly pendingBuffers = new Map<string, PreparedPgEvent[]>()
   private readonly flushing = new Map<string, Promise<void>>()
   private readonly nodeId: string
   private readonly leaseMs: number
+  private readonly eventSyncCommit: 'on' | 'off'
 
   constructor(
     private readonly pool: pg.Pool,
-    options?: { nodeId?: string; leaseMs?: number },
+    options?: { nodeId?: string; leaseMs?: number; syncEventCommit?: boolean },
   ) {
     this.nodeId = options?.nodeId ?? process.env.DSH_NODE_ID ?? 'node-local'
     this.leaseMs = options?.leaseMs ?? 90_000
+    const syncEnv = (process.env.DSH_PG_EVENT_SYNC_COMMIT ?? 'off').trim().toLowerCase()
+    this.eventSyncCommit =
+      options?.syncEventCommit !== undefined
+        ? options.syncEventCommit
+          ? 'on'
+          : 'off'
+        : syncEnv === 'on' || syncEnv === 'true'
+          ? 'on'
+          : 'off'
   }
 
   get currentNodeId(): string {
@@ -177,7 +254,7 @@ export class PgSessionLogStore {
           typeof header.cwd === 'string' ? header.cwd : null,
           typeof header.version === 'number' ? header.version : 4,
           initialEventCount,
-          JSON.stringify({ ...header, __inheritedEventCount: inheritedCount }),
+          serializePgJson({ ...header, __inheritedEventCount: inheritedCount }),
           this.nodeId,
           this.leaseMs,
         ],
@@ -299,17 +376,45 @@ export class PgSessionLogStore {
     }
   }
 
+  /** Snapshot all currently held `(sessionId, fence)` pairs for Worker-level batched lease renewal. */
+  getActiveFenceEntries(): Array<[string, number]> {
+    return [...this.activeFences.entries()]
+  }
+
+  /** Evict local writer state and drop unsent buffered events for any session whose expected fence was superseded on PG. */
+  evictLostFences(lost: ReadonlyArray<readonly [string, number]>): string[] {
+    const evicted: string[] = []
+    for (const [sid, expectedFence] of lost) {
+      if (this.activeFences.get(sid) === expectedFence) {
+        this.activeWriters.delete(sid)
+        this.activeFences.delete(sid)
+        this.pendingBuffers.delete(sid)
+        evicted.push(sid)
+      }
+    }
+    return evicted
+  }
+
   /**
-   * Renew leases strictly for sessions whose `(owner_node_id, owner_fence)` still match PG.
-   * Any session whose fence was superseded by another Worker is immediately evicted from local
-   * writer maps and returned in `lostSessionIds`.
+   * Worker-level single-query lease renewal across ALL loaded tenant `PgSessionLogStore` instances
+   * sharing `nodeId`, replacing N per-user 30s timers with 1 batched `UNNEST` UPDATE.
    */
-  async renewLeases(): Promise<{ renewed: number; lostSessionIds: string[] }> {
-    if (this.activeFences.size === 0) return { renewed: 0, lostSessionIds: [] }
-    const entries = [...this.activeFences.entries()]
-    const ids = entries.map(([sid]) => sid)
-    const fences = entries.map(([, fence]) => fence)
-    const { rows } = await this.pool.query<{ session_id: string }>(
+  static async renewLeasesForStores(
+    pool: pg.Pool,
+    nodeId: string,
+    stores: Iterable<PgSessionLogStore>,
+    leaseMs = 90_000,
+  ): Promise<{ renewed: number; lostSessionIds: string[] }> {
+    const tracked: Array<{ store: PgSessionLogStore; sid: string; fence: number }> = []
+    for (const st of stores) {
+      for (const [sid, fence] of st.getActiveFenceEntries()) {
+        tracked.push({ store: st, sid, fence })
+      }
+    }
+    if (tracked.length === 0) return { renewed: 0, lostSessionIds: [] }
+    const ids = tracked.map((t) => t.sid)
+    const fences = tracked.map((t) => t.fence)
+    const { rows } = await pool.query<{ session_id: string }>(
       `UPDATE session_meta m
        SET lease_expires_at = NOW() + ($3::bigint * INTERVAL '1 millisecond')
        FROM UNNEST($1::text[], $2::bigint[]) AS u(session_id, expected_fence)
@@ -317,27 +422,48 @@ export class PgSessionLogStore {
          AND m.owner_node_id = $4
          AND m.owner_fence = u.expected_fence
        RETURNING m.session_id`,
-      [ids, fences, this.leaseMs, this.nodeId],
+      [ids, fences, leaseMs, nodeId],
     )
     const renewedSet = new Set(rows.map((r) => r.session_id))
-    const lostSessionIds: string[] = []
-    for (const [sid, expectedFence] of entries) {
-      if (!renewedSet.has(sid) && this.activeFences.get(sid) === expectedFence) {
-        this.activeWriters.delete(sid)
-        this.activeFences.delete(sid)
-        lostSessionIds.push(sid)
+    const lostByStore = new Map<PgSessionLogStore, Array<[string, number]>>()
+    for (const item of tracked) {
+      if (!renewedSet.has(item.sid)) {
+        let arr = lostByStore.get(item.store)
+        if (!arr) {
+          arr = []
+          lostByStore.set(item.store, arr)
+        }
+        arr.push([item.sid, item.fence])
       }
     }
+    const lostSessionIds: string[] = []
+    for (const [st, lost] of lostByStore) {
+      lostSessionIds.push(...st.evictLostFences(lost))
+    }
     return { renewed: renewedSet.size, lostSessionIds }
+  }
+
+  /**
+   * Renew leases strictly for sessions whose `(owner_node_id, owner_fence)` still match PG.
+   * Any session whose fence was superseded by another Worker is immediately evicted from local
+   * writer maps and returned in `lostSessionIds`.
+   */
+  async renewLeases(): Promise<{ renewed: number; lostSessionIds: string[] }> {
+    return PgSessionLogStore.renewLeasesForStores(this.pool, this.nodeId, [this], this.leaseMs)
   }
 
   async releaseWriter(sessionId: string): Promise<void> {
     const fence = this.activeFences.get(sessionId)
     try {
-      await this.flushSession(sessionId)
+      if (this.activeWriters.has(sessionId)) {
+        await this.flushSession(sessionId)
+      } else {
+        this.pendingBuffers.delete(sessionId)
+      }
     } finally {
       this.activeWriters.delete(sessionId)
       this.activeFences.delete(sessionId)
+      this.pendingBuffers.delete(sessionId)
       if (fence !== undefined) {
         await this.pool
           .query(
@@ -365,7 +491,35 @@ export class PgSessionLogStore {
     return this.activeWriters.has(sessionId) || this.acquiringWriters.has(sessionId)
   }
 
+  hasPending(sessionId: string): boolean {
+    const buf = this.pendingBuffers.get(sessionId)
+    return (buf !== undefined && buf.length > 0) || this.flushing.has(sessionId)
+  }
+
+  /**
+   * Synchronously buffer a pre-serialized immutable event without immediately flushing.
+   * Used by `TenantPgSessionHandle.enqueueLive()` so there is strictly ONE retry buffer
+   * (eliminating double-requeue on transient PG failures).
+   */
+  enqueuePrepared(sessionId: string, event: PreparedPgEvent): boolean {
+    if (!this.activeWriters.has(sessionId)) return false
+    let buf = this.pendingBuffers.get(sessionId)
+    if (!buf) {
+      buf = []
+      this.pendingBuffers.set(sessionId, buf)
+    }
+    buf.push(event)
+    return true
+  }
+
   async appendEvents(sessionId: string, events: readonly PgStoredEvent[]): Promise<void> {
+    if (events.length === 0) return
+    const now = Date.now()
+    const prepared = events.map((ev) => prepareStoredEvent(ev, now))
+    await this.appendPreparedEvents(sessionId, prepared)
+  }
+
+  async appendPreparedEvents(sessionId: string, events: readonly PreparedPgEvent[]): Promise<void> {
     if (events.length === 0) return
     if (!this.activeWriters.has(sessionId)) {
       throw Object.assign(new Error(`Write ownership lost: ${sessionId}`), {
@@ -381,84 +535,170 @@ export class PgSessionLogStore {
     await this.flushSession(sessionId)
   }
 
+  private async executeBatchWrite(
+    sessionId: string,
+    batch: readonly PreparedPgEvent[],
+    heldFence: number | undefined,
+  ): Promise<void> {
+    const seqs: number[] = []
+    const types: string[] = []
+    const timestamps: number[] = []
+    const payloads: string[] = []
+    const searchTexts: string[] = []
+    let maxSeq = 0
+    for (const ev of batch) {
+      seqs.push(ev.seq)
+      if (ev.seq > maxSeq) maxSeq = ev.seq
+      types.push(ev.eventType)
+      timestamps.push(ev.tsMs)
+      payloads.push(ev.payloadJson)
+      searchTexts.push(ev.searchText)
+    }
+    const nextEventCount = maxSeq + 1
+
+    if (heldFence !== undefined) {
+      // Fenced atomic CTE: only inserts events if this Worker still holds the latest owner_fence!
+      // Transaction-local `set_config('synchronous_commit', ...)` avoids extra round trips.
+      const { rowCount } = await this.pool.query(
+        `WITH cfg AS MATERIALIZED (
+           SELECT set_config('synchronous_commit', $10, true)
+         ),
+         guard AS (
+           UPDATE session_meta
+           SET event_count = GREATEST(event_count, $6),
+               lease_expires_at = NOW() + ($8::bigint * INTERVAL '1 millisecond'),
+               updated_at = NOW()
+           FROM cfg
+           WHERE session_id = $1 AND owner_fence = $7
+           RETURNING session_id
+         ),
+         ins AS (
+           INSERT INTO session_events (session_id, seq, event_type, ts_ms, payload, search_text)
+           SELECT g.session_id, u.seq, u.event_type, u.ts_ms, u.payload::jsonb, u.search_text
+           FROM guard g
+           CROSS JOIN UNNEST($2::int[], $3::text[], $4::bigint[], $5::text[], $9::text[])
+             AS u(seq, event_type, ts_ms, payload, search_text)
+           ON CONFLICT (session_id, seq) DO NOTHING
+         )
+         SELECT session_id FROM guard`,
+        [
+          sessionId,
+          seqs,
+          types,
+          timestamps,
+          payloads,
+          nextEventCount,
+          heldFence,
+          this.leaseMs,
+          searchTexts,
+          this.eventSyncCommit,
+        ],
+      )
+      if (!rowCount || rowCount === 0) {
+        this.activeWriters.delete(sessionId)
+        this.activeFences.delete(sessionId)
+        this.pendingBuffers.delete(sessionId)
+        throw Object.assign(new Error(`Session write fence stale for ${sessionId} (fence=${heldFence})`), {
+          code: 'SESSION_FENCE_STALE',
+        })
+      }
+    } else {
+      await this.pool.query(
+        `WITH cfg AS MATERIALIZED (
+           SELECT set_config('synchronous_commit', $8, true)
+         ),
+         ins AS (
+           INSERT INTO session_events (session_id, seq, event_type, ts_ms, payload, search_text)
+           SELECT $1, u.seq, u.event_type, u.ts_ms, u.payload::jsonb, u.search_text
+           FROM cfg
+           CROSS JOIN UNNEST($2::int[], $3::text[], $4::bigint[], $5::text[], $7::text[])
+             AS u(seq, event_type, ts_ms, payload, search_text)
+           ON CONFLICT (session_id, seq) DO NOTHING
+         )
+         UPDATE session_meta
+         SET event_count = GREATEST(event_count, $6),
+             updated_at = NOW()
+         FROM cfg
+         WHERE session_id = $1`,
+        [sessionId, seqs, types, timestamps, payloads, nextEventCount, searchTexts, this.eventSyncCommit],
+      )
+    }
+  }
+
   async flushSession(sessionId: string): Promise<void> {
-    const existing = this.flushing.get(sessionId)
-    if (existing) await existing
+    // Loop until no concurrent flush is active so waiters never bypass a newly started batch (P1-2)
+    while (this.flushing.has(sessionId)) {
+      await this.flushing.get(sessionId)
+    }
 
     const buf = this.pendingBuffers.get(sessionId)
     if (!buf || buf.length === 0) return
-    const batch = buf.splice(0, buf.length)
 
+    // P0-1: NEVER fall through to unfenced SQL write if writer ownership / owner_fence was lost!
+    if (!this.activeWriters.has(sessionId)) {
+      this.pendingBuffers.delete(sessionId)
+      throw Object.assign(new Error(`Write ownership lost: ${sessionId}`), {
+        code: 'SESSION_OWNERSHIP_LOST',
+      })
+    }
+
+    const batch = buf.splice(0, buf.length)
     const heldFence = this.activeFences.get(sessionId)
 
     const p = (async () => {
-      const seqs: number[] = []
-      const types: string[] = []
-      const timestamps: number[] = []
-      const payloads: string[] = []
-      const searchTexts: string[] = []
-      const now = Date.now()
-      let maxSeq = 0
-      for (const ev of batch) {
-        seqs.push(ev.seq)
-        if (ev.seq > maxSeq) maxSeq = ev.seq
-        types.push(String(ev.type ?? 'unknown'))
-        timestamps.push(typeof ev.time === 'number' ? ev.time : typeof ev.timestamp === 'number' ? ev.timestamp : now)
-        payloads.push(JSON.stringify(ev).replace(/\\u0000/g, ''))
-        searchTexts.push(extractSearchText(ev))
-      }
-      const nextEventCount = maxSeq + 1
       try {
-        if (heldFence !== undefined) {
-          // Fenced atomic CTE: only inserts events if this Worker still holds the latest owner_fence!
-          const { rowCount } = await this.pool.query(
-            `WITH guard AS (
-               UPDATE session_meta
-               SET event_count = GREATEST(event_count, $6),
-                   lease_expires_at = NOW() + ($8::bigint * INTERVAL '1 millisecond'),
-                   updated_at = NOW()
-               WHERE session_id = $1 AND owner_fence = $7
-               RETURNING session_id
-             ),
-             ins AS (
-               INSERT INTO session_events (session_id, seq, event_type, ts_ms, payload, search_text)
-               SELECT g.session_id, u.seq, u.event_type, u.ts_ms, u.payload::jsonb, u.search_text
-               FROM guard g
-               CROSS JOIN UNNEST($2::int[], $3::text[], $4::bigint[], $5::text[], $9::text[])
-                 AS u(seq, event_type, ts_ms, payload, search_text)
-               ON CONFLICT (session_id, seq) DO NOTHING
-             )
-             SELECT session_id FROM guard`,
-            [sessionId, seqs, types, timestamps, payloads, nextEventCount, heldFence, this.leaseMs, searchTexts],
-          )
-          if (!rowCount || rowCount === 0) {
-            this.activeWriters.delete(sessionId)
-            this.activeFences.delete(sessionId)
-            throw Object.assign(new Error(`Session write fence stale for ${sessionId} (fence=${heldFence})`), {
-              code: 'SESSION_FENCE_STALE',
-            })
-          }
-        } else {
-          await this.pool.query(
-            `WITH ins AS (
-               INSERT INTO session_events (session_id, seq, event_type, ts_ms, payload, search_text)
-               SELECT $1, u.seq, u.event_type, u.ts_ms, u.payload::jsonb, u.search_text
-               FROM UNNEST($2::int[], $3::text[], $4::bigint[], $5::text[], $7::text[])
-                 AS u(seq, event_type, ts_ms, payload, search_text)
-               ON CONFLICT (session_id, seq) DO NOTHING
-             )
-             UPDATE session_meta
-             SET event_count = GREATEST(event_count, $6),
-                 updated_at = NOW()
-             WHERE session_id = $1`,
-            [sessionId, seqs, types, timestamps, payloads, nextEventCount, searchTexts],
-          )
-        }
+        await this.executeBatchWrite(sessionId, batch, heldFence)
       } catch (err) {
-        if ((err as { code?: string })?.code !== 'SESSION_FENCE_STALE') {
-          const cur = this.pendingBuffers.get(sessionId) ?? []
-          this.pendingBuffers.set(sessionId, [...batch, ...cur])
+        if ((err as { code?: string })?.code === 'SESSION_FENCE_STALE') {
+          this.pendingBuffers.delete(sessionId)
+          throw err
         }
+        // INV-HP-1: Never allow a non-transient PG data exception (SQLSTATE 22*, e.g. invalid jsonb)
+        // to poison and permanently wedge a session's persistence pipeline. Isolate item-by-item and
+        // tombstone ONLY genuinely un-persistable payloads while preserving valid sibling events.
+        if (isPgDataException(err)) {
+          for (let idx = 0; idx < batch.length; idx++) {
+            const item = batch[idx]!
+            try {
+              await this.executeBatchWrite(sessionId, [item], heldFence)
+            } catch (itemErr) {
+              if ((itemErr as { code?: string })?.code === 'SESSION_FENCE_STALE') {
+                this.pendingBuffers.delete(sessionId)
+                throw itemErr
+              }
+              if (isPgDataException(itemErr)) {
+                console.warn(
+                  `[storage-pg] Isolated poison event in session=${sessionId} seq=${item.seq} code=${String((itemErr as { code?: unknown }).code)}; persisting sanitized tombstone`,
+                )
+                const tombstone = buildSanitizedTombstone(item, itemErr)
+                try {
+                  await this.executeBatchWrite(sessionId, [tombstone], heldFence)
+                } catch (tombErr) {
+                  if ((tombErr as { code?: string })?.code === 'SESSION_FENCE_STALE') {
+                    this.pendingBuffers.delete(sessionId)
+                    throw tombErr
+                  }
+                  if (isPgDataException(tombErr)) {
+                    console.warn(
+                      `[storage-pg] Skipping un-persistable tombstone session=${sessionId} seq=${item.seq}: ${tombErr instanceof Error ? tombErr.message : String(tombErr)}`,
+                    )
+                  } else {
+                    const cur = this.pendingBuffers.get(sessionId) ?? []
+                    this.pendingBuffers.set(sessionId, [tombstone, ...batch.slice(idx + 1), ...cur])
+                    throw tombErr
+                  }
+                }
+              } else {
+                const cur = this.pendingBuffers.get(sessionId) ?? []
+                this.pendingBuffers.set(sessionId, [...batch.slice(idx), ...cur])
+                throw itemErr
+              }
+            }
+          }
+          return
+        }
+        const cur = this.pendingBuffers.get(sessionId) ?? []
+        this.pendingBuffers.set(sessionId, [...batch, ...cur])
         throw err
       }
     })()
@@ -643,11 +883,12 @@ export class PgSessionLogStore {
     const searchTexts: string[] = []
     const now = Date.now()
     for (const ev of events) {
-      seqs.push(ev.seq)
-      types.push(String(ev.type ?? 'unknown'))
-      timestamps.push(typeof ev.time === 'number' ? ev.time : typeof ev.timestamp === 'number' ? ev.timestamp : now)
-      payloads.push(JSON.stringify(ev).replace(/\\u0000/g, ''))
-      searchTexts.push(extractSearchText(ev))
+      const prepared = prepareStoredEvent(ev, now)
+      seqs.push(prepared.seq)
+      types.push(prepared.eventType)
+      timestamps.push(prepared.tsMs)
+      payloads.push(prepared.payloadJson)
+      searchTexts.push(prepared.searchText)
     }
     await client.query(
       `INSERT INTO session_events (session_id, seq, event_type, ts_ms, payload, search_text)

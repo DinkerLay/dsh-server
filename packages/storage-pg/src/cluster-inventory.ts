@@ -513,7 +513,7 @@ export class PgClusterRepository {
         `SELECT
            (SELECT COUNT(*)::text FROM users) AS total_users,
            (SELECT COUNT(*)::text FROM session_meta) AS total_sessions,
-           (SELECT COUNT(*)::text FROM session_events) AS total_events,
+           (SELECT COALESCE(SUM(event_count), 0)::text FROM session_meta) AS total_events,
            (SELECT COALESCE(SUM(byte_size), 0)::text FROM attachments) AS attachments_bytes`,
       ),
       this.pool.query<{

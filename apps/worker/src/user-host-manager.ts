@@ -34,6 +34,7 @@ import { QuotaConcurrencyManager } from '@dsh-server/quota'
 import {
   DshServerStore,
   PgAttachmentRepository,
+  PgSessionLogStore,
   PgStorageRepository,
   type UserQuota,
   type UserRecord,
@@ -302,6 +303,28 @@ function buildUserHostPatches(opts: {
     disablePlugin('ui-settings-account'),
     disablePlugin('ui-account-notifications'),
     disablePlugin('ui-settings-models'),
+    // Slim Per-User UserHost (INV-HP-6): browser UI assets & client module roster are served
+    // exclusively by Process-Shared Shell (Branch 1/2), and telemetry is collected by ClusterNodeReporter.
+    disablePlugin('otel'),
+    disablePlugin('session-telemetry-otel'),
+    disablePlugin('product-analytics'),
+    disablePlugin('ui-file-actions'),
+    disablePlugin('ui-context-menu'),
+    disablePlugin('ui-sidebar'),
+    disablePlugin('ui-sidebar-right'),
+    disablePlugin('ui-code-viewer'),
+    disablePlugin('ui-sidebar-documentpreview'),
+    disablePlugin('ui-sidebar-browser'),
+    disablePlugin('ui-sidebar-terminal'),
+    disablePlugin('ui-sidebar-files'),
+    disablePlugin('ui-settings'),
+    disablePlugin('ui-settings-general'),
+    disablePlugin('ui-device-info'),
+    disablePlugin('ui-conversation'),
+    disablePlugin('ui-approval'),
+    ...((process.env.DSH_DISABLE_AUTO_SESSION_TITLE ?? '').trim().toLowerCase() === 'true'
+      ? [disablePlugin('session-title-llm')]
+      : []),
     // Local file / SQLite backends replaced by our 4 tenant-bound Cloud Seams
     disablePlugin('session-persistence-jsonl'),
     disablePlugin('session-search-sqlite'),
@@ -522,6 +545,7 @@ export class UserHostManager {
   private activeBoots = 0
   private readonly bootWaiters: Array<() => void> = []
   private reaperTimer: NodeJS.Timeout | null = null
+  private leaseTimer: NodeJS.Timeout | null = null
   private draining = false
   private drainInFlight: Promise<void> | null = null
 
@@ -538,6 +562,29 @@ export class UserHostManager {
       void this.reapIdleHosts().catch((err) => logWarn('user-host-manager', 'reapIdleHosts failed', err))
     }, 60_000)
     this.reaperTimer.unref()
+    this.leaseTimer = setInterval(() => {
+      void this.renewAllHostLeases().catch((err) =>
+        logWarn('user-host-manager', `Batched lease renewal failed on node=${this.opts.nodeId}`, err),
+      )
+    }, 30_000)
+    this.leaseTimer.unref()
+  }
+
+  /** Single Worker-level batched `owner_fence` renewal across all loaded UserHost log stores. */
+  async renewAllHostLeases(): Promise<{ renewed: number; lostSessionIds: string[] }> {
+    const stores: PgSessionLogStore[] = []
+    for (const host of this.hosts.values()) {
+      if (host.persistence?.logStore) stores.push(host.persistence.logStore)
+    }
+    if (stores.length === 0) return { renewed: 0, lostSessionIds: [] }
+    const res = await PgSessionLogStore.renewLeasesForStores(this.opts.pool, this.opts.nodeId, stores)
+    if (res.lostSessionIds.length > 0) {
+      logWarn(
+        'user-host-manager',
+        `Lost owner_fence for ${res.lostSessionIds.length} session(s) on node=${this.opts.nodeId}: ${res.lostSessionIds.join(',')}`,
+      )
+    }
+    return res
   }
 
   getMaxConcurrentBoots(): number {
@@ -615,6 +662,24 @@ export class UserHostManager {
     }
   }
 
+  private readonly userInvalidationGen = new Map<string, number>()
+  private readonly userKickGen = new Map<string, number>()
+
+  invalidateUser(userId: string, forceEvict = false): void {
+    this.userInvalidationGen.set(userId, (this.userInvalidationGen.get(userId) ?? 0) + 1)
+    if (this.userInvalidationGen.size > 4096) {
+      const oldest = this.userInvalidationGen.keys().next().value
+      if (oldest !== undefined) this.userInvalidationGen.delete(oldest)
+    }
+    if (forceEvict) {
+      this.userKickGen.set(userId, (this.userKickGen.get(userId) ?? 0) + 1)
+      if (this.userKickGen.size > 4096) {
+        const oldest = this.userKickGen.keys().next().value
+        if (oldest !== undefined) this.userKickGen.delete(oldest)
+      }
+    }
+  }
+
   getIfLoaded(userId: string): UserHostInstance | undefined {
     return this.hosts.get(userId)
   }
@@ -641,6 +706,8 @@ export class UserHostManager {
   }
 
   private async createUserHost(user: UserRecord, quota: UserQuota): Promise<UserHostInstance> {
+    const startGen = this.userInvalidationGen.get(user.id) ?? 0
+    const startKickGen = this.userKickGen.get(user.id) ?? 0
     await this.acquireBootSlot()
     // Yield once so pending heartbeats, health probes, and PG TCP handshakes are never starved during cold-boot bursts.
     await new Promise<void>((r) => setImmediate(r))
@@ -648,6 +715,22 @@ export class UserHostManager {
       const inst = this.opts.createUserHostImpl
         ? await this.opts.createUserHostImpl(user, quota)
         : await this.createUserHostInner(user, quota)
+      // P2-3: If kick/reroute arrived while booting, dispose immediately so user cannot remain pinned here.
+      if ((this.userKickGen.get(user.id) ?? 0) !== startKickGen) {
+        this.hosts.delete(user.id)
+        await inst.dispose().catch(() => {})
+        throw new Error(`User ${user.id} was kicked or rerouted during UserHost boot`)
+      }
+      // P2-3: If invalidate_user arrived while booting, re-verify live user state from PG before exposing host.
+      if ((this.userInvalidationGen.get(user.id) ?? 0) !== startGen) {
+        const fresh = await this.opts.store.findUserById(user.id, { bypassCache: true })
+        if (!fresh || fresh.status !== 'active' || fresh.role !== user.role) {
+          this.hosts.delete(user.id)
+          await inst.dispose().catch(() => {})
+          throw new Error(`User ${user.id} was invalidated or disabled during UserHost boot`)
+        }
+        inst.updateQuota(fresh.quota)
+      }
       this.hosts.set(user.id, inst)
       return inst
     } finally {
@@ -723,6 +806,7 @@ export class UserHostManager {
       // 2. Seam 1: Tenant-bound PostgreSQL Session Persistence (owner_fence) + PG Full-Text Search
       persistence = new TenantPgSessionPersistenceService(hostCtx, this.opts.pool, user.id, this.opts.nodeId, {
         isNodeAlive,
+        disableLocalLeaseTimer: true,
       })
       new TenantPgSessionSearchService(hostCtx, persistence.logStore, user.id)
 
@@ -868,7 +952,6 @@ export class UserHostManager {
       },
     }
 
-    this.hosts.set(user.id, inst)
     return inst
   }
 
@@ -895,6 +978,7 @@ export class UserHostManager {
     // and so `inst.dispose()` flushes/releases PG owner_fence BEFORE deleting the Redis route (fixes P0-4 TOCTOU).
     if (inst) {
       this.hosts.delete(userId)
+      this.opts.quotaManager.invalidateDailyUsage(userId)
       await inst.dispose()
     }
     if (clearRedisRoute && this.opts.bus) {
@@ -1016,6 +1100,10 @@ export class UserHostManager {
     if (this.reaperTimer) {
       clearInterval(this.reaperTimer)
       this.reaperTimer = null
+    }
+    if (this.leaseTimer) {
+      clearInterval(this.leaseTimer)
+      this.leaseTimer = null
     }
     await this.drainAll(15_000, true)
   }

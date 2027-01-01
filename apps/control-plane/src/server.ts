@@ -937,7 +937,16 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
               let updated = await store.updateUser(uid, body)
               if (updated && body.quota && typeof body.quota === 'object') {
                 await store.updateQuota(uid, body.quota)
-                updated = (await store.findUserById(uid)) ?? updated
+                updated = (await store.findUserById(uid, { bypassCache: true })) ?? updated
+              }
+              if (updated) {
+                await bus
+                  .publishControl({
+                    type: 'invalidate_user',
+                    userId: uid,
+                    reason: body.quota ? 'quota_or_user_updated' : 'user_updated',
+                  })
+                  .catch((err) => logWarn('control-plane', `Failed broadcasting invalidate_user=${uid}`, err))
               }
               if (updated && (body.status === 'disabled' || body.password !== undefined || body.role !== undefined)) {
                 const reason =
@@ -953,9 +962,16 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
               return
             }
             if (method === 'DELETE') {
-              await bus.publishControl({ type: 'revoke_token', userId: uid })
-              await bus.publishControl({ type: 'kick_user', userId: uid, reason: 'user_deleted' })
               const ok = await store.deleteUser(uid)
+              await bus
+                .publishControl({ type: 'revoke_token', userId: uid })
+                .catch((err) => logWarn('control-plane', `Failed broadcasting revoke_token=${uid}`, err))
+              await bus
+                .publishControl({ type: 'kick_user', userId: uid, reason: 'user_deleted' })
+                .catch((err) => logWarn('control-plane', `Failed broadcasting kick_user=${uid}`, err))
+              await bus
+                .publishControl({ type: 'invalidate_user', userId: uid, reason: 'user_deleted' })
+                .catch((err) => logWarn('control-plane', `Failed broadcasting invalidate_user=${uid}`, err))
               sendJson(res, ok ? 200 : 404, { ok })
               return
             }
@@ -987,12 +1003,20 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
               allowedModels: body.allowedModels,
               isDefault: Boolean(body.isDefault ?? true),
             })
+            await bus
+              .publishControl({ type: 'invalidate_provider_key', scope: 'platform', provider: created.provider })
+              .catch((err) => logWarn('control-plane', 'Failed broadcasting invalidate_provider_key (create)', err))
             sendJson(res, 201, { key: created })
             return
           }
           const pkDel = /^platform-keys\/([^/]+)$/.exec(sub)
           if (pkDel && method === 'DELETE') {
             const ok = await store.deleteProviderKey(decodeURIComponent(pkDel[1]!), admin.user.id, true)
+            if (ok) {
+              await bus
+                .publishControl({ type: 'invalidate_provider_key', scope: 'platform' })
+                .catch((err) => logWarn('control-plane', 'Failed broadcasting invalidate_provider_key (delete)', err))
+            }
             sendJson(res, ok ? 200 : 404, { ok })
             return
           }
@@ -1095,6 +1119,24 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
     }),
   })
 
+  // P0-4: Subscribe Control Plane to cluster-wide cache invalidation events so logged-out /
+  // password-changed / demoted admin cookies are immediately rejected on `/api/ops/*`.
+  bus.onControl((ev) => {
+    if (ev.type === 'revoke_token') {
+      if (ev.tokenHash) {
+        store.invalidateAuthTokenHash(ev.tokenHash)
+      } else if (ev.userId) {
+        store.invalidateUserCache(ev.userId)
+      } else {
+        store.invalidateAuthCache()
+      }
+    } else if (ev.type === 'kick_user' || ev.type === 'invalidate_user') {
+      store.invalidateUserCache(ev.userId)
+    } else if (ev.type === 'invalidate_provider_key') {
+      store.invalidateProviderKeyCache(ev.scope === 'user' ? ev.userId : undefined)
+    }
+  })
+
   // Exceeds both Caddy 2 default upstream keepalive (120s) and Gateway upstreamAgent idle eviction (25s) (P1-1)
   server.keepAliveTimeout = 130_000
   server.headersTimeout = 131_000
@@ -1113,6 +1155,7 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
       server.close(() => resolve())
       server.closeAllConnections()
     })
+    await store.flushPendingWrites()
     await bus.close()
     await pool.end()
   }
