@@ -215,11 +215,26 @@ async function readCgroupV2MemoryCurrentMb(cgroupDir: string | null): Promise<nu
   }
 }
 
+let cachedCgroupDirPromise: Promise<string | null> | null = null
+
+function getCachedContainerCgroupV2Dir(): Promise<string | null> {
+  if (!cachedCgroupDirPromise) {
+    cachedCgroupDirPromise = resolveContainerCgroupV2Dir()
+  }
+  return cachedCgroupDirPromise
+}
+
 /** Detect this container's cgroup v2 memory limit in MiB (returns undefined outside a memory-limited container). */
 export async function detectContainerMemoryLimitMb(): Promise<number | undefined> {
-  const dir = await resolveContainerCgroupV2Dir()
+  const dir = await getCachedContainerCgroupV2Dir()
   const hostTotalMb = Math.round((os.totalmem() / (1024 * 1024)) * 10) / 10
   return readCgroupV2MemoryLimitMb(dir, hostTotalMb)
+}
+
+/** Read this container's live cgroup v2 working-set memory (`memory.current - inactive_file`) in MiB. */
+export async function detectContainerMemoryWorkingSetMb(): Promise<number | undefined> {
+  const dir = await getCachedContainerCgroupV2Dir()
+  return readCgroupV2MemoryCurrentMb(dir)
 }
 
 async function readProcStatTicks(): Promise<CpuTicks | null> {
@@ -310,6 +325,8 @@ export interface ClusterNodeReporterOptions {
   getStatus?: () => ClusterNodeStatus
   heartbeatIntervalMs?: number
   metricsIntervalMs?: number
+  /** Optional callback run after each periodic/manual metrics sample (e.g. Control Plane persisting Redis-only remote nodes). */
+  onMetricsSampled?: (info: { manual: boolean }) => Promise<void> | void
 }
 
 /**
@@ -543,7 +560,10 @@ export class ClusterNodeReporter {
       version: this.opts.version ?? '2.0.0',
       startedAt: this.startedAt,
       updatedAt: new Date().toISOString(),
-      metadata: counts.metadata,
+      metadata: {
+        ...(counts.metadata ?? {}),
+        pgMetricsPersisted: Boolean(this.clusterRepo),
+      },
     }
 
     const ops: Promise<unknown>[] = []
@@ -575,10 +595,17 @@ export class ClusterNodeReporter {
     return hb
   }
 
-  async sampleAndPersistMetrics(): Promise<NodeMetricsSampleInput> {
+  async sampleAndPersistMetrics(opts?: { manual?: boolean }): Promise<NodeMetricsSampleInput> {
     const sample = await this.collectSample(true)
     if (this.clusterRepo) {
       await this.clusterRepo.insertMetricsSample(sample)
+    }
+    if (this.opts.onMetricsSampled) {
+      try {
+        await this.opts.onMetricsSampled({ manual: Boolean(opts?.manual) })
+      } catch (err) {
+        logWarn('telemetry', `onMetricsSampled hook failed on node=${this.opts.nodeId}`, err)
+      }
     }
     return sample
   }

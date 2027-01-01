@@ -37,6 +37,8 @@ export interface AutoscalerConfig {
   workerScaleDownCooldownMs: number
   hostContentionCpuPct: number
   hostContentionMemPct: number
+  /** Consecutive ticks of SandboxVM contention before stepping down slots in split-VM mode (default: 3). */
+  sandboxContentionConsecutiveTicks?: number
 }
 
 function finiteNum(raw: unknown, fallback: number, min?: number, max?: number): number {
@@ -104,6 +106,7 @@ export function readDefaultAutoscaleConfig(env: NodeJS.ProcessEnv = process.env)
     workerScaleDownCooldownMs: Math.floor(finiteNum(env.DSH_AUTOSCALE_DOWN_COOLDOWN_MS, 120_000, 10_000)),
     hostContentionCpuPct: finiteNum(env.DSH_AUTOSCALE_CONTENTION_CPU_PCT, 82, 50, 99),
     hostContentionMemPct: finiteNum(env.DSH_AUTOSCALE_CONTENTION_MEM_PCT, 80, 50, 99),
+    sandboxContentionConsecutiveTicks: Math.floor(finiteNum(env.DSH_AUTOSCALE_SBX_CONTENTION_TICKS, 3, 1, 12)),
   }
 }
 
@@ -112,6 +115,9 @@ export const DEFAULT_AUTOSCALE_CONFIG: AutoscalerConfig = readDefaultAutoscaleCo
 export interface PolicyState {
   highWorkerTicks: number
   lowWorkerTicks: number
+  sandboxContentionTicks?: number
+  heavyContentionTicks?: number
+  lightContentionTicks?: number
   lastWorkerScaleUpAt: number
   lastWorkerScaleDownAt: number
   lastSandboxAdjustAt: number
@@ -121,6 +127,9 @@ export function createInitialPolicyState(): PolicyState {
   return {
     highWorkerTicks: 0,
     lowWorkerTicks: 0,
+    sandboxContentionTicks: 0,
+    heavyContentionTicks: 0,
+    lightContentionTicks: 0,
     lastWorkerScaleUpAt: 0,
     lastWorkerScaleDownAt: 0,
     lastSandboxAdjustAt: 0,
@@ -292,6 +301,52 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     maxWorkerElP99Ms < Math.max(40, Math.floor(config.workerScaleUpElP99Ms * 0.5)) &&
     avgAgentsPerWorker < Math.max(4, config.workerScaleUpAgentsPerWorker * 0.6)
 
+  const readContainerMemPct = (n: LiveNodeHeartbeat): number => {
+    const used = Number(n.containerMemUsedMb)
+    const lim = Number(n.containerMemLimitMb)
+    if (!Number.isFinite(used) || !Number.isFinite(lim) || lim <= 0 || used < 0) return 0
+    return Math.round((used / lim) * 1000) / 10
+  }
+
+  const heavyMaxContainerMemPct =
+    sandboxes.length > 0 ? Math.max(...sandboxes.map((sb) => readContainerMemPct(sb))) : 0
+  const lightMaxContainerMemPct =
+    lightSandboxes.length > 0 ? Math.max(...lightSandboxes.map((sb) => readContainerMemPct(sb))) : 0
+
+  const sandboxHostInContention =
+    allSandboxes.length > 0 &&
+    (sbxHostCpu >= config.hostContentionCpuPct || sbxHostMem >= config.hostContentionMemPct)
+  const heavyInContentionNow =
+    sandboxes.length > 0 && (sandboxHostInContention || heavyMaxContainerMemPct >= config.hostContentionMemPct)
+  const lightInContentionNow =
+    lightSandboxes.length > 0 && (sandboxHostInContention || lightMaxContainerMemPct >= config.hostContentionMemPct)
+
+  // Multi-tick per-tier hysteresis in split-VM mode (INV-H1 + P2-2): require sustained
+  // per-tier SandboxVM overload (default 3 ticks = 15s) before stepping down that tier's slots,
+  // preventing both 5s spike cliff-drops and cross-tier light<->heavy hysteresis bleed.
+  // Single-VM shared hosts retain immediate protection (including container RAM contention).
+  const sbxContentionThreshold = config.separateSandboxHost
+    ? Math.max(1, Math.floor(config.sandboxContentionConsecutiveTicks ?? 3))
+    : 1
+  if (config.separateSandboxHost) {
+    const prevHeavyTicks = input.state.heavyContentionTicks ?? input.state.sandboxContentionTicks ?? 0
+    const prevLightTicks = input.state.lightContentionTicks ?? input.state.sandboxContentionTicks ?? 0
+    nextState.heavyContentionTicks = heavyInContentionNow ? prevHeavyTicks + 1 : 0
+    nextState.lightContentionTicks = lightInContentionNow ? prevLightTicks + 1 : 0
+    nextState.sandboxContentionTicks = Math.max(nextState.heavyContentionTicks, nextState.lightContentionTicks)
+  } else {
+    nextState.heavyContentionTicks = 0
+    nextState.lightContentionTicks = 0
+    nextState.sandboxContentionTicks = 0
+  }
+  const sustainedHeavyContention = config.separateSandboxHost
+    ? heavyInContentionNow && (nextState.heavyContentionTicks ?? 0) >= sbxContentionThreshold
+    : heavyInContentionNow
+  const sustainedLightContention = config.separateSandboxHost
+    ? lightInContentionNow && (nextState.lightContentionTicks ?? 0) >= sbxContentionThreshold
+    : lightInContentionNow
+  const sustainedSbxContention = sustainedHeavyContention || sustainedLightContention
+
   const computeLightTarget = (): {
     lightNeedsMoreSlots: boolean
     lightSandboxTargetGlobal: number | null
@@ -311,8 +366,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
         return cap > 0 ? finiteNum(sb.activeSandboxes, 0, 0) / cap : 0
       }),
     )
-    const lContention = sbxHostCpu >= config.hostContentionCpuPct || sbxHostMem >= config.hostContentionMemPct
-    if (lContention) {
+    if (sustainedLightContention) {
       const target = Math.max(lightMin, Math.min(lightBase, lMax - 4))
       return lLimits.some((v) => v !== target)
         ? {
@@ -333,10 +387,11 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
       }
       return { lightNeedsMoreSlots: false, lightSandboxTargetGlobal: null, lightSandboxTargetPerUser: null }
     }
+    const lightHeadroomOk = sbxHostCpu < 78 && sbxHostMem < 78 && lightMaxContainerMemPct < 75
     const needsMore =
       lQueued > 0 || lUtil >= 0.75 || ((lRunning > 0 || lQueued > 0) && lightMaxQueueWaitP95Ms >= 500)
     const allowLightExpansion = config.separateSandboxHost || workerCalmForSandboxYield
-    if (needsMore && allowLightExpansion && sbxHostCpu < 75 && sbxHostMem < 75) {
+    if (needsMore && allowLightExpansion && lightHeadroomOk) {
       const target = Math.min(lightMax, lMin + 4)
       return target > lMin
         ? {
@@ -346,12 +401,32 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
           }
         : { lightNeedsMoreSlots: true, lightSandboxTargetGlobal: null, lightSandboxTargetPerUser: null }
     }
-    if (lRunning === 0 && lQueued === 0 && (lMax !== lightBase || lMin !== lightBase)) {
-      const target = lMax > lightBase ? Math.max(lightBase, lMax - 4) : Math.min(lightBase, lMin + 4)
+    // Smooth recovery back to base after earlier contention clamp whenever SandboxVM has headroom
+    if (config.separateSandboxHost && !lightInContentionNow && lightHeadroomOk && lMin < lightBase) {
+      const target = Math.min(lightBase, lMin + 4)
       return {
         lightNeedsMoreSlots: false,
         lightSandboxTargetGlobal: target,
         lightSandboxTargetPerUser: Math.min(target, lightPerUserBase),
+      }
+    }
+    if (lRunning === 0 && lQueued === 0 && (lMax !== lightBase || lMin !== lightBase)) {
+      // Never step UP toward base during active contention ticks 1..N-1 (P1-4); only allow stepping DOWN from >base.
+      if (lMax > lightBase) {
+        const target = Math.max(lightBase, lMax - 4)
+        return {
+          lightNeedsMoreSlots: false,
+          lightSandboxTargetGlobal: target,
+          lightSandboxTargetPerUser: Math.min(target, lightPerUserBase),
+        }
+      }
+      if (!lightInContentionNow && lMin < lightBase) {
+        const target = Math.min(lightBase, lMin + 4)
+        return {
+          lightNeedsMoreSlots: false,
+          lightSandboxTargetGlobal: target,
+          lightSandboxTargetPerUser: Math.min(target, lightPerUserBase),
+        }
       }
     }
     return { lightNeedsMoreSlots: false, lightSandboxTargetGlobal: null, lightSandboxTargetPerUser: null }
@@ -365,6 +440,10 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
       ((heavyRunning > 0 || heavyQueued > 0) && heavyMaxQueueWaitP95Ms >= 500))
 
   const defaultBootLimit = Math.max(2, Math.min(4, Math.floor(hostCores / 2)))
+  const anyBootThrottled = workers.some((w) => {
+    const b = (w.metadata as { maxConcurrentBoots?: unknown } | undefined)?.maxConcurrentBoots
+    return typeof b === 'number' && b < defaultBootLimit
+  })
 
   const sandboxNeedsGlobalTarget = (target: number): boolean =>
     sandboxes.length > 0 && sbxLimits.some((lim) => lim !== target)
@@ -384,49 +463,110 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     return { id: busiest.nodeId, maxUsers: Math.max(1, Math.floor(busiest.activeUsers / 3)) }
   }
 
-  const sandboxHostInContention =
-    allSandboxes.length > 0 &&
-    (sbxHostCpu >= config.hostContentionCpuPct || sbxHostMem >= config.hostContentionMemPct)
-
-  // Compute independent remote-sandbox target when split-VM mode is active
-  const splitVmSandboxClampTarget = (): { global: number | null; perUser: number | null } => {
-    if (!config.separateSandboxHost) return { global: null, perUser: null }
-    if (sandboxHostInContention) {
-      const nextSbx = Math.max(config.sandboxMinSlots, Math.min(config.sandboxBaseSlots, currentSandboxMaxGlobal - 2))
+  /**
+   * Independent SandboxVM Heavy Pool Reconciler (INV-H1 + P1-4).
+   * Used whenever `separateSandboxHost === true` across ALL AppVM regimes (1, 2, 2.5, 3, 4)
+   * so VM-1 load NEVER starves or locks remote VM-2 heavy sandboxes at `sandboxMinSlots`,
+   * while strictly honoring container working-set RAM (<75%) and never stepping UP during active contention.
+   */
+  const reconcileSplitVmHeavySandbox = (): { global: number | null; perUser: number | null; actionLabel: string } => {
+    if (!config.separateSandboxHost || sandboxes.length === 0) {
+      return { global: null, perUser: null, actionLabel: '' }
+    }
+    if (sustainedHeavyContention) {
+      const nextSbx = Math.max(config.sandboxMinSlots, currentSandboxMaxGlobal - 2)
       const emit = sandboxNeedsGlobalTarget(nextSbx)
-      return { global: emit ? nextSbx : null, perUser: emit ? Math.min(nextSbx, config.sandboxPerUserMin) : null }
-    }
-    if (sandboxNeedsMoreSlots && sbxHostCpu < 75 && sbxHostMem < 75) {
-      const nextSbx = Math.min(config.sandboxMaxSlots, currentSandboxMinGlobal + 2)
-      const emit = nextSbx > currentSandboxMinGlobal
       if (emit) nextState.lastSandboxAdjustAt = now
-      return { global: emit ? nextSbx : null, perUser: emit ? Math.min(nextSbx, config.sandboxPerUserMax) : null }
+      return {
+        global: emit ? nextSbx : null,
+        perUser: emit ? Math.min(nextSbx, config.sandboxPerUserMin) : null,
+        actionLabel: emit ? `remote Heavy->${nextSbx} (VM-2 contention ${nextState.heavyContentionTicks}t)` : '',
+      }
     }
-    return { global: null, perUser: null }
+    const heavyHeadroomOk = sbxHostCpu < 78 && sbxHostMem < 78 && heavyMaxContainerMemPct < 75
+    if (!heavyInContentionNow && heavyHeadroomOk) {
+      if (sandboxNeedsMoreSlots) {
+        const nextSbx = Math.min(config.sandboxMaxSlots, currentSandboxMinGlobal + 2)
+        const emit = nextSbx > currentSandboxMinGlobal
+        if (emit) nextState.lastSandboxAdjustAt = now
+        return {
+          global: emit ? nextSbx : null,
+          perUser: emit ? Math.min(nextSbx, config.sandboxPerUserMax) : null,
+          actionLabel: emit ? `remote Heavy->${nextSbx} (VM-2 queue/util expansion)` : '',
+        }
+      }
+      if (currentSandboxMinGlobal < config.sandboxBaseSlots) {
+        const nextSbx = Math.min(config.sandboxBaseSlots, currentSandboxMinGlobal + 2)
+        nextState.lastSandboxAdjustAt = now
+        return {
+          global: nextSbx,
+          perUser: Math.min(nextSbx, sandboxPerUserBase),
+          actionLabel: `remote Heavy->${nextSbx} (VM-2 base recovery)`,
+        }
+      }
+    }
+    if (
+      heavyRunning === 0 &&
+      heavyQueued === 0 &&
+      (currentSandboxMaxGlobal !== config.sandboxBaseSlots || currentSandboxMinGlobal !== config.sandboxBaseSlots)
+    ) {
+      if (currentSandboxMaxGlobal > config.sandboxBaseSlots) {
+        const nextSbx = Math.max(config.sandboxBaseSlots, currentSandboxMaxGlobal - 2)
+        return {
+          global: nextSbx,
+          perUser: Math.min(nextSbx, sandboxPerUserBase),
+          actionLabel: `remote Heavy->${nextSbx} (idle base)`,
+        }
+      }
+      if (!heavyInContentionNow && currentSandboxMinGlobal < config.sandboxBaseSlots) {
+        const nextSbx = Math.min(config.sandboxBaseSlots, currentSandboxMinGlobal + 2)
+        return {
+          global: nextSbx,
+          perUser: Math.min(nextSbx, sandboxPerUserBase),
+          actionLabel: `remote Heavy->${nextSbx} (idle base)`,
+        }
+      }
+    }
+    return { global: null, perUser: null, actionLabel: '' }
   }
 
   // ── REGIME 1: APP-HOST (OR SHARED-HOST) CONTENTION (CPU >= 82% or RAM >= 80%) ──
   if (hostCpuPct >= config.hostContentionCpuPct || hostMemPct >= config.hostContentionMemPct) {
     nextState.lowWorkerTicks = 0
-    const nextSbxSlots = Math.max(
+    const splitHeavy = reconcileSplitVmHeavySandbox()
+    const sharedNextSbxSlots = Math.max(
       config.sandboxMinSlots,
       Math.min(config.sandboxBaseSlots, currentSandboxMaxGlobal - 2),
     )
-    const shouldClampSbx = !config.separateSandboxHost || sandboxHostInContention
 
     // INV-3 HARD GUARD: High host CPU caused by Sandbox while Worker EL p99 is calm -> NEVER scale Workers!
     if (!workerGenuinelyBusy) {
       nextState.highWorkerTicks = 0
-      const emitSbx = shouldClampSbx && sandboxNeedsGlobalTarget(nextSbxSlots)
+      const emitSharedSbx = !config.separateSandboxHost && sandboxNeedsGlobalTarget(sharedNextSbxSlots)
+      const targetSbxGlobal = config.separateSandboxHost
+        ? splitHeavy.global
+        : emitSharedSbx
+          ? sharedNextSbxSlots
+          : null
+      const targetSbxPerUser = config.separateSandboxHost
+        ? splitHeavy.perUser
+        : emitSharedSbx
+          ? config.sandboxPerUserMin
+          : null
       const emitBoot = workerNeedsBootTarget(1)
+      const sbxNote = config.separateSandboxHost
+        ? splitHeavy.actionLabel
+          ? `${splitHeavy.actionLabel} & `
+          : ''
+        : `Sandbox->${sharedNextSbxSlots} & `
       return {
         regime: 'contention',
         scaleWorker: 'none',
-        sandboxTargetGlobal: emitSbx ? nextSbxSlots : null,
-        sandboxTargetPerUser: emitSbx ? config.sandboxPerUserMin : null,
+        sandboxTargetGlobal: targetSbxGlobal,
+        sandboxTargetPerUser: targetSbxPerUser,
         ...lightAdj,
         workerBootLimit: emitBoot ? 1 : null,
-        reason: `Host contention (CPU=${hostCpuPct}% RAM=${hostMemPct}%) with calm Workers (elP99=${maxWorkerElP99Ms}ms): clamped ${shouldClampSbx ? `Sandbox->${nextSbxSlots} & ` : ''}bootLimit=1 (INV-3 suppressed Worker scale-up)`,
+        reason: `Host contention (CPU=${hostCpuPct}% RAM=${hostMemPct}%) with calm Workers (elP99=${maxWorkerElP99Ms}ms): clamped ${sbxNote}bootLimit=1 (INV-3 suppressed Worker scale-up)`,
         metrics,
         nextState,
       }
@@ -440,8 +580,23 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
       nextState.highWorkerTicks >= config.workerScaleUpConsecutiveTicks &&
       now - nextState.lastWorkerScaleUpAt >= config.workerScaleUpCooldownMs
 
-    const emitMinSbx = shouldClampSbx && sandboxNeedsGlobalTarget(config.sandboxMinSlots)
+    const emitSharedMinSbx = !config.separateSandboxHost && sandboxNeedsGlobalTarget(config.sandboxMinSlots)
+    const targetSbxGlobal = config.separateSandboxHost
+      ? splitHeavy.global
+      : emitSharedMinSbx
+        ? config.sandboxMinSlots
+        : null
+    const targetSbxPerUser = config.separateSandboxHost
+      ? splitHeavy.perUser
+      : emitSharedMinSbx
+        ? config.sandboxPerUserMin
+        : null
     const emitBoot = workerNeedsBootTarget(1)
+    const sbxNote = config.separateSandboxHost
+      ? splitHeavy.actionLabel
+        ? `${splitHeavy.actionLabel}, `
+        : ''
+      : `clamped Sandbox->${config.sandboxMinSlots}, `
 
     if (canScaleUp) {
       nextState.highWorkerTicks = 0
@@ -450,13 +605,13 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
       return {
         regime: 'contention',
         scaleWorker: 'up',
-        sandboxTargetGlobal: emitMinSbx ? config.sandboxMinSlots : null,
-        sandboxTargetPerUser: emitMinSbx ? config.sandboxPerUserMin : null,
+        sandboxTargetGlobal: targetSbxGlobal,
+        sandboxTargetPerUser: targetSbxPerUser,
         ...lightAdj,
         workerBootLimit: emitBoot ? 1 : null,
         rebalanceSourceNodeId: rebal?.id,
         rebalanceMaxUsers: rebal?.maxUsers,
-        reason: `Contention with genuine Worker saturation (elP99=${maxWorkerElP99Ms}ms, RAM=${hostMemPct}%<75%): ${shouldClampSbx ? `clamped Sandbox->${config.sandboxMinSlots}, ` : ''}scaling Worker UP`,
+        reason: `Contention with genuine Worker saturation (elP99=${maxWorkerElP99Ms}ms, RAM=${hostMemPct}%<75%): ${sbxNote}scaling Worker UP`,
         metrics,
         nextState,
       }
@@ -465,11 +620,11 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     return {
       regime: 'contention',
       scaleWorker: 'none',
-      sandboxTargetGlobal: emitMinSbx ? config.sandboxMinSlots : null,
-      sandboxTargetPerUser: emitMinSbx ? config.sandboxPerUserMin : null,
+      sandboxTargetGlobal: targetSbxGlobal,
+      sandboxTargetPerUser: targetSbxPerUser,
       ...lightAdj,
       workerBootLimit: emitBoot ? 1 : null,
-      reason: `Host contention (CPU=${hostCpuPct}% RAM=${hostMemPct}%): clamped ${shouldClampSbx ? `Sandbox->${config.sandboxMinSlots} & ` : ''}bootLimit=1 to protect live sessions`,
+      reason: `Host contention (CPU=${hostCpuPct}% RAM=${hostMemPct}%): ${sbxNote}bootLimit=1 to protect live sessions`,
       metrics,
       nextState,
     }
@@ -481,7 +636,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     nextState.lowWorkerTicks = 0
 
     // Reclaim excess Sandbox slots back to base ONLY on shared single-VM host; in split-VM mode, tune VM-2 independently
-    const splitSbx = splitVmSandboxClampTarget()
+    const splitSbx = reconcileSplitVmHeavySandbox()
     const reclaimSandbox = config.separateSandboxHost
       ? splitSbx.global
       : sandboxes.length > 0 && currentSandboxMaxGlobal > config.sandboxBaseSlots
@@ -531,41 +686,80 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     }
   }
 
-  // ── REGIME 2.5 (SPLIT-VM ONLY): REMOTE SANDBOX-HOST CONTENTION WHILE APP-HOST IS CALM ──
-  if (config.separateSandboxHost && sandboxHostInContention) {
+  // ── REGIME 2.5: SANDBOX CONTENTION (SPLIT-VM REMOTE OVERLOAD OR SINGLE-VM CONTAINER RAM OVERLOAD) ──
+  const singleVmSandboxContainerContention =
+    !config.separateSandboxHost && (heavyInContentionNow || lightInContentionNow)
+  if (
+    (config.separateSandboxHost && (sandboxHostInContention || heavyInContentionNow || lightInContentionNow)) ||
+    singleVmSandboxContainerContention
+  ) {
     nextState.highWorkerTicks = 0
     nextState.lowWorkerTicks = 0
-    const nextSbxSlots = Math.max(
-      config.sandboxMinSlots,
-      Math.min(config.sandboxBaseSlots, currentSandboxMaxGlobal - 2),
-    )
-    const emitSbx = sandboxNeedsGlobalTarget(nextSbxSlots)
+    if (config.separateSandboxHost) {
+      const splitHeavy = reconcileSplitVmHeavySandbox()
+      return {
+        regime: 'sandbox_pressure',
+        scaleWorker: 'none',
+        sandboxTargetGlobal: splitHeavy.global,
+        sandboxTargetPerUser: splitHeavy.perUser,
+        ...lightAdj,
+        workerBootLimit: anyBootThrottled ? defaultBootLimit : null,
+        reason: sustainedSbxContention
+          ? `Remote Sandbox host sustained contention (heavy=${nextState.heavyContentionTicks}/${sbxContentionThreshold}t light=${nextState.lightContentionTicks}/${sbxContentionThreshold}t, CPU=${sbxHostCpu}% RAM=${sbxHostMem}%) while App host calm: ${splitHeavy.actionLabel || 'holding min slots'}`
+          : `Remote Sandbox host transient spike (heavy=${nextState.heavyContentionTicks}/${sbxContentionThreshold}t light=${nextState.lightContentionTicks}/${sbxContentionThreshold}t, CPU=${sbxHostCpu}% RAM=${sbxHostMem}%): hysteresis holding slots`,
+        metrics,
+        nextState,
+      }
+    }
+    const nextSingleSbx = Math.max(config.sandboxMinSlots, currentSandboxMaxGlobal - 2)
+    const emitSingleHeavy = sustainedHeavyContention && sandboxNeedsGlobalTarget(nextSingleSbx)
+    if (emitSingleHeavy) nextState.lastSandboxAdjustAt = now
     return {
       regime: 'sandbox_pressure',
       scaleWorker: 'none',
-      sandboxTargetGlobal: emitSbx ? nextSbxSlots : null,
-      sandboxTargetPerUser: emitSbx ? config.sandboxPerUserMin : null,
+      sandboxTargetGlobal: emitSingleHeavy ? nextSingleSbx : null,
+      sandboxTargetPerUser: emitSingleHeavy ? Math.min(nextSingleSbx, config.sandboxPerUserMin) : null,
       ...lightAdj,
-      workerBootLimit: null,
-      reason: `Remote Sandbox host contention (CPU=${sbxHostCpu}% RAM=${sbxHostMem}%) while App host calm (CPU=${hostCpuPct}%): clamped remote Sandbox->${nextSbxSlots}`,
+      workerBootLimit: anyBootThrottled ? defaultBootLimit : null,
+      reason: `Sandbox container working-set RAM contention (heavy=${heavyMaxContainerMemPct}%, light=${lightMaxContainerMemPct}%): stepping down slots`,
       metrics,
       nextState,
     }
   }
 
-  // ── REGIME 3: SANDBOX PRESSURE (Workers calm or separate Sandbox VM -> expand Sandbox slots!) ──
-  if (
-    (config.separateSandboxHost || workerCalmForSandboxYield) &&
-    (sandboxNeedsMoreSlots || lightNeedsMoreSlots) &&
-    sbxHostCpu < 75 &&
-    sbxHostMem < 75
-  ) {
+  // ── REGIME 3: SANDBOX PRESSURE (Workers calm or separate Sandbox VM -> expand Sandbox slots with container RAM guard!) ──
+  const heavyCanExpand =
+    sandboxNeedsMoreSlots && sbxHostCpu < 75 && sbxHostMem < 75 && heavyMaxContainerMemPct < 75
+  const lightCanExpand =
+    lightNeedsMoreSlots && sbxHostCpu < 78 && sbxHostMem < 78 && lightMaxContainerMemPct < 75
+  if ((config.separateSandboxHost || workerCalmForSandboxYield) && (heavyCanExpand || lightCanExpand)) {
     nextState.highWorkerTicks = 0
     nextState.lowWorkerTicks = 0
-    const nextSlots = sandboxNeedsMoreSlots
+    if (config.separateSandboxHost) {
+      const splitHeavy = reconcileSplitVmHeavySandbox()
+      if (splitHeavy.global !== null || lightAdj.lightSandboxTargetGlobal !== null) {
+        nextState.lastSandboxAdjustAt = now
+      }
+      return {
+        regime: 'sandbox_pressure',
+        scaleWorker: 'none',
+        sandboxTargetGlobal: splitHeavy.global,
+        sandboxTargetPerUser: splitHeavy.perUser,
+        ...lightAdj,
+        workerBootLimit: anyBootThrottled ? defaultBootLimit : null,
+        reason: splitHeavy.actionLabel
+          ? `Workers calm (elP99=${maxWorkerElP99Ms}ms) & Sandbox busy (queued=${totalSandboxQueued}, util=${Math.round(maxSandboxUtil * 100)}%): ${splitHeavy.actionLabel}`
+          : lightAdj.lightSandboxTargetGlobal !== null
+            ? `Light Sandbox tier busy (queued=${totalSandboxQueued}): adjusting Light Sandbox slots -> ${lightAdj.lightSandboxTargetGlobal}`
+            : `Sandbox at max slots (${config.sandboxMaxSlots}) while Workers remain calm`,
+        metrics,
+        nextState,
+      }
+    }
+    const nextSlots = heavyCanExpand
       ? Math.min(config.sandboxMaxSlots, currentSandboxMinGlobal + 2)
       : currentSandboxMinGlobal
-    const changed = sandboxNeedsMoreSlots && nextSlots > currentSandboxMinGlobal
+    const changed = heavyCanExpand && nextSlots > currentSandboxMinGlobal
     if (changed || lightAdj.lightSandboxTargetGlobal !== null) nextState.lastSandboxAdjustAt = now
     return {
       regime: 'sandbox_pressure',
@@ -573,7 +767,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
       sandboxTargetGlobal: changed ? nextSlots : null,
       sandboxTargetPerUser: changed ? config.sandboxPerUserMax : null,
       ...lightAdj,
-      workerBootLimit: null,
+      workerBootLimit: anyBootThrottled ? defaultBootLimit : null,
       reason: changed
         ? `Workers calm (elP99=${maxWorkerElP99Ms}ms) & Sandbox busy (queued=${totalSandboxQueued}, util=${Math.round(maxSandboxUtil * 100)}%): raising Heavy Sandbox slots -> ${nextSlots}`
         : lightAdj.lightSandboxTargetGlobal !== null
@@ -588,7 +782,12 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
   nextState.highWorkerTicks = 0
   let sandboxTargetGlobal: number | null = null
   let sandboxTargetPerUser: number | null = null
-  if (
+  if (config.separateSandboxHost) {
+    // Consistently reconcile split-VM heavy sandboxes even in calm balanced mode with light active traffic (P1-4)
+    const splitHeavy = reconcileSplitVmHeavySandbox()
+    sandboxTargetGlobal = splitHeavy.global
+    sandboxTargetPerUser = splitHeavy.perUser
+  } else if (
     sandboxes.length > 0 &&
     heavyRunning === 0 &&
     heavyQueued === 0 &&
@@ -604,11 +803,6 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
       sandboxTargetPerUser = sandboxPerUserBase
     }
   }
-
-  const anyBootThrottled = workers.some((w) => {
-    const b = (w.metadata as { maxConcurrentBoots?: unknown } | undefined)?.maxConcurrentBoots
-    return typeof b === 'number' && b < defaultBootLimit
-  })
 
   // INV-1 + INV-2 Scale-down check: ONLY autoscaled Workers (`dsh.autoscaled=true`) with ZERO active agents!
   const idleAutoscaledOnline = workers.filter(
@@ -868,6 +1062,15 @@ export class ClusterResourceCoordinator {
     }
     if (typeof patch.hostContentionMemPct === 'number' && Number.isFinite(patch.hostContentionMemPct)) {
       this.config.hostContentionMemPct = Math.max(50, Math.min(99, patch.hostContentionMemPct))
+    }
+    if (
+      typeof patch.sandboxContentionConsecutiveTicks === 'number' &&
+      Number.isFinite(patch.sandboxContentionConsecutiveTicks)
+    ) {
+      this.config.sandboxContentionConsecutiveTicks = Math.max(
+        1,
+        Math.min(12, Math.floor(patch.sandboxContentionConsecutiveTicks)),
+      )
     }
     if (typeof patch.tickIntervalMs === 'number' && Number.isFinite(patch.tickIntervalMs)) {
       this.config.tickIntervalMs = Math.max(2_000, Math.min(60_000, Math.floor(patch.tickIntervalMs)))

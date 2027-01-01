@@ -351,21 +351,24 @@ describe('INV-T2: Burst-Proof Balanced Sticky Worker Routing', () => {
 
   function createBusWithMockRedis(workers: LiveNodeHeartbeat[]) {
     const fakeRedis = new FakeRedis()
-    const bus = Object.create(RedisClusterBus.prototype) as RedisClusterBus & Record<string, unknown>
-    bus.redis = fakeRedis
-    bus.nodeCacheTtlMs = 1_000
-    bus.routeCacheTtlMs = 2_000
-    bus.allNodesCache = { nodes: workers, fetchedAt: Date.now() }
-    bus.allNodesInflight = null
-    bus.nodesCacheGen = 0
-    bus.routeCacheGlobalGen = 0
-    bus.routeCacheUserGen = new Map<string, number>()
-    bus.stickyRouteCache = new Map()
-    bus.recentAssignments = new Map()
-    bus.boundCountsCache = null
-    bus.boundCountsInflight = null
-    bus.boundCountsTtlMs = 2_000
-    bus.listLiveNodes = async () => workers
+    const bus = Object.create(RedisClusterBus.prototype) as RedisClusterBus
+    Object.assign(bus as unknown as Record<string, unknown>, {
+      redis: fakeRedis,
+      nodeCacheTtlMs: 1_000,
+      routeCacheTtlMs: 2_000,
+      allNodesCache: { nodes: workers, fetchedAt: Date.now() },
+      allNodesInflight: null,
+      nodesCacheGen: 0,
+      routeCacheGlobalGen: 0,
+      routeCacheUserGen: new Map<string, number>(),
+      stickyRouteCache: new Map(),
+      suspectNodesUntil: new Map<string, number>(),
+      recentAssignments: new Map(),
+      boundCountsCache: null,
+      boundCountsInflight: null,
+      boundCountsTtlMs: 2_000,
+      listLiveNodes: async () => workers,
+    })
     return { bus, fakeRedis }
   }
 
@@ -700,14 +703,17 @@ describe('INV-T5: Sandbox Outcome Separation & Ops Control Plane v2 UI', () => {
       makeWorkerHb('worker-1', { activeUsers: 50, eventLoopP99Ms: 10 }),
       makeWorkerHb('worker-2', { activeUsers: 0, eventLoopP99Ms: 10 }),
     ]
-    const bus = Object.create(RedisClusterBus.prototype) as RedisClusterBus & Record<string, unknown>
+    const bus = Object.create(RedisClusterBus.prototype) as RedisClusterBus
     const bound = new Map<string, number>([
       ['worker-1', 50],
       ['worker-2', 20],
     ])
     // Even if recentAssignments recorded 20 assignments 3s ago AND heartbeat already updated worker-2.activeUsers=20,
     // pickLeastLoadedNode MUST score worker-2 at 20 users (NOT 20+20=40!) and still pick worker-2 over worker-1 (50).
-    bus.recentAssignments = new Map([['worker-2', Array.from({ length: 20 }, () => Date.now())]])
+    Object.assign(bus as unknown as Record<string, unknown>, {
+      recentAssignments: new Map([['worker-2', Array.from({ length: 20 }, () => Date.now())]]),
+      suspectNodesUntil: new Map<string, number>(),
+    })
     workers[1]!.activeUsers = 20
     const picked = bus.pickLeastLoadedNode(workers, undefined, 'scaleout_u', bound)
     expect(picked?.nodeId).toBe('worker-2')

@@ -31,6 +31,7 @@ export {
   ClusterNodeReporter,
   countCpusetSpec,
   detectContainerMemoryLimitMb,
+  detectContainerMemoryWorkingSetMb,
   parseCgroupV2CpuStatUsageUsec,
   parseCgroupV2EffectiveCpus,
   parseCgroupV2WorkingSetBytes,

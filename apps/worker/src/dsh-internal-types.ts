@@ -86,6 +86,10 @@ export interface CordisTypertGatewayService {
   openWireStream?: (endpoint: string, payload: unknown, ...rest: unknown[]) => unknown
 }
 
+export interface CordisSessionControllerService {
+  cancel?: (request: { sessionId: string }) => unknown
+}
+
 function readService<T>(ctx: Context, key: string): T | undefined {
   const raw = (ctx as { get?: (k: string) => unknown }).get?.(key)
   if (raw === undefined || raw === null) return undefined
@@ -110,6 +114,10 @@ export function getWorkspaceControllerService(ctx: Context): CordisWorkspaceCont
 
 export function getTypertGatewayService(ctx: Context): CordisTypertGatewayService | undefined {
   return readService<CordisTypertGatewayService>(ctx, 'typertGateway')
+}
+
+export function getSessionControllerService(ctx: Context): CordisSessionControllerService | undefined {
+  return readService<CordisSessionControllerService>(ctx, 'sessionController')
 }
 
 export function subscribeCordisEvent(

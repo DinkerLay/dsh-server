@@ -892,6 +892,17 @@ async function runRealisticMultiTurnSession(opts: {
       })
 
       if (!turnOutcome.passed) {
+        const errLower = (turnOutcome.error ?? '').toLowerCase()
+        if (errLower.includes('timeout') || errLower.includes('stalled')) {
+          // INV-H5: Explicitly cancel abandoned server-side turn before tearing down WS so Worker
+          // releases `activeTurns` and stops wasted LLM/sandbox loops instead of creating orphan turns.
+          await Promise.race([
+            callDshRpc(opts.gatewayUrl, opts.token, 'session/cancel', {
+              request: { sessionId },
+            }).catch(() => undefined),
+            sleep(2_000),
+          ])
+        }
         lastError = `Turn ${turnIdx + 1}/${turnsTotal} (${turn.title}): ${turnOutcome.error ?? 'failed'}`
         break
       }

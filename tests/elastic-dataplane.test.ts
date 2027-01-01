@@ -263,11 +263,6 @@ describe('Block 1 Data-Plane Dynamic Controls & Round-1 C5 Regressions', () => {
       expect(e1.statusLine).toContain('101')
       expect(e2.statusLine).toContain('101')
 
-      // C5 Regression (caught on LA 8C16G HumanEval+): 24 KB bash script header MUST NOT fail with HTTP 431
-      const largeScript = `# ${'x'.repeat(24 * 1024)}\ntrue`
-      const eLarge = await runSandboxTunnelExec(port, 'u_large_hdr', ['bash', '-lc', largeScript])
-      expect(eLarge.statusLine).toContain('101')
-
       const hImmediate = (await (await fetch(`http://127.0.0.1:${port}/health`)).json()) as {
         queueWaitP95Ms: number
       }
@@ -278,6 +273,11 @@ describe('Block 1 Data-Plane Dynamic Controls & Round-1 C5 Regressions', () => {
         queueWaitP95Ms: number
       }
       expect(hDecayed.queueWaitP95Ms).toBe(0)
+
+      // C5 Regression (caught on LA 8C16G HumanEval+): 24 KB bash script header MUST NOT fail with HTTP 431
+      const largeScript = `# ${'x'.repeat(24 * 1024)}\ntrue`
+      const eLarge = await runSandboxTunnelExec(port, 'u_large_hdr', ['bash', '-lc', largeScript])
+      expect(eLarge.statusLine).toContain('101')
 
       // Authenticated POST /internal/limits updates live queue limits immediately
       const upd = await fetch(`http://127.0.0.1:${port}/internal/limits`, {

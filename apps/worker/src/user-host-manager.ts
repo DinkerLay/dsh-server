@@ -29,7 +29,12 @@ import {
 import { PROFILE_TEMPLATES } from '@deepseek-ai/dsh-official-bundles'
 import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol'
 import type pg from 'pg'
-import { detectContainerMemoryLimitMb, logWarn, type RedisClusterBus } from '@dsh-server/cluster-core'
+import {
+  detectContainerMemoryLimitMb,
+  detectContainerMemoryWorkingSetMb,
+  logWarn,
+  type RedisClusterBus,
+} from '@dsh-server/cluster-core'
 import { QuotaConcurrencyManager } from '@dsh-server/quota'
 import {
   DshServerStore,
@@ -55,7 +60,7 @@ import {
 } from './seams/session-persistence-pg-plugin.js'
 import { TenantPgAttachmentStore } from './seams/attachments-pg-plugin.js'
 import { TenantRemoteSandboxProvider } from './seams/remote-sandbox-plugin.js'
-import { mountTenantBridge } from './seams/tenant-bridge-plugin.js'
+import { mountTenantBridge, type CancelExpiredTurnsOptions } from './seams/tenant-bridge-plugin.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '../../..')
@@ -183,7 +188,7 @@ export async function prepareDshRuntimeOnce(opts: {
 }
 
 /** Patch layer for the Process-Shared Shell (Branch 1 static/plugins + Branch 2 index HTML). */
-function buildSharedShellPatches(trustedHosts: string[], port: number): CordisPatchLayer[] {
+export function buildSharedShellPatches(trustedHosts: string[], port: number): CordisPatchLayer[] {
   return [
     disablePlugin('webserver'),
     disablePlugin('authentication-token'),
@@ -213,6 +218,13 @@ function buildSharedShellPatches(trustedHosts: string[], port: number): CordisPa
     disablePlugin('config-editor'),
     disablePlugin('settings'),
     disablePlugin('settings-controller'),
+    // Symmetrically disable desktop/unused client-UI modules whose server RPCs are disabled in UserHost (P1-1)
+    disablePlugin('deepseek-chat-import'),
+    disablePlugin('action-cards'),
+    disablePlugin('client-ui-action-cards'),
+    disablePlugin('device-hub'),
+    disablePlugin('ui-device-info'),
+    disablePlugin('plugin-inventory'),
     enablePlugin('ui-sidebar-browser'),
     patchPluginConfig('web-startup', {
       host: '127.0.0.1',
@@ -254,7 +266,7 @@ export function resolveMockLlmModelConfig(env: NodeJS.ProcessEnv = process.env):
 }
 
 /** Patch layer for each isolated Per-User `UserHost` Cordis instance (Branch 3 dynamic traffic). */
-function buildUserHostPatches(opts: {
+export function buildUserHostPatches(opts: {
   trustedHosts: string[]
   port: number
   workspaceRoot: string
@@ -322,6 +334,57 @@ function buildUserHostPatches(opts: {
     disablePlugin('ui-device-info'),
     disablePlugin('ui-conversation'),
     disablePlugin('ui-approval'),
+    // Additional confirmed browser-only client-UI & unused desktop plugins (INV-H6);
+    // Shared Shell (Branches 1/2) serves all frontend UI assets, keeping server-side tools/APIs 100% intact.
+    disablePlugin('ui-theme'),
+    disablePlugin('ui-shortcuts'),
+    disablePlugin('ui-layout'),
+    disablePlugin('ui-responsive'),
+    disablePlugin('ui-react'),
+    disablePlugin('ui-slots'),
+    disablePlugin('ui-primitives'),
+    disablePlugin('ui-dockkit'),
+    disablePlugin('ui-renderer'),
+    disablePlugin('ui-session'),
+    disablePlugin('ui-chat'),
+    disablePlugin('ui-brand-official'),
+    disablePlugin('ui-attachment'),
+    disablePlugin('ui-file-drag'),
+    disablePlugin('ui-tool'),
+    disablePlugin('ui-cordis'),
+    disablePlugin('client-ui-action-cards'),
+    disablePlugin('ui-workspace'),
+    disablePlugin('ui-directory-picker-browse'),
+    disablePlugin('ui-directory-picker-native'),
+    disablePlugin('ui-input-trigger'),
+    disablePlugin('ui-commands'),
+    disablePlugin('ui-skill'),
+    disablePlugin('ui-agent-team'),
+    disablePlugin('ui-subagent'),
+    disablePlugin('ui-reference'),
+    disablePlugin('ui-secret-mask'),
+    disablePlugin('ui-jobs'),
+    disablePlugin('ui-schedule'),
+    disablePlugin('ui-session-panel'),
+    disablePlugin('ui-goal'),
+    disablePlugin('ui-message-feedback'),
+    disablePlugin('ui-model-selection'),
+    disablePlugin('ui-permission'),
+    disablePlugin('ui-agent-preset'),
+    disablePlugin('ui-settings-session-log'),
+    disablePlugin('ui-settings-shell'),
+    disablePlugin('ui-settings-agent-loop'),
+    disablePlugin('ui-settings-subagent'),
+    disablePlugin('ui-settings-web-search'),
+    disablePlugin('ui-plan'),
+    disablePlugin('ui-user-questions'),
+    disablePlugin('cordis-client-runner'),
+    disablePlugin('script-realm'),
+    disablePlugin('script-realm-iframe'),
+    disablePlugin('device-hub'),
+    disablePlugin('deepseek-chat-import'),
+    disablePlugin('action-cards'),
+    disablePlugin('plugin-inventory'),
     ...((process.env.DSH_DISABLE_AUTO_SESSION_TITLE ?? '').trim().toLowerCase() === 'true'
       ? [disablePlugin('session-title-llm')]
       : []),
@@ -506,7 +569,30 @@ export interface UserHostInstance {
   inFlightHttpRequests?: number
   beginHttpRequest?: () => () => void
   getWsCount: () => number
+  /** Timestamp when active WS count dropped to 0 (`null` while >= 1 WS is connected). */
+  zeroWsSince?: number | null
+  /** Last HTTP RPC activity timestamp (protects active headless HTTP/polling clients from false orphan cancel). */
+  lastHttpActivityAt?: number
+  /** Best-effort cancel & release for offline orphan or max-wall-clock turns (INV-H5). */
+  cancelExpiredTurns?: (params: CancelExpiredTurnsOptions) => number
   dispose: () => Promise<void>
+}
+
+export class WorkerMemoryPressureError extends Error {
+  readonly code = 'WORKER_MEMORY_PRESSURE'
+  readonly statusCode = 503
+  readonly retryAfterSec = 3
+
+  constructor(
+    readonly usedMb: number,
+    readonly limitMb: number,
+    readonly pct: number,
+  ) {
+    super(
+      `Worker container memory at ${pct.toFixed(1)}% (${Math.round(usedMb)}MB / ${Math.round(limitMb)}MB); rejecting new cold-boot to protect live sessions`,
+    )
+    this.name = 'WorkerMemoryPressureError'
+  }
 }
 
 export interface UserHostManagerOptions {
@@ -524,6 +610,16 @@ export interface UserHostManagerOptions {
   bus?: RedisClusterBus | null
   idleTtlMs?: number
   rebalanceIdleGraceMs?: number
+  /** Container working-set memory % threshold that tightens offline-host fast-reap (default 60). */
+  reapPressureMemPct?: number
+  /** Container working-set memory % hard ceiling rejecting NEW cold-boots with 503 (default 88, 0 disables). */
+  admissionMemPct?: number
+  /** Grace window before auto-cancelling active turns after ALL client WS connections close (default 600_000ms = 10m; 0 disables). */
+  orphanTurnGraceMs?: number
+  /** Hard wall-clock ceiling for any single active turn even with WS open (default 2_700_000ms = 45m; 0 disables). */
+  maxTurnWallMs?: number
+  /** Optional memory probe override for deterministic unit testing. */
+  memoryProbeImpl?: () => Promise<{ usedMb: number; limitMb?: number }>
   createUserHostImpl?: (user: UserRecord, quota: UserQuota) => Promise<UserHostInstance>
 }
 
@@ -532,6 +628,8 @@ export interface UserHostManagerOptions {
  *
  * - Lazy-creates `UserHost(userId)` on first Branch 3 request (`/api/*` or `/api/remote.mux`)
  * - Deduplicates concurrent wakeups for the same `userId`
+ * - Enforces container working-set RAM fast-reap (60%) + cold-boot anti-OOM admission guard (88%)
+ * - Sweeps orphan turns after WS disconnect grace + max-wall ceiling so zombie turns never pin memory
  * - Tracks live WebSocket connections, in-flight HTTP RPCs, and active prompt turns per user
  * - Automatically evicts idle hosts (`flush → release owner_fence → dispose → delete Redis route`)
  * - Supports instant `evict(userId)` (kick/reroute) and graceful `drainAll(timeoutMs)` (rolling deploy)
@@ -541,6 +639,10 @@ export class UserHostManager {
   private readonly booting = new Map<string, Promise<UserHostInstance>>()
   private readonly idleTtlMs: number
   private readonly rebalanceIdleGraceMs: number
+  private readonly reapPressureMemPct: number
+  private readonly admissionMemPct: number
+  private readonly orphanTurnGraceMs: number
+  private readonly maxTurnWallMs: number
   private maxConcurrentBoots: number
   private activeBoots = 0
   private readonly bootWaiters: Array<() => void> = []
@@ -557,10 +659,20 @@ export class UserHostManager {
     const rawGrace =
       opts.rebalanceIdleGraceMs ?? (envGraceRaw && envGraceRaw.length > 0 ? Number(envGraceRaw) : 15_000)
     this.rebalanceIdleGraceMs = Number.isFinite(rawGrace) && rawGrace >= 0 ? Math.floor(rawGrace) : 15_000
+    const rawReapPct = opts.reapPressureMemPct ?? Number(process.env.DSH_WORKER_REAP_MEM_PCT ?? 60)
+    this.reapPressureMemPct =
+      Number.isFinite(rawReapPct) && rawReapPct >= 30 && rawReapPct <= 95 ? rawReapPct : 60
+    const rawAdmPct = opts.admissionMemPct ?? Number(process.env.DSH_WORKER_ADMISSION_MEM_PCT ?? 88)
+    this.admissionMemPct =
+      rawAdmPct === 0 ? 0 : Number.isFinite(rawAdmPct) && rawAdmPct >= 50 && rawAdmPct <= 99 ? rawAdmPct : 88
+    const rawOrphanMs = opts.orphanTurnGraceMs ?? Number(process.env.DSH_ORPHAN_TURN_GRACE_MS ?? 600_000)
+    this.orphanTurnGraceMs = Number.isFinite(rawOrphanMs) && rawOrphanMs >= 0 ? Math.floor(rawOrphanMs) : 600_000
+    const rawMaxWallMs = opts.maxTurnWallMs ?? Number(process.env.DSH_MAX_TURN_WALL_MS ?? 2_700_000)
+    this.maxTurnWallMs = Number.isFinite(rawMaxWallMs) && rawMaxWallMs >= 0 ? Math.floor(rawMaxWallMs) : 2_700_000
     const autoBoots = Math.max(1, Math.min(4, Math.floor(os.cpus().length / 2)))
     const rawBoots = Number(process.env.DSH_MAX_CONCURRENT_BOOTS ?? autoBoots)
     this.maxConcurrentBoots = Number.isFinite(rawBoots) && rawBoots >= 1 ? Math.min(8, Math.floor(rawBoots)) : autoBoots
-    // Check idle hosts at most every 30s (faster when idleTtlMs is short) so rotating-user memory stays bounded.
+    // Check idle hosts & orphan turns at most every 30s (faster when idleTtlMs is short) so rotating-user memory stays bounded.
     const reaperIntervalMs = Math.min(30_000, Math.max(5_000, Math.floor(this.idleTtlMs / 2)))
     this.reaperTimer = setInterval(() => {
       void this.reapIdleHosts().catch((err) => logWarn('user-host-manager', 'reapIdleHosts failed', err))
@@ -572,6 +684,52 @@ export class UserHostManager {
       )
     }, 30_000)
     this.leaseTimer.unref()
+  }
+
+  private async sampleMemoryUsage(): Promise<{ usedMb: number; limitMb?: number; pct: number }> {
+    if (this.opts.memoryProbeImpl) {
+      const probed = await this.opts.memoryProbeImpl()
+      const limitMb = typeof probed.limitMb === 'number' && probed.limitMb > 0 ? probed.limitMb : undefined
+      const usedMb = Math.max(0, Number(probed.usedMb) || 0)
+      return { usedMb, limitMb, pct: limitMb ? (usedMb / limitMb) * 100 : 0 }
+    }
+    if (!this.containerMemLimitProbed) {
+      this.containerMemLimitProbed = true
+      this.containerMemLimitMb = await detectContainerMemoryLimitMb().catch(() => undefined)
+    }
+    const rssMb = process.memoryUsage().rss / (1024 * 1024)
+    const cgroupMb =
+      this.containerMemLimitMb !== undefined
+        ? await detectContainerMemoryWorkingSetMb().catch(() => undefined)
+        : undefined
+    const usedMb = cgroupMb !== undefined ? cgroupMb : rssMb
+    const limitMb = this.containerMemLimitMb
+    return {
+      usedMb,
+      limitMb,
+      pct: limitMb && limitMb > 0 ? (usedMb / limitMb) * 100 : 0,
+    }
+  }
+
+  /**
+   * Cold-Boot Anti-OOM Admission Guard (INV-H3):
+   * Protects existing live sessions from container OOM kills when a rotating surge pushes
+   * working-set RAM >= `admissionMemPct` (default 88%). First attempts a synchronous offline
+   * idle reap; if still over threshold, rejects ONLY the new cold-boot with retryable 503.
+   */
+  private async checkColdBootAdmission(userId: string): Promise<void> {
+    if (this.admissionMemPct <= 0) return
+    let mem = await this.sampleMemoryUsage()
+    if (!mem.limitMb || mem.limitMb <= 0 || mem.pct < this.admissionMemPct) return
+    await this.reapIdleHosts().catch(() => 0)
+    mem = await this.sampleMemoryUsage()
+    if (mem.limitMb && mem.limitMb > 0 && mem.pct >= this.admissionMemPct) {
+      logWarn(
+        'user-host-manager',
+        `${this.opts.nodeId} rejecting cold-boot for user=${userId}: container working-set RAM ${mem.pct.toFixed(1)}% (${Math.round(mem.usedMb)}MB / ${Math.round(mem.limitMb)}MB, hosts=${this.hosts.size})`,
+      )
+      throw new WorkerMemoryPressureError(mem.usedMb, mem.limitMb, mem.pct)
+    }
   }
 
   /** Single Worker-level batched `owner_fence` renewal across all loaded UserHost log stores. */
@@ -734,6 +892,7 @@ export class UserHostManager {
     // Yield once so pending heartbeats, health probes, and PG TCP handshakes are never starved during cold-boot bursts.
     await new Promise<void>((r) => setImmediate(r))
     try {
+      await this.checkColdBootAdmission(user.id)
       const inst = this.opts.createUserHostImpl
         ? await this.opts.createUserHostImpl(user, quota)
         : await this.createUserHostInner(user, quota)
@@ -780,9 +939,11 @@ export class UserHostManager {
     let getUserPeer: () => PeerScope | null = () => null
     let getActiveTurnCount: () => number = () => 0
     let releaseAllActiveTurns: () => void = () => {}
+    let cancelExpiredTurns: (params: CancelExpiredTurnsOptions) => number = () => 0
     let liveQuota: UserQuota = quota
     let bridgeUpdateQuota: (nextQuota: UserQuota) => void = () => {}
     let lastActivityAt = Date.now()
+    let zeroWsSince: number | null = Date.now()
 
     const patches = [
       ...this.opts.runtime.basePatches,
@@ -820,9 +981,14 @@ export class UserHostManager {
         port: this.opts.port,
         onSocketOpened: () => {
           lastActivityAt = Date.now()
+          zeroWsSince = null
         },
         onSocketClosed: () => {
-          lastActivityAt = Date.now()
+          const nowTs = Date.now()
+          lastActivityAt = nowTs
+          if (webServer && webServer.activeUpgradeSocketCount === 0) {
+            zeroWsSince = nowTs
+          }
         },
       })
 
@@ -870,6 +1036,7 @@ export class UserHostManager {
       getUserPeer = bridge.getUserPeer
       getActiveTurnCount = bridge.getActiveTurnCount
       releaseAllActiveTurns = bridge.releaseAllActiveTurns
+      cancelExpiredTurns = bridge.cancelExpiredTurns
       bridgeUpdateQuota = bridge.updateQuota
     })
 
@@ -916,6 +1083,8 @@ export class UserHostManager {
     let inFlightHttpRequests = 0
     const readyAt = Date.now()
     lastActivityAt = readyAt
+    let lastHttpActivityAt = readyAt
+    zeroWsSince = webServer.activeUpgradeSocketCount === 0 ? readyAt : null
 
     const inst: UserHostInstance = {
       userId: user.id,
@@ -944,16 +1113,27 @@ export class UserHostManager {
       },
       beginHttpRequest: () => {
         inFlightHttpRequests++
-        lastActivityAt = Date.now()
+        const nowTs = Date.now()
+        lastActivityAt = nowTs
+        lastHttpActivityAt = nowTs
         let released = false
         return () => {
           if (released) return
           released = true
           inFlightHttpRequests = Math.max(0, inFlightHttpRequests - 1)
-          lastActivityAt = Date.now()
+          const doneTs = Date.now()
+          lastActivityAt = doneTs
+          lastHttpActivityAt = doneTs
         }
       },
       getWsCount: () => webServer.activeUpgradeSocketCount,
+      get zeroWsSince() {
+        return webServer.activeUpgradeSocketCount > 0 ? null : zeroWsSince
+      },
+      get lastHttpActivityAt() {
+        return lastHttpActivityAt
+      },
+      cancelExpiredTurns,
       dispose: async () => {
         this.hosts.delete(user.id)
         try {
@@ -1048,21 +1228,50 @@ export class UserHostManager {
   }
 
   private async reapIdleHostsInner(): Promise<number> {
-    if (!this.containerMemLimitProbed) {
-      this.containerMemLimitProbed = true
-      this.containerMemLimitMb = await detectContainerMemoryLimitMb().catch(() => undefined)
-    }
-    const rssMb = process.memoryUsage().rss / (1024 * 1024)
+    const mem = await this.sampleMemoryUsage()
     const underMemoryPressure =
-      typeof this.containerMemLimitMb === 'number' &&
-      this.containerMemLimitMb > 0 &&
-      rssMb >= this.containerMemLimitMb * 0.7
-    // Under container RAM pressure (>=70% of cgroup memory.max), tighten idle eviction strictly
-    // for completely offline hosts (0 WS, 0 active turns, 0 in-flight HTTP) to 30s so rotating-user
-    // clusters reclaim memory promptly without ever disturbing active sessions.
-    const effectiveIdleTtlMs = underMemoryPressure ? Math.min(this.idleTtlMs, 30_000) : this.idleTtlMs
+      typeof mem.limitMb === 'number' && mem.limitMb > 0 && mem.pct >= this.reapPressureMemPct
+    const highMemoryPressure =
+      typeof mem.limitMb === 'number' && mem.limitMb > 0 && mem.pct >= Math.max(this.reapPressureMemPct + 15, 80)
+    // Under container working-set RAM pressure (>=60% of cgroup memory.max, lowered from 70%),
+    // tighten idle eviction strictly for completely offline hosts (0 WS, 0 active turns, 0 in-flight HTTP)
+    // to 30s (or 15s above 80%) so rotating-user clusters reclaim memory well before hitting OOM ceilings.
+    const effectiveIdleTtlMs = highMemoryPressure
+      ? Math.min(this.idleTtlMs, Math.min(30_000, Math.max(this.rebalanceIdleGraceMs, 15_000)))
+      : underMemoryPressure
+        ? Math.min(this.idleTtlMs, 30_000)
+        : this.idleTtlMs
 
     const now = Date.now()
+    // INV-H5 + P1-3: Sweep offline orphan turns (past `orphanTurnGraceMs`) & runaway max-wall turns
+    // (`maxTurnWallMs`), while exempting both connected WS sessions AND active headless HTTP clients
+    // (`inFlightHttpRequests > 0` or recent HTTP polling activity).
+    if (this.orphanTurnGraceMs > 0 || this.maxTurnWallMs > 0) {
+      let totalSwept = 0
+      for (const inst of [...this.hosts.values()]) {
+        if (inst.activeTurns <= 0 || !inst.cancelExpiredTurns) continue
+        const wsCount = inst.getWsCount()
+        const inFlightHttp = inst.inFlightHttpRequests ?? 0
+        const allWsClosedSinceMs =
+          wsCount > 0 || inFlightHttp > 0
+            ? null
+            : Math.max(inst.zeroWsSince ?? 0, inst.lastHttpActivityAt ?? 0) || inst.lastActivityAt
+        const swept = inst.cancelExpiredTurns({
+          nowMs: now,
+          allWsClosedSinceMs,
+          orphanGraceMs: this.orphanTurnGraceMs,
+          maxTurnWallMs: this.maxTurnWallMs,
+        })
+        totalSwept += swept
+      }
+      if (totalSwept > 0) {
+        logWarn(
+          'user-host-manager',
+          `${this.opts.nodeId} orphan/wall-clock watchdog cancelled ${totalSwept} expired turn(s) (orphanGraceMs=${this.orphanTurnGraceMs}, maxWallMs=${this.maxTurnWallMs})`,
+        )
+      }
+    }
+
     let evicted = 0
     for (const [uid, inst] of [...this.hosts.entries()]) {
       if (
@@ -1077,7 +1286,7 @@ export class UserHostManager {
     }
     if (evicted > 0 && underMemoryPressure) {
       console.log(
-        `[user-host-manager] ${this.opts.nodeId} memory-pressure reap evicted=${evicted} idle host(s) (rss=${Math.round(rssMb)}MB / limit=${Math.round(this.containerMemLimitMb ?? 0)}MB, remaining=${this.hosts.size})`,
+        `[user-host-manager] ${this.opts.nodeId} memory-pressure reap evicted=${evicted} idle host(s) (mem=${Math.round(mem.usedMb)}MB / limit=${Math.round(mem.limitMb ?? 0)}MB [${mem.pct.toFixed(1)}%], remaining=${this.hosts.size})`,
       )
     }
     return evicted

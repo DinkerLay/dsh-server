@@ -19,6 +19,7 @@ import {
   getAgentPresetsService,
   getConnectionService,
   getDirectoryPickerService,
+  getSessionControllerService,
   getTypertGatewayService,
   getWorkspaceControllerService,
   subscribeCordisEvent,
@@ -81,6 +82,14 @@ const stripBlockedPresetRows = (rows: unknown): unknown => {
  *  - `agentPresets` strips disabled `tool-plugin-manager` so `session.create` works cleanly
  *  - Single-source Default-Deny RBAC + `QuotaConcurrencyManager` enforce all RPC boundaries!
  */
+export interface CancelExpiredTurnsOptions {
+  nowMs?: number
+  allWsClosedSinceMs: number | null
+  orphanGraceMs: number
+  maxTurnWallMs: number
+  cancelFallbackDelayMs?: number
+}
+
 export function mountTenantBridge(
   ctx: Context,
   opts: TenantBridgeOptions,
@@ -89,6 +98,7 @@ export function mountTenantBridge(
   updateQuota: (nextQuota: UserQuota) => void
   getActiveTurnCount: () => number
   releaseAllActiveTurns: () => void
+  cancelExpiredTurns: (params: CancelExpiredTurnsOptions) => number
 } {
   let cachedPeer: PeerScope | null = null
   const staticUserCtx: { readonly user: UserRecord; quota: UserQuota } = {
@@ -235,10 +245,10 @@ export function mountTenantBridge(
     }, 'tenant-bridge: bind user peer')
   })
 
-  // 5b. Authoritative turn lifecycle state (INV-T1: Single Source of Truth, declared before RPC hooks to avoid TDZ)
-  const activeTurnSessions = new Set<string>()
+  // 5b. Authoritative turn lifecycle state (INV-T1 + INV-H5: Single Source of Truth + Orphan/Max-Wall Watchdog)
+  const activeTurnSessions = new Map<string, { startedAt: number; lastActivityAt: number }>()
   const pendingStartTimers = new Map<string, NodeJS.Timeout>()
-  const cancelFallbackTimers = new Map<string, NodeJS.Timeout>()
+  const cancelFallbackTimers = new Map<string, { timer: NodeJS.Timeout; forced: boolean }>()
 
   const clearTimersFor = (sid: string): void => {
     const pt = pendingStartTimers.get(sid)
@@ -248,7 +258,7 @@ export function mountTenantBridge(
     }
     const ct = cancelFallbackTimers.get(sid)
     if (ct) {
-      clearTimeout(ct)
+      clearTimeout(ct.timer)
       cancelFallbackTimers.delete(sid)
     }
   }
@@ -272,11 +282,16 @@ export function mountTenantBridge(
   const markTurnActive = (sid: string, mode: 'pending' | 'started'): number => {
     const ct = cancelFallbackTimers.get(sid)
     if (ct) {
-      clearTimeout(ct)
+      clearTimeout(ct.timer)
       cancelFallbackTimers.delete(sid)
     }
-    const added = !activeTurnSessions.has(sid)
-    activeTurnSessions.add(sid)
+    const now = Date.now()
+    const existing = activeTurnSessions.get(sid)
+    const added = !existing
+    activeTurnSessions.set(sid, {
+      startedAt: existing?.startedAt ?? now,
+      lastActivityAt: now,
+    })
     let gen = pendingStartGen.get(sid) ?? 0
     if (mode === 'started') {
       const pt = pendingStartTimers.get(sid)
@@ -314,31 +329,88 @@ export function mountTenantBridge(
     return gen
   }
 
-  const armTurnCleanupFallback = (sid: string, delayMs: number): void => {
+  const armTurnCleanupFallback = (sid: string, delayMs: number, forced = false): void => {
     if (!activeTurnSessions.has(sid)) {
       if (admittedRootSessions.has(sid)) {
         opts.quotaManager.releaseRootSession(opts.user.id, sid)
       }
       return
     }
-    if (cancelFallbackTimers.has(sid)) return
+    const existing = cancelFallbackTimers.get(sid)
+    if (existing) {
+      if (!forced || existing.forced) return
+      // Upgrade a soft user-cancel fallback into a non-disarmable watchdog forced timer (P1-3)
+      clearTimeout(existing.timer)
+      cancelFallbackTimers.delete(sid)
+    }
     const timer = setTimeout(() => {
       cancelFallbackTimers.delete(sid)
       markTurnEnded(sid)
     }, delayMs)
     timer.unref()
-    cancelFallbackTimers.set(sid, timer)
+    cancelFallbackTimers.set(sid, { timer, forced })
+  }
+
+  const cancelExpiredTurns = (params: CancelExpiredTurnsOptions): number => {
+    if (activeTurnSessions.size === 0) return 0
+    const now = params.nowMs ?? Date.now()
+    const fallbackMs = Math.max(0, params.cancelFallbackDelayMs ?? 5_000)
+    let cancelled = 0
+
+    for (const [sid, info] of [...activeTurnSessions.entries()]) {
+      const hitMaxWall = params.maxTurnWallMs > 0 && now - info.startedAt >= params.maxTurnWallMs
+      const hitOrphanGrace =
+        params.orphanGraceMs > 0 &&
+        params.allWsClosedSinceMs !== null &&
+        now - params.allWsClosedSinceMs >= params.orphanGraceMs &&
+        now - info.startedAt >= params.orphanGraceMs
+      if (!hitMaxWall && !hitOrphanGrace) continue
+
+      let cancelDispatched = false
+      // Prefer direct agent.cancel(..., { keepInbox: false }) so abandoned queued inbox messages
+      // cannot immediately resurrect a newly cancelled orphan turn (P1-3).
+      try {
+        const agents = (ctx as { get?: (k: string) => unknown }).get?.('agents') as
+          | { get?: (id: string) => { cancel?: (reason: { kind: string }, opts?: { keepInbox?: boolean }) => void } | undefined }
+          | undefined
+        const agent = agents?.get?.(sid)
+        if (agent && typeof agent.cancel === 'function') {
+          agent.cancel({ kind: 'user' }, { keepInbox: false })
+          cancelDispatched = true
+        }
+      } catch {
+        // fall through to sessionController.cancel
+      }
+      if (!cancelDispatched) {
+        try {
+          const sc = getSessionControllerService(ctx)
+          if (sc && typeof sc.cancel === 'function') {
+            void Promise.resolve(sc.cancel({ sessionId: sid })).catch(() => {})
+            cancelDispatched = true
+          }
+        } catch {
+          // Session not attached or subagent-owned; fall back to forced turn cleanup
+        }
+      }
+      if (cancelDispatched && fallbackMs > 0) {
+        armTurnCleanupFallback(sid, fallbackMs, true)
+      } else {
+        markTurnEnded(sid)
+      }
+      cancelled++
+    }
+    return cancelled
   }
 
   const releaseAllActiveTurns = (): void => {
-    for (const sid of [...activeTurnSessions]) {
+    for (const sid of [...activeTurnSessions.keys()]) {
       markTurnEnded(sid)
     }
     for (const t of pendingStartTimers.values()) clearTimeout(t)
     pendingStartTimers.clear()
     pendingStartGen.clear()
     admittedRootSessions.clear()
-    for (const t of cancelFallbackTimers.values()) clearTimeout(t)
+    for (const entry of cancelFallbackTimers.values()) clearTimeout(entry.timer)
     cancelFallbackTimers.clear()
     opts.quotaManager.releaseAllUserSessions(opts.user.id)
   }
@@ -588,10 +660,13 @@ export function mountTenantBridge(
     } else if (evType === 'turn/end') {
       markTurnEnded(sid)
     } else if (activeTurnSessions.has(sid)) {
-      // Any ongoing streaming frame proves the turn is still live (e.g. steered turn) — clear stale cancel fallback (P1-2)
+      const entry = activeTurnSessions.get(sid)
+      if (entry) entry.lastActivityAt = Date.now()
+      // Any ongoing streaming frame proves a user-cancelled/steered turn is still live — clear ONLY soft
+      // (non-forced) cancel fallbacks; NEVER disarm forced orphan/max-wall watchdog timers (P1-3)!
       const ct = cancelFallbackTimers.get(sid)
-      if (ct) {
-        clearTimeout(ct)
+      if (ct && !ct.forced) {
+        clearTimeout(ct.timer)
         cancelFallbackTimers.delete(sid)
       }
       opts.quotaManager.touchSessionActivity(opts.user.id, sid)
@@ -655,6 +730,7 @@ export function mountTenantBridge(
     getUserPeer: () => cachedPeer,
     getActiveTurnCount: () => activeTurnSessions.size,
     releaseAllActiveTurns,
+    cancelExpiredTurns,
     updateQuota: (nextQuota: UserQuota) => {
       staticUserCtx.quota = nextQuota
     },

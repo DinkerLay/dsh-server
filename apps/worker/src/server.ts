@@ -43,7 +43,12 @@ import {
 } from './http-helpers.js'
 import { handleInternalRoutes } from './internal-routes.js'
 import { handleSelfServiceRoutes } from './self-service-routes.js'
-import { bootSharedShell, prepareDshRuntimeOnce, UserHostManager } from './user-host-manager.js'
+import {
+  bootSharedShell,
+  prepareDshRuntimeOnce,
+  UserHostManager,
+  WorkerMemoryPressureError,
+} from './user-host-manager.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '../../..')
@@ -119,6 +124,11 @@ async function loadFeatureBundles(): Promise<
  * - Branch 3 (dynamic): `/api/*`, `/api/remote.mux` -> lazy Per-User Cordis `UserHost`
  */
 export async function startWorkerServer(opts: WorkerServerOptions) {
+  // Each active Per-User Cordis UserHost registers 1 `exit` cleanup listener via `@deepseek-ai/dsh-subprocess-local`
+  // and cleanly unregisters it on `dispose()`; raise default Node threshold (10) to avoid false leak warnings (INV-H6).
+  if (typeof process.setMaxListeners === 'function') {
+    process.setMaxListeners(Math.max(process.getMaxListeners(), 256))
+  }
   getInternalSecret()
   getMasterKeySecret()
   await fsp.mkdir(opts.dshHome, { recursive: true, mode: 0o750 })
@@ -195,6 +205,13 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
 
   let nodeStatus: ClusterNodeStatus = 'online'
   let reporter: ClusterNodeReporter | null = null
+  let lastMemPressureHeartbeatAt = 0
+  const notifyMemoryPressureHeartbeat = () => {
+    const now = Date.now()
+    if (now - lastMemPressureHeartbeatAt < 1_000) return
+    lastMemPressureHeartbeatAt = now
+    void reporter?.pushHeartbeat().catch((err) => logWarn('worker', 'memory-pressure pushHeartbeat failed', err))
+  }
 
   const hasAnyAdmin = async (): Promise<boolean> => {
     const users = await store.listUsers()
@@ -310,7 +327,7 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
             res,
             503,
             { error: 'Worker node is draining; retry to failover to an online worker', code: 'WORKER_DRAINING' },
-            { 'retry-after': '2' },
+            { 'retry-after': '2', 'x-dsh-reject-before-exec': '1', 'x-dsh-reject-code': 'WORKER_DRAINING' },
           )
           return
         }
@@ -323,6 +340,22 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
           releaseHttp?.()
         }
       } catch (err) {
+        if (err instanceof WorkerMemoryPressureError) {
+          notifyMemoryPressureHeartbeat()
+          if (!res.headersSent) {
+            sendJson(
+              res,
+              503,
+              { error: err.message, code: err.code },
+              {
+                'retry-after': String(err.retryAfterSec),
+                'x-dsh-reject-before-exec': '1',
+                'x-dsh-reject-code': err.code,
+              },
+            )
+          }
+          return
+        }
         logWarn('worker', `Unhandled HTTP error on ${req.method ?? 'GET'} ${req.url ?? '/'}`, err)
         if (!res.headersSent) {
           sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) })
@@ -341,7 +374,9 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
           return
         }
         if (nodeStatus === 'draining' && !userHostManager.getIfLoaded(auth.user.id)) {
-          socket.end('HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nConnection: close\r\n\r\nworker draining')
+          socket.end(
+            'HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nX-DSH-Reject-Before-Exec: 1\r\nX-DSH-Reject-Code: WORKER_DRAINING\r\nConnection: close\r\n\r\nworker draining',
+          )
           return
         }
         const userHost = await userHostManager.acquire(auth.user, auth.quota)
@@ -352,6 +387,15 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
           releaseUpgrade?.()
         }
       } catch (err) {
+        if (err instanceof WorkerMemoryPressureError) {
+          notifyMemoryPressureHeartbeat()
+          if (!socket.destroyed) {
+            socket.end(
+              `HTTP/1.1 503 Service Unavailable\r\nRetry-After: ${err.retryAfterSec}\r\nX-DSH-Reject-Before-Exec: 1\r\nX-DSH-Reject-Code: ${err.code}\r\nConnection: close\r\n\r\nworker memory pressure`,
+            )
+          }
+          return
+        }
         logWarn('worker', `Unhandled WS upgrade error on ${req.url ?? '/'}`, err)
         if (!socket.destroyed) {
           socket.end('HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\ninternal error')

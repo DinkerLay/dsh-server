@@ -261,6 +261,68 @@ export class PgClusterRepository {
     }
   }
 
+  /** Batch-insert multiple node metric samples in chunked round-trips (used by Control Plane for Redis-only remote nodes). */
+  async insertMetricsSamplesBatch(samples: readonly NodeMetricsSampleInput[]): Promise<void> {
+    if (samples.length === 0) return
+    const colsPerRow = 28
+    const chunkSize = 500 // 500 * 28 = 14,000 params (well under PG's 65,535 bind-parameter ceiling)
+    for (let offset = 0; offset < samples.length; offset += chunkSize) {
+      const chunk = samples.slice(offset, offset + chunkSize)
+      const valuesSql: string[] = []
+      const params: unknown[] = []
+      for (let i = 0; i < chunk.length; i++) {
+        const p = chunk[i]!
+        const base = i * colsPerRow
+        const placeholders: string[] = []
+        for (let c = 1; c <= colsPerRow; c++) placeholders.push(`$${base + c}`)
+        valuesSql.push(`(${placeholders.join(',')})`)
+        params.push(
+          p.nodeId,
+          p.nodeRole,
+          p.activeUsers,
+          p.hostCpuPct,
+          p.load1m,
+          p.load5m,
+          p.load15m,
+          p.memTotalMb,
+          p.memUsedMb,
+          p.memAvailableMb,
+          p.memPct,
+          p.swapUsedMb,
+          p.nodeRssMb,
+          p.nodeHeapUsedMb,
+          p.nodeHeapTotalMb,
+          p.eventLoopP50Ms,
+          p.eventLoopP99Ms,
+          p.diskTotalGb,
+          p.diskUsedGb,
+          p.diskAvailGb,
+          p.diskPct,
+          p.activeWs,
+          p.activeAgents,
+          p.sandboxRunning,
+          p.sandboxQueued,
+          p.pgActiveConns,
+          p.pgTotalConns,
+          p.pgDbSizeMb,
+        )
+      }
+      await this.pool.query(
+        `INSERT INTO server_metrics_samples (
+           node_id, node_role, active_users,
+           host_cpu_pct, load_1m, load_5m, load_15m,
+           mem_total_mb, mem_used_mb, mem_available_mb, mem_pct, swap_used_mb,
+           node_rss_mb, node_heap_used_mb, node_heap_total_mb,
+           event_loop_p50_ms, event_loop_p99_ms,
+           disk_total_gb, disk_used_gb, disk_avail_gb, disk_pct,
+           active_ws, active_agents, sandbox_running, sandbox_queued,
+           pg_active_conns, pg_total_conns, pg_db_size_mb
+         ) VALUES ${valuesSql.join(', ')}`,
+        params,
+      )
+    }
+  }
+
   async queryMetricsHistory(opts: {
     range?: '1h' | '6h' | '24h' | '7d'
     nodeId?: string

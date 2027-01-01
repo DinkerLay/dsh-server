@@ -97,13 +97,14 @@ export interface GatewayServerOptions {
   loginBurstWindowMs?: number
   overloadElP99Ms?: number
   overloadMemPct?: number
+  overloadContainerMemPct?: number
   overloadCpuPct?: number
   upstreamIdleTimeoutMs?: number
 }
 
 const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 const SMALL_FAILOVER_BUFFER_BYTES = 1024 * 1024 // 1 MiB max buffer for pre-connect failover; larger bodies stream directly
-const PRE_CONNECT_ERROR_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH'])
+const PRE_CONNECT_ERROR_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH'])
 const LOAD_SHED_MUTATING_PATHS = new Set([
   '/api/session/create',
   '/api/session/prompt',
@@ -189,6 +190,11 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
   const loginBurstWindowMs = Math.floor(parseFiniteBound(opts.loginBurstWindowMs, 5_000, 1_000))
   const overloadElP99Ms = parseFiniteBound(opts.overloadElP99Ms ?? process.env.DSH_GATEWAY_OVERLOAD_EL_P99_MS, 250, 1)
   const overloadMemPct = parseFiniteBound(opts.overloadMemPct ?? process.env.DSH_GATEWAY_OVERLOAD_MEM_PCT, 92, 1)
+  const overloadContainerMemPct = parseFiniteBound(
+    opts.overloadContainerMemPct ?? process.env.DSH_GATEWAY_OVERLOAD_CONTAINER_MEM_PCT,
+    88,
+    1,
+  )
   const overloadCpuPct = parseFiniteBound(opts.overloadCpuPct ?? process.env.DSH_GATEWAY_OVERLOAD_CPU_PCT, 95, 1)
 
   let nodeStatus: ClusterNodeStatus = 'online'
@@ -246,12 +252,18 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
       const onlineShared = workers.filter((w) => w.status === 'online' && w.tier === 'shared')
       const overloaded =
         onlineShared.length > 0 &&
-        onlineShared.every(
-          (w) =>
+        onlineShared.every((w) => {
+          const containerMemPct =
+            typeof w.containerMemLimitMb === 'number' && w.containerMemLimitMb > 0
+              ? ((w.containerMemUsedMb ?? w.nodeRssMb) / w.containerMemLimitMb) * 100
+              : 0
+          return (
             w.eventLoopP99Ms >= overloadElP99Ms ||
             w.memPct >= overloadMemPct ||
-            (w.cpuPct >= overloadCpuPct && w.eventLoopP99Ms >= 100),
-        )
+            containerMemPct >= overloadContainerMemPct ||
+            (w.cpuPct >= overloadCpuPct && w.eventLoopP99Ms >= 100)
+          )
+        })
       cachedWorkerOverload = { checkedAt: now, overloaded }
       return overloaded
     } catch (err) {
@@ -334,6 +346,9 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
     ok: boolean
     retryable?: boolean
     preConnectError?: boolean
+    rejectBeforeExec?: boolean
+    rejectCode?: string
+    retryAfterHeader?: string
     staleReusedSocket?: boolean
     statusCode?: number
     payloadTooLarge?: boolean
@@ -347,6 +362,7 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
     bodyBuf: Buffer | null,
     metaHeaders: Record<string, string>,
     isIdempotent: boolean,
+    allowFailoverRetry = true,
   ): Promise<ProxyAttemptResult> => {
     return new Promise((resolve) => {
       const parsedReq = parseOriginFormRequestTarget(req.url)
@@ -395,15 +411,36 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
         (proxyRes) => {
           responseStarted = true
           const status = proxyRes.statusCode ?? 502
-          // ONLY idempotent methods may transparently retry on upstream 502/503; mutating requests NEVER replay!
-          if (isIdempotent && (status === 502 || status === 503)) {
+          const rejectBeforeExec =
+            status === 503 && String(proxyRes.headers['x-dsh-reject-before-exec'] ?? '') === '1'
+          const rejectCodeRaw = proxyRes.headers['x-dsh-reject-code']
+          const rejectCode = Array.isArray(rejectCodeRaw) ? rejectCodeRaw[0] : rejectCodeRaw
+          const retryAfterRaw = proxyRes.headers['retry-after']
+          const retryAfterHeader = Array.isArray(retryAfterRaw) ? retryAfterRaw[0] : retryAfterRaw
+          // Transparently retry on another Worker when:
+          //  - Idempotent methods receive upstream 502/503, OR
+          //  - Worker explicitly rejected BEFORE executing/booting a brand-new UserHost (`x-dsh-reject-before-exec: 1`,
+          //    e.g. WORKER_MEMORY_PRESSURE / WORKER_DRAINING) AND the request body was buffered (zero side effects!).
+          if (
+            allowFailoverRetry &&
+            ((isIdempotent && (status === 502 || status === 503)) || (rejectBeforeExec && bodyBuf !== null))
+          ) {
             proxyRes.resume()
-            finish({ ok: false, retryable: true, statusCode: status })
+            finish({
+              ok: false,
+              retryable: true,
+              rejectBeforeExec,
+              rejectCode,
+              retryAfterHeader,
+              statusCode: status,
+            })
             return
           }
           const outHeaders: http.OutgoingHttpHeaders = { ...proxyRes.headers, ...metaHeaders }
           delete outHeaders.connection
           delete outHeaders['keep-alive']
+          delete outHeaders['x-dsh-reject-before-exec']
+          delete outHeaders['x-dsh-reject-code']
           res.writeHead(status, proxyRes.statusMessage, outHeaders)
           proxyRes.pipe(res)
           proxyRes.once('end', () => finish({ ok: status < 500, statusCode: status }))
@@ -525,20 +562,30 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
     return null
   }
 
+  type UpgradeAttemptResult = {
+    connected: boolean
+    responseWritten?: boolean
+    preConnectError?: boolean
+    rejectBeforeExec?: boolean
+    rejectCode?: string
+    retryAfterHeader?: string
+  }
+
   const proxyUpgradeOnce = (
     req: IncomingMessage,
     clientSocket: Duplex,
     head: Buffer,
     targetBase: string,
     extraHeaders: Record<string, string>,
-  ): Promise<boolean> => {
+    allowPreExecRetry = true,
+  ): Promise<UpgradeAttemptResult> => {
     return new Promise((resolve) => {
       const parsedReq = parseOriginFormRequestTarget(req.url)
       if (!parsedReq) {
         if (!clientSocket.destroyed) {
           clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\ninvalid request target')
         }
-        resolve(false)
+        resolve({ connected: false })
         return
       }
       const upstreamBase = new URL(targetBase)
@@ -546,20 +593,25 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
       const upstream = net.connect({ host: upstreamBase.hostname, port })
 
       let settled = false
-      const fail = () => {
+      let socketConnected = false
+      const finish = (res: UpgradeAttemptResult) => {
         if (settled) return
         settled = true
-        upstream.destroy()
-        resolve(false)
+        resolve(res)
       }
 
-      upstream.once('error', fail)
-      upstream.setTimeout(10_000, fail)
+      const failBeforeConnect = () => {
+        upstream.destroy()
+        finish({ connected: false, preConnectError: !socketConnected })
+      }
+
+      upstream.once('error', failBeforeConnect)
+      upstream.setTimeout(10_000, failBeforeConnect)
 
       upstream.once('connect', () => {
-        upstream.setTimeout(0)
-        settled = true
-        upstream.off('error', fail)
+        socketConnected = true
+        upstream.off('error', failBeforeConnect)
+        upstream.off('timeout', failBeforeConnect)
 
         // Rebuild exact HTTP/1.1 Upgrade request with stripped external `x-dsh-*` + Gateway-signed identity headers
         const mergedHeaders: Record<string, string | string[]> = {
@@ -578,19 +630,106 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
         upstream.write(rawReq)
         if (head.length > 0) upstream.write(head)
 
-        upstream.pipe(clientSocket)
-        clientSocket.pipe(upstream)
+        // P1-2: Buffer ONLY the initial upstream HTTP response header block (<= 16 KiB) before piping
+        // to clientSocket so `HTTP/1.1 503` + `X-DSH-Reject-Before-Exec: 1` (draining / memory-pressure
+        // cold-boot guard) transparently CAS-fails over to a healthy sibling Worker without trapping WS!
+        const MAX_HANDSHAKE_HEADER_BYTES = 16 * 1024
+        const chunks: Buffer[] = []
+        let bufferedBytes = 0
 
-        const teardown = () => {
-          if (!upstream.destroyed) upstream.destroy()
-          if (!clientSocket.destroyed) clientSocket.destroy()
+        const detachHandshakeListeners = () => {
+          upstream.setTimeout(0)
+          upstream.off('timeout', onHandshakeAbort)
+          upstream.off('data', onHandshakeData)
+          upstream.off('error', onHandshakeAbort)
+          upstream.off('close', onHandshakeAbort)
+          clientSocket.off('close', onClientClosedDuringHandshake)
+          clientSocket.off('error', onClientClosedDuringHandshake)
         }
-        upstream.once('error', teardown)
-        upstream.once('close', teardown)
-        clientSocket.once('error', teardown)
-        clientSocket.once('close', teardown)
 
-        resolve(true)
+        const onClientClosedDuringHandshake = () => {
+          detachHandshakeListeners()
+          if (!upstream.destroyed) upstream.destroy()
+          finish({ connected: false })
+        }
+
+        const onHandshakeAbort = () => {
+          detachHandshakeListeners()
+          let wrote = false
+          if (bufferedBytes > 0 && !clientSocket.destroyed) {
+            clientSocket.end(Buffer.concat(chunks))
+            wrote = true
+          }
+          if (!upstream.destroyed) upstream.destroy()
+          finish({ connected: false, responseWritten: wrote })
+        }
+
+        const onHandshakeData = (chunk: Buffer) => {
+          chunks.push(chunk)
+          bufferedBytes += chunk.length
+          const combined = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks)
+          const headerEnd = combined.indexOf('\r\n\r\n')
+          if (headerEnd === -1 && bufferedBytes < MAX_HANDSHAKE_HEADER_BYTES) return
+
+          detachHandshakeListeners()
+          const headerBuf = headerEnd >= 0 ? combined.subarray(0, headerEnd) : combined
+          const remainder = headerEnd >= 0 ? combined.subarray(headerEnd + 4) : Buffer.alloc(0)
+          const headerText = headerBuf.toString('latin1')
+          const statusMatch = /^HTTP\/\d+\.\d+\s+(\d{3})/i.exec(headerText)
+          const statusCode = statusMatch ? Number(statusMatch[1]) : 0
+          const isRejectBeforeExec =
+            statusCode === 503 && /^x-dsh-reject-before-exec:\s*1\s*$/im.test(headerText)
+          const retryAfterMatch = /^retry-after:\s*([^\r\n]+)/im.exec(headerText)
+          const retryAfterHeader = retryAfterMatch?.[1]?.trim()
+          const rejectCodeMatch = /^x-dsh-reject-code:\s*([^\r\n]+)/im.exec(headerText)
+          const rejectCode = rejectCodeMatch?.[1]?.trim()
+
+          if (allowPreExecRetry && isRejectBeforeExec) {
+            if (!upstream.destroyed) upstream.destroy()
+            finish({
+              connected: false,
+              responseWritten: false,
+              rejectBeforeExec: true,
+              rejectCode,
+              retryAfterHeader,
+            })
+            return
+          }
+
+          if (!clientSocket.destroyed) {
+            // Strip internal x-dsh-reject-* headers before sending to external clients (P2-4)
+            if (headerEnd >= 0 && /^x-dsh-reject-(?:before-exec|code):/im.test(headerText)) {
+              const filteredLines = headerText
+                .split('\r\n')
+                .filter((line) => !/^x-dsh-reject-(?:before-exec|code):/i.test(line))
+              clientSocket.write(`${filteredLines.join('\r\n')}\r\n\r\n`, 'latin1')
+              if (remainder.length > 0) clientSocket.write(remainder)
+            } else {
+              clientSocket.write(combined)
+            }
+          }
+
+          upstream.pipe(clientSocket)
+          clientSocket.pipe(upstream)
+
+          const teardown = () => {
+            if (!upstream.destroyed) upstream.destroy()
+            if (!clientSocket.destroyed) clientSocket.destroy()
+          }
+          upstream.once('error', teardown)
+          upstream.once('close', teardown)
+          clientSocket.once('error', teardown)
+          clientSocket.once('close', teardown)
+
+          finish({ connected: statusCode === 101 || statusCode === 0, responseWritten: true })
+        }
+
+        upstream.on('data', onHandshakeData)
+        upstream.once('error', onHandshakeAbort)
+        upstream.once('close', onHandshakeAbort)
+        upstream.setTimeout(10_000, onHandshakeAbort)
+        clientSocket.once('close', onClientClosedDuringHandshake)
+        clientSocket.once('error', onClientClosedDuringHandshake)
       })
     })
   }
@@ -665,6 +804,7 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
             bodyBuf,
             { 'x-dsh-gateway-node': opts.nodeId },
             isIdempotent,
+            false,
           )
           if (!r.ok && isIdempotent && r.staleReusedSocket && bodyBuf !== null && !res.headersSent) {
             r = await proxyHttpOnce(
@@ -675,6 +815,7 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
               bodyBuf,
               { 'x-dsh-gateway-node': opts.nodeId },
               isIdempotent,
+              false,
             )
           }
           if (!r.ok && !r.payloadTooLarge && !res.headersSent) {
@@ -798,14 +939,28 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
           )
         }
 
+        // INV-H4 (Sub-100ms preConnect failover): if the pinned Worker refused TCP before connect
+        // (e.g. OOM crash / container restart), immediately mark it locally suspect for 5s and drop
+        // this user's local sticky route cache so this request AND concurrent peers fail over right away!
+        if (!attempt.ok && attempt.preConnectError) {
+          bus.markNodeSuspect(target.nodeId, 5_000)
+          if (user) bus.invalidateStickyRouteCache(user.id)
+        } else if (!attempt.ok && attempt.rejectBeforeExec && user) {
+          bus.invalidateStickyRouteCache(user.id)
+        }
+
         // Safe failover retry:
         // - Idempotent (GET/HEAD/OPTIONS): retry once on network error or upstream 502/503
-        // - Non-idempotent (POST/PUT/PATCH/DELETE): ONLY retry if body was buffered AND failed strictly pre-connect (zero bytes sent!)
+        // - Non-idempotent (POST/PUT/PATCH/DELETE): retry ONLY if body was buffered AND either:
+        //   (a) failed strictly pre-connect (zero bytes sent), OR
+        //   (b) Worker rejected strictly pre-execution (`x-dsh-reject-before-exec: 1`, e.g. memory pressure / draining).
         const canRetry =
           !attempt.ok &&
           !attempt.payloadTooLarge &&
           !res.headersSent &&
-          (isIdempotent ? Boolean(attempt.retryable) : bodyBuf !== null && Boolean(attempt.preConnectError))
+          (isIdempotent
+            ? Boolean(attempt.retryable)
+            : bodyBuf !== null && Boolean(attempt.preConnectError || attempt.rejectBeforeExec))
 
         if (canRetry) {
           const failedId = target.nodeId
@@ -824,6 +979,7 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
                 'x-dsh-failover-from': failedId,
               },
               isIdempotent,
+              false,
             )
           }
         }
@@ -838,7 +994,23 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
         }
 
         if (!attempt.ok && !attempt.payloadTooLarge && !res.headersSent) {
-          sendJson(res, 502, { error: 'Worker 节点暂时不可达，正在自动切换健康节点，请重试' })
+          if (attempt.rejectBeforeExec) {
+            const code = attempt.rejectCode || 'WORKER_MEMORY_PRESSURE'
+            sendJson(
+              res,
+              503,
+              {
+                error:
+                  code === 'WORKER_DRAINING'
+                    ? 'Cluster workers are currently draining; please retry shortly'
+                    : 'Cluster workers are temporarily at memory capacity; please retry shortly',
+                code,
+              },
+              { 'retry-after': attempt.retryAfterHeader ?? '3' },
+            )
+          } else {
+            sendJson(res, 502, { error: 'Worker 节点暂时不可达，正在自动切换健康节点，请重试' })
+          }
         }
       } catch (err) {
         if (err instanceof PayloadTooLargeError) {
@@ -900,20 +1072,31 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
           return
         }
 
-        let connected = await proxyUpgradeOnce(req, socket, head, target.endpointUrl, extraHeaders)
-        if (!connected && !socket.destroyed) {
+        let upgradeRes = await proxyUpgradeOnce(req, socket, head, target.endpointUrl, extraHeaders, true)
+        if (!upgradeRes.connected && (upgradeRes.preConnectError || upgradeRes.rejectBeforeExec) && !socket.destroyed) {
           const failedId = target.nodeId
+          if (upgradeRes.preConnectError) {
+            bus.markNodeSuspect(failedId, 5_000)
+          }
+          bus.invalidateStickyRouteCache(user.id)
           const retryTarget = await resolveWorkerForRequest(user, failedId)
           if (retryTarget && retryTarget.nodeId !== failedId) {
             totalFailovers++
-            connected = await proxyUpgradeOnce(req, socket, head, retryTarget.endpointUrl, extraHeaders)
+            upgradeRes = await proxyUpgradeOnce(req, socket, head, retryTarget.endpointUrl, extraHeaders, false)
           }
         }
 
-        if (connected) {
+        if (upgradeRes.connected) {
           trackSocket(user.id, socket)
-        } else if (!socket.destroyed) {
-          socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\nworker unreachable')
+        } else if (!upgradeRes.responseWritten && !socket.destroyed && !socket.writableEnded) {
+          if (upgradeRes.rejectBeforeExec) {
+            const retryAfter = upgradeRes.retryAfterHeader ?? '3'
+            socket.end(
+              `HTTP/1.1 503 Service Unavailable\r\nRetry-After: ${retryAfter}\r\nConnection: close\r\n\r\n${upgradeRes.rejectCode ?? 'worker memory pressure'}`,
+            )
+          } else {
+            socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\nworker unreachable')
+          }
         }
       } catch (err) {
         logWarn('gateway', 'Unhandled WS upgrade error', err)

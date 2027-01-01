@@ -1233,6 +1233,7 @@ describe('Block 2 Control-Plane Bidirectional Resource Coordinator, Docker Scale
       DSH_AUTOSCALE_SBX_PER_USER_MIN: '4',
       DSH_AUTOSCALE_SBX_PER_USER_MAX: '6',
       DSH_AUTOSCALE_UP_TICKS: '1',
+      DSH_AUTOSCALE_SBX_CONTENTION_TICKS: '1',
     })
     expect(splitCfg.separateSandboxHost).toBe(true)
     expect(splitCfg.sandboxPerUserMin).toBe(4)

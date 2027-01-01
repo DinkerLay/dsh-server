@@ -332,6 +332,8 @@ export class RedisClusterBus {
     string,
     { route: StickyUserRoute; cachedAt: number; lastRedisRefreshAt: number }
   >()
+  /** Short-lived local suspect window for workers that just refused TCP (`ECONNREFUSED`), compressing crash failover < 100ms (INV-H4). */
+  private readonly suspectNodesUntil = new Map<string, number>()
 
   constructor(private readonly redisUrl: string) {
     const rawNodeTtl = Number(process.env.DSH_REDIS_NODE_CACHE_MS ?? 1_000)
@@ -348,6 +350,51 @@ export class RedisClusterBus {
     this.redis.on('error', () => {
       // Errors are surfaced via ping / operations; avoid unhandled EventEmitter crashes
     })
+  }
+
+  markNodeSuspect(nodeId: string, ttlMs = 5_000): void {
+    if (!nodeId) return
+    const boundedTtl = Math.max(500, Math.min(30_000, Math.floor(ttlMs)))
+    if (this.suspectNodesUntil) {
+      this.suspectNodesUntil.set(nodeId, Date.now() + boundedTtl)
+    }
+    // Drop any cached sticky routes pointing to the newly-suspect node so other concurrent requests fail over immediately.
+    if (this.stickyRouteCache) {
+      for (const [uid, entry] of this.stickyRouteCache.entries()) {
+        if (entry.route.nodeId === nodeId) {
+          this.stickyRouteCache.delete(uid)
+        }
+      }
+    }
+  }
+
+  clearNodeSuspect(nodeId: string): void {
+    this.suspectNodesUntil?.delete(nodeId)
+  }
+
+  isNodeSuspect(nodeId: string, now = Date.now()): boolean {
+    const until = this.suspectNodesUntil?.get(nodeId)
+    if (until === undefined) return false
+    if (now >= until) {
+      this.suspectNodesUntil?.delete(nodeId)
+      return false
+    }
+    return true
+  }
+
+  /**
+   * Best-effort short Redis NX lock (`SET dsh:lock:<name> <owner> PX <ttlMs> NX`) for multi-CP
+   * coordination (e.g. preventing duplicate remote-node metrics writes).
+   */
+  async tryAcquireShortLock(lockName: string, ownerId: string, ttlMs: number): Promise<boolean> {
+    const boundedTtl = Math.max(1_000, Math.min(120_000, Math.floor(ttlMs)))
+    try {
+      const res = await this.redis.set(`dsh:lock:${lockName}`, ownerId, 'PX', boundedTtl, 'NX')
+      return res === 'OK'
+    } catch (err) {
+      logWarn('redis-bus', `tryAcquireShortLock(${lockName}) failed`, err)
+      return false
+    }
   }
 
   invalidateNodeCache(): void {
@@ -544,12 +591,15 @@ export class RedisClusterBus {
     tieBreakKey?: string,
     boundUsersByNode?: ReadonlyMap<string, number>,
   ): LiveNodeHeartbeat | null {
-    const candidates = nodes
+    const now = Date.now()
+    const allEligible = nodes
       .filter((n) => n.status === 'online' && n.tier === 'shared' && (!excludeNodeId || n.nodeId !== excludeNodeId))
       .sort((a, b) => a.nodeId.localeCompare(b.nodeId))
-    if (candidates.length === 0) return null
+    if (allEligible.length === 0) return null
+    // Prefer non-suspect nodes; only fall back to suspect nodes if every remaining candidate is suspect (INV-H4).
+    const nonSuspect = allEligible.filter((n) => !this.isNodeSuspect(n.nodeId, now))
+    const candidates = nonSuspect.length > 0 ? nonSuspect : allEligible
 
-    const now = Date.now()
     const scoreOf = (n: LiveNodeHeartbeat): number => {
       if (n.nodeRole === 'sandbox') {
         const meta = n.metadata as
@@ -572,11 +622,12 @@ export class RedisClusterBus {
           Math.floor(n.cpuPct / 15) * 5
         )
       }
-      // Worker selection (INV-T2): when Redis bound-user counts are available, `recordAssignment()`
-      // already updates `boundCountsCache` synchronously — so use `max(activeUsers, boundUsers)`
-      // without double-counting a 30s `recent` window on top of 5s heartbeats during scale-out (P1-4).
-      // Ignore minor healthy EL jitter (<=80ms) to eliminate 2:1 herd skew, while applying a steep
-      // protective cliff when a worker is genuinely degraded (elP99 >= 150ms or CPU >= 90%).
+      // Worker selection (INV-T2 + INV-H3):
+      // - Use `max(activeUsers, boundUsers)` without double-counting 30s recent window.
+      // - Ignore minor healthy EL jitter (<=80ms) while applying protective cliffs on degraded EL/CPU.
+      // - Incorporate Worker container working-set memory ratio (`containerMemUsedMb / containerMemLimitMb`)
+      //   with progressive avoidance at >=75% and a steep anti-OOM cliff at >=85% so new users route
+      //   to Workers with headroom instead of pushing hot Workers into OOM kills!
       const boundUsers = boundUsersByNode?.get(n.nodeId) ?? 0
       const effectiveUsers = boundUsersByNode
         ? Math.max(n.activeUsers, boundUsers)
@@ -588,11 +639,22 @@ export class RedisClusterBus {
             ? Math.floor((n.eventLoopP99Ms - 80) / 10) * 10
             : 0
       const cpuPenalty = (n.cpuPct >= 90 ? 300 : 0) + Math.floor(n.cpuPct / 20) * 3
+      const containerMemPct =
+        typeof n.containerMemLimitMb === 'number' && n.containerMemLimitMb > 0
+          ? ((n.containerMemUsedMb ?? n.nodeRssMb) / n.containerMemLimitMb) * 100
+          : 0
+      const containerMemPenalty =
+        containerMemPct >= 85
+          ? 500 + Math.round((containerMemPct - 85) * 25)
+          : containerMemPct >= 75
+            ? 80 + Math.round((containerMemPct - 75) * 22)
+            : 0
       return (
         effectiveUsers * 20 +
         n.activeAgents * 12 +
         elPenalty +
-        cpuPenalty
+        cpuPenalty +
+        containerMemPenalty
       )
     }
 
@@ -629,8 +691,8 @@ export class RedisClusterBus {
 
   /**
    * Resolve or atomically assign a sticky Worker node for `userId`.
-   * - If the existing route points to a live, online Worker, refreshes TTL and returns it.
-   * - If missing, dead, or draining (unless `allowDraining=true`), atomically CAS-switches
+   * - If the existing route points to a live, online, non-suspect Worker, refreshes TTL and returns it.
+   * - If missing, dead, draining, excluded, or locally suspect (`ECONNREFUSED`), atomically CAS-switches
    *   to the least-loaded online Worker so concurrent tabs/WS never split across nodes.
    */
   async resolveOrAssignWorker(
@@ -654,7 +716,7 @@ export class RedisClusterBus {
     const refreshIntervalMs = Math.min(300_000, Math.max(1_000, Math.floor((ttlSec * 1000) / 3)))
 
     // Hot path: serve active sticky route from short 2s local cache with ZERO Redis round trips
-    // as long as the pinned Worker is still `online` in the live node snapshot and not excluded.
+    // as long as the pinned Worker is still `online`, not excluded, and not locally suspect.
     const cachedEntry = this.stickyRouteCache.get(userId)
     if (
       !opts?.excludeNodeId &&
@@ -664,7 +726,7 @@ export class RedisClusterBus {
       nowMs - cachedEntry.cachedAt < this.routeCacheTtlMs
     ) {
       const node = byId.get(cachedEntry.route.nodeId)
-      if (node && node.status === 'online') {
+      if (node && node.status === 'online' && !this.isNodeSuspect(node.nodeId, nowMs)) {
         const route: StickyUserRoute = {
           ...cachedEntry.route,
           username: opts?.username ?? cachedEntry.route.username,
@@ -679,8 +741,9 @@ export class RedisClusterBus {
     let expectedOldNode = ''
     if (existing) {
       const node = byId.get(existing.nodeId)
-      const isExcluded = opts?.excludeNodeId && existing.nodeId === opts.excludeNodeId
-      if (node && node.status === 'online' && !isExcluded) {
+      const isExcluded = Boolean(opts?.excludeNodeId && existing.nodeId === opts.excludeNodeId)
+      const isSuspect = this.isNodeSuspect(existing.nodeId, nowMs)
+      if (node && node.status === 'online' && !isExcluded && !isSuspect) {
         const refreshed: StickyUserRoute = {
           ...existing,
           username: opts?.username ?? existing.username,
@@ -948,7 +1011,9 @@ export class RedisClusterBus {
             this.invalidateStickyRouteCache(parsed.userId)
           } else if (parsed.type === 'drain_node' || parsed.type === 'resume_node' || parsed.type === 'node_removed') {
             this.invalidateNodeCache()
-            if (parsed.type === 'drain_node' || parsed.type === 'node_removed') {
+            if (parsed.type === 'resume_node') {
+              this.clearNodeSuspect(parsed.nodeId)
+            } else if (parsed.type === 'drain_node' || parsed.type === 'node_removed') {
               this.invalidateStickyRouteCache()
             }
           }

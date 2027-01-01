@@ -1498,6 +1498,7 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
       config: {
         ...baseCfg,
         separateSandboxHost: true,
+        sandboxContentionConsecutiveTicks: 1,
         lightSandboxMinSlots: 8,
         lightSandboxPerUserMin: 16,
       },

@@ -24,6 +24,7 @@ import {
   SUPPORTED_LLM_PROVIDERS,
   type ClusterNodeRole,
   type ClusterNodeStatus,
+  type NodeMetricsSampleInput,
   type UserRecord,
 } from '@dsh-server/storage-pg'
 import { renderControlPlaneHtml, renderOpsLoginHtml } from './ui.js'
@@ -149,6 +150,47 @@ async function probeHttpEndpoint(url: string, timeoutMs = 4000): Promise<{ ok: b
     }
   } finally {
     clearTimeout(timer)
+  }
+}
+
+/**
+ * Strictly-validated tenant workspace directory teardown for `DELETE /api/ops/users/:uid` (INV-H6).
+ * - Rejects any non-single-segment `userId` (`.`, `..`, `/`, `\`, NUL) or canonical path escaping `usersRoot`.
+ * - Retries transient NFS `EBUSY`/`ENOTEMPTY`/`EAGAIN` locks briefly so Worker eviction finishes cleanly.
+ */
+export async function removeTenantWorkspaceDir(
+  usersRoot: string,
+  userId: string,
+  maxAttempts = 3,
+): Promise<{ removed: boolean; skipped?: string; error?: string }> {
+  if (!userId || userId === '.' || userId === '..' || /[/\\\0]/.test(userId)) {
+    return { removed: false, skipped: 'invalid_user_id' }
+  }
+  const canonicalRoot = path.resolve(usersRoot)
+  const targetDir = path.resolve(canonicalRoot, userId)
+  if (path.dirname(targetDir) !== canonicalRoot || !targetDir.startsWith(`${canonicalRoot}${path.sep}`)) {
+    return { removed: false, skipped: 'path_outside_users_root' }
+  }
+  let lastErr: unknown
+  const attempts = Math.max(1, Math.min(5, Math.floor(maxAttempts)))
+  for (let i = 0; i < attempts; i++) {
+    try {
+      await fsp.rm(targetDir, { recursive: true, force: true })
+      return { removed: true }
+    } catch (err) {
+      lastErr = err
+      const code = (err as NodeJS.ErrnoException)?.code ?? ''
+      if (code === 'ENOENT') return { removed: true }
+      if (i + 1 < attempts && (code === 'EBUSY' || code === 'ENOTEMPTY' || code === 'EAGAIN' || code === 'EPERM')) {
+        await new Promise((r) => setTimeout(r, 150 * (i + 1)))
+        continue
+      }
+      break
+    }
+  }
+  return {
+    removed: false,
+    error: lastErr instanceof Error ? lastErr.message : String(lastErr),
   }
 }
 
@@ -352,7 +394,10 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
 
         // Standard Prometheus exposition endpoint for K8s HPA / GCP MIG / Grafana scrapers
         if (pathname === '/metrics' && method === 'GET') {
-          const [liveNodes, autoStatus] = await Promise.all([bus.listLiveNodes(), coordinator.getStatus(false)])
+          const [liveNodes, autoStatus] = await Promise.all([
+            bus.listLiveNodes(undefined, { bypassCache: true }),
+            coordinator.getStatus(false),
+          ])
           const body = renderPrometheusMetrics(liveNodes, autoStatus)
           res.writeHead(200, {
             'content-type': 'text/plain; version=0.0.4; charset=utf-8',
@@ -894,7 +939,7 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
           }
 
           if (sub === 'metrics/sample' && method === 'POST') {
-            const sample = await reporter.sampleAndPersistMetrics()
+            const sample = await reporter.sampleAndPersistMetrics({ manual: true })
             sendJson(res, 200, { ok: true, sample })
             return
           }
@@ -967,16 +1012,53 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
             }
             if (method === 'DELETE') {
               const ok = await store.deleteUser(uid)
-              await bus
-                .publishControl({ type: 'revoke_token', userId: uid })
-                .catch((err) => logWarn('control-plane', `Failed broadcasting revoke_token=${uid}`, err))
-              await bus
-                .publishControl({ type: 'kick_user', userId: uid, reason: 'user_deleted' })
-                .catch((err) => logWarn('control-plane', `Failed broadcasting kick_user=${uid}`, err))
-              await bus
-                .publishControl({ type: 'invalidate_user', userId: uid, reason: 'user_deleted' })
-                .catch((err) => logWarn('control-plane', `Failed broadcasting invalidate_user=${uid}`, err))
-              sendJson(res, ok ? 200 : 404, { ok })
+              if (ok) {
+                await bus
+                  .publishControl({ type: 'revoke_token', userId: uid })
+                  .catch((err) => logWarn('control-plane', `Failed broadcasting revoke_token=${uid}`, err))
+                await bus
+                  .publishControl({ type: 'kick_user', userId: uid, reason: 'user_deleted' })
+                  .catch((err) => logWarn('control-plane', `Failed broadcasting kick_user=${uid}`, err))
+                await bus
+                  .publishControl({ type: 'invalidate_user', userId: uid, reason: 'user_deleted' })
+                  .catch((err) => logWarn('control-plane', `Failed broadcasting invalidate_user=${uid}`, err))
+                await bus
+                  .deleteUserRoute(uid)
+                  .catch((err) => logWarn('control-plane', `Failed deleting Redis route for user=${uid}`, err))
+                // P2-5: Terminate any live remote sandbox executions holding open handles on users/<uid> before rm
+                try {
+                  const execs = await bus.listSandboxExecs()
+                  const userActiveExecs = execs.filter(
+                    (e) => e.userId === uid && (e.status === 'running' || e.status === 'queued'),
+                  )
+                  await Promise.allSettled(
+                    userActiveExecs.map(async (ex) => {
+                      await bus.publishControl({
+                        type: 'kill_sandbox',
+                        execId: ex.execId,
+                        sandboxNodeId: ex.sandboxNodeId,
+                      })
+                      if (ex.sandboxEndpoint) {
+                        await fetch(
+                          `${ex.sandboxEndpoint}/internal/sandboxes/${encodeURIComponent(ex.execId)}/kill`,
+                          { method: 'POST', headers: buildServiceAuthHeaders() },
+                        ).catch(() => {})
+                      }
+                    }),
+                  )
+                } catch (err) {
+                  logWarn('control-plane', `Active sandbox kill sweep failed for deleted user=${uid}`, err)
+                }
+              }
+              let workspaceRemoved = false
+              if (ok) {
+                const rmRes = await removeTenantWorkspaceDir(opts.usersRoot, uid)
+                workspaceRemoved = rmRes.removed
+                if (!rmRes.removed && rmRes.error) {
+                  logWarn('control-plane', `NFS workspace cleanup warning for deleted user=${uid}: ${rmRes.error}`)
+                }
+              }
+              sendJson(res, ok ? 200 : 404, { ok, workspaceRemoved })
               return
             }
           }
@@ -1108,6 +1190,102 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
     })()
   })
 
+  // INV-H2 (Single-Ingress Telemetry): Air-gapped remote nodes (e.g. VM-2 sandboxes with ZERO DATABASE_URL)
+  // publish heartbeats strictly to Redis (`metadata.pgMetricsPersisted !== true`). Control Plane acts as
+  // the single DB ingress: every 30s (or on manual `/api/ops/metrics/sample`) it batch-persists their
+  // latest Redis heartbeats into PostgreSQL `cluster_nodes` + `server_metrics_samples` so `/ops` Charts
+  // 2/3/5 and single-sandbox filters have complete 7-day time-series without granting DB credentials to sandboxes.
+  const persistRemoteRedisOnlyMetrics = async (manual = false): Promise<number> => {
+    if (!manual) {
+      const acquired = await bus.tryAcquireShortLock('remote_metrics_persist', opts.nodeId, 27_000)
+      if (!acquired) return 0
+    }
+    const liveNodes = await bus.listLiveNodes(undefined, { bypassCache: true })
+    const nowMs = Date.now()
+    const remoteNodes = liveNodes.filter((n) => {
+      if (n.nodeId === opts.nodeId || n.status === 'offline') return false
+      const meta = n.metadata as { pgMetricsPersisted?: unknown } | undefined
+      if (meta?.pgMetricsPersisted === true) return false
+      const updatedMs = Date.parse(n.updatedAt)
+      if (Number.isFinite(updatedMs) && nowMs - updatedMs > 60_000) return false
+      return true
+    })
+    if (remoteNodes.length === 0) return 0
+
+    const samples: NodeMetricsSampleInput[] = remoteNodes.map((n) => {
+      const memTotalMb = Number.isFinite(n.memTotalMb) ? n.memTotalMb : 0
+      const memUsedMb = Number.isFinite(n.memUsedMb) ? n.memUsedMb : 0
+      const memAvailableMb = Math.max(0, Math.round((memTotalMb - memUsedMb) * 10) / 10)
+      // For sandbox containers, record container working-set RAM (`containerMemUsedMb`, including child `bwrap` procs)
+      // as `nodeRssMb` so single-node `/ops` charts reflect true container memory instead of only the Node shim.
+      const effectiveRssMb =
+        n.nodeRole === 'sandbox' && typeof n.containerMemUsedMb === 'number' && Number.isFinite(n.containerMemUsedMb)
+          ? n.containerMemUsedMb
+          : Number.isFinite(n.nodeRssMb)
+            ? n.nodeRssMb
+            : 0
+      return {
+        nodeId: n.nodeId,
+        nodeRole: n.nodeRole,
+        hostCpuPct: Number.isFinite(n.cpuPct) ? n.cpuPct : 0,
+        load1m: Number.isFinite(n.load1m) ? n.load1m : 0,
+        load5m: 0,
+        load15m: 0,
+        memTotalMb,
+        memUsedMb,
+        memAvailableMb,
+        memPct: Number.isFinite(n.memPct) ? n.memPct : 0,
+        swapUsedMb: 0,
+        nodeRssMb: effectiveRssMb,
+        nodeHeapUsedMb: 0,
+        nodeHeapTotalMb: 0,
+        eventLoopP50Ms: 0,
+        eventLoopP99Ms: Number.isFinite(n.eventLoopP99Ms) ? n.eventLoopP99Ms : 0,
+        diskTotalGb: 0,
+        diskUsedGb: 0,
+        diskAvailGb: 0,
+        diskPct: 0,
+        activeUsers: Math.max(0, Math.floor(Number(n.activeUsers) || 0)),
+        activeWs: Math.max(0, Math.floor(Number(n.activeWs) || 0)),
+        activeAgents: Math.max(0, Math.floor(Number(n.activeAgents) || 0)),
+        sandboxRunning: Math.max(0, Math.floor(Number(n.activeSandboxes) || 0)),
+        sandboxQueued: Math.max(0, Math.floor(Number(n.sandboxQueued) || 0)),
+        pgActiveConns: 0,
+        pgTotalConns: 0,
+        pgDbSizeMb: 0,
+      }
+    })
+
+    const results = await Promise.allSettled([
+      clusterRepo.insertMetricsSamplesBatch(samples),
+      ...remoteNodes.map((n) =>
+        clusterRepo.upsertNodeHeartbeat({
+          nodeId: n.nodeId,
+          nodeRole: n.nodeRole,
+          tenancyMode: n.tenancyMode,
+          tier: n.tier,
+          endpointUrl: n.endpointUrl,
+          hostname: n.hostname,
+          cpuCores: n.cpuCores,
+          memTotalMb: n.memTotalMb,
+          status: n.status,
+          activeUsers: n.activeUsers,
+          activeWs: n.activeWs,
+          activeAgents: n.activeAgents,
+          activeSandboxes: n.activeSandboxes,
+          version: n.version,
+          metadata: n.metadata,
+        }),
+      ),
+    ])
+    for (const r of results) {
+      if (r.status === 'rejected') {
+        logWarn('control-plane', 'Failed persisting remote Redis-only node metrics/heartbeat to PG', r.reason)
+      }
+    }
+    return samples.length
+  }
+
   const reporter = new ClusterNodeReporter({
     nodeId: opts.nodeId,
     nodeRole: 'control-plane',
@@ -1121,6 +1299,9 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
     getLiveCounts: () => ({
       metadata: { independentOfDsh: true },
     }),
+    onMetricsSampled: async ({ manual }) => {
+      await persistRemoteRedisOnlyMetrics(manual)
+    },
   })
 
   // P0-4: Subscribe Control Plane to cluster-wide cache invalidation events so logged-out /
