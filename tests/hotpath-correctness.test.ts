@@ -947,4 +947,55 @@ describe('Round-1 Adversarial Review Regressions (P0-1, P0-2, P1-1..P1-8, P2-2)'
     const freshNodes = await bus.listLiveNodes('worker')
     expect(freshNodes.map((n) => n.nodeId)).toEqual(['worker-2'])
   })
+
+  it('TenantPgStorageBackend default (debounceMs=0) flushes immediately on microtask via putRecordJson and coalesces in-flight bursts', async () => {
+    const written: Array<{ key: string; json: string }> = []
+    let releaseFirst!: () => void
+    let callIdx = 0
+    const fakeRepo = {
+      loadUnit: vi.fn(async () => ({ tables: { items: {} }, global: null, unitVersion: 1 })),
+      putRecordJson: vi.fn(async (_t: string, _u: string, _v: number, _tbl: string, key: string, json: string) => {
+        callIdx++
+        if (callIdx === 1) {
+          await new Promise<void>((r) => {
+            releaseFirst = r
+          })
+        }
+        written.push({ key, json })
+      }),
+      putRecord: vi.fn(async () => {
+        throw new Error('putRecordJson fast path should be used')
+      }),
+      deleteRecord: vi.fn(async () => {}),
+      deleteRecords: vi.fn(async () => {}),
+      setGlobal: vi.fn(async () => {}),
+    } as unknown as PgStorageRepository
+
+    // Default constructor (debounceMs=0)
+    const backend = new TenantPgStorageBackend(fakeRepo, 'u_hp')
+    const unit = await backend.kv.open({ name: 'fast', version: 1, tables: ['items'], hasGlobal: false })
+
+    // 1. Same-tick synchronous burst coalesces into ONE putRecordJson without waiting 200ms!
+    const t0 = Date.now()
+    const p1a = unit.putRecord('items', 'k1', { step: 1 })
+    const p1b = unit.putRecord('items', 'k1', { step: 2 })
+    // Yield microtask so first putRecordJson enters in-flight state
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(callIdx).toBe(1)
+
+    // 2. While first putRecordJson is in flight, 3 more writes to k1 coalesce into a single follow-up write!
+    const p2a = unit.putRecord('items', 'k1', { step: 3 })
+    const p2b = unit.putRecord('items', 'k1', { step: 4 })
+    const p2c = unit.putRecord('items', 'k1', { step: 5 })
+    releaseFirst()
+    await Promise.all([p1a, p1b, p2a, p2b, p2c])
+
+    expect(Date.now() - t0).toBeLessThan(100)
+    expect(written).toEqual([
+      { key: 'k1', json: '{"step":2}' },
+      { key: 'k1', json: '{"step":5}' },
+    ])
+    await backend.close()
+  })
 })

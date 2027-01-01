@@ -11,20 +11,16 @@ import {
 import { GLOBAL_KEY, GLOBAL_TABLE, serializePgJson, type PgStorageRepository } from '@dsh-server/storage-pg'
 
 function resolveKvDebounceMs(): number {
-  const raw = Number(process.env.DSH_STORAGE_KV_DEBOUNCE_MS ?? 200)
-  if (!Number.isFinite(raw)) return 200
+  const raw = Number(process.env.DSH_STORAGE_KV_DEBOUNCE_MS ?? 0)
+  if (!Number.isFinite(raw)) return 0
   return Math.max(0, Math.min(2_000, Math.floor(raw)))
 }
 
 interface PendingKvWrite {
   table: string
   key: string
-  value: unknown
+  json: string
   waiters: Array<{ resolve: () => void; reject: (err: unknown) => void }>
-}
-
-function snapshotKvValue(value: unknown): unknown {
-  return JSON.parse(serializePgJson(value ?? null))
 }
 
 /**
@@ -34,7 +30,8 @@ function snapshotKvValue(value: unknown): unknown {
  * so every native DSH storage domain (`workspace`, `session_projcache`, `message_feedback`)
  * persists directly to PostgreSQL `storage_kv` strictly partitioned by `tenant_id = userId`.
  * Eliminates `$DSH_HOME/storages/workspace.json` completely and coalesces rapid overwrites
- * of the same `(table, key)` (e.g. `session_projcache`) with strict linearizable put/delete/load/close ordering.
+ * of the same `(table, key)` (same-tick microtask + in-flight coalescing by default, with zero
+ * trailing-edge timer stall on sequential `await putRecord` calls) with strict linearizable ordering.
  */
 export class TenantPgStorageBackend implements StorageBackend {
   private readonly openUnits = new Map<string, KvUnit>()
@@ -68,6 +65,8 @@ export class TenantPgStorageBackend implements StorageBackend {
       let closingPromise: Promise<void> | null = null
       const pending = new Map<string, PendingKvWrite>()
       let flushTimer: NodeJS.Timeout | null = null
+      let microtaskScheduled = false
+      let inFlightOps = 0
       let flushChain: Promise<void> = Promise.resolve()
 
       const makeCompoundKey = (table: string, key: string): string => `${table}\u0000${key}`
@@ -78,12 +77,30 @@ export class TenantPgStorageBackend implements StorageBackend {
         }
       }
 
+      const scheduleMicrotaskDrain = (): void => {
+        if (microtaskScheduled || pending.size === 0) return
+        microtaskScheduled = true
+        queueMicrotask(() => {
+          microtaskScheduled = false
+          if (pending.size > 0) {
+            void flushSnapshot()
+          }
+        })
+      }
+
       const enqueueChainOp = <T>(op: () => Promise<T>): Promise<T> => {
+        inFlightOps += 1
         const run = flushChain.then(op)
         flushChain = run.then(
           () => undefined,
           () => undefined,
         )
+        void flushChain.finally(() => {
+          inFlightOps -= 1
+          if (inFlightOps === 0 && pending.size > 0 && this.debounceMs === 0) {
+            scheduleMicrotaskDrain()
+          }
+        })
         return run
       }
 
@@ -99,18 +116,30 @@ export class TenantPgStorageBackend implements StorageBackend {
         if (pending.size === 0) return flushChain
         const batch = [...pending.values()]
         pending.clear()
+        const useFastJson = typeof this.repo.putRecordJson === 'function'
         return enqueueChainOp(async () => {
           await Promise.all(
             batch.map(async (item) => {
               try {
-                await this.repo.putRecord(
-                  this.tenantId,
-                  descriptor.name,
-                  descriptor.version,
-                  item.table,
-                  item.key,
-                  item.value,
-                )
+                if (useFastJson) {
+                  await this.repo.putRecordJson(
+                    this.tenantId,
+                    descriptor.name,
+                    descriptor.version,
+                    item.table,
+                    item.key,
+                    item.json,
+                  )
+                } else {
+                  await this.repo.putRecord(
+                    this.tenantId,
+                    descriptor.name,
+                    descriptor.version,
+                    item.table,
+                    item.key,
+                    JSON.parse(item.json),
+                  )
+                }
                 for (const w of item.waiters) w.resolve()
               } catch (err) {
                 for (const w of item.waiters) w.reject(err)
@@ -128,22 +157,23 @@ export class TenantPgStorageBackend implements StorageBackend {
       }
 
       const enqueuePut = (table: string, key: string, value: unknown): Promise<void> => {
-        const snap = snapshotKvValue(value)
-        if (this.debounceMs === 0) {
-          return enqueueChainOp(() =>
-            this.repo.putRecord(this.tenantId, descriptor.name, descriptor.version, table, key, snap),
-          )
-        }
+        const json = serializePgJson(value ?? null)
         return new Promise<void>((resolve, reject) => {
           const ck = makeCompoundKey(table, key)
           const existing = pending.get(ck)
           if (existing) {
-            existing.value = snap
+            existing.json = json
             existing.waiters.push({ resolve, reject })
           } else {
-            pending.set(ck, { table, key, value: snap, waiters: [{ resolve, reject }] })
+            pending.set(ck, { table, key, json, waiters: [{ resolve, reject }] })
           }
-          if (!flushTimer) {
+          if (this.debounceMs === 0) {
+            // Leading-edge microtask + in-flight coalescing: zero 200ms timer stall on sequential awaits,
+            // while still coalescing synchronous bursts and any overwrites arriving during an in-flight PG write.
+            if (inFlightOps === 0) {
+              scheduleMicrotaskDrain()
+            }
+          } else if (!flushTimer) {
             flushTimer = setTimeout(() => {
               flushTimer = null
               void flushSnapshot()

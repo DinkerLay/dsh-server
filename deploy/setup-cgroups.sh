@@ -2,13 +2,13 @@
 # Idempotent systemd cgroup v2 parent slice provisioning for DSH Server v2 hard resource isolation.
 #
 # Creates three zero-overcommit cgroup v2 slices separating edge, database, and elastic compute:
-#   1. dsh-protected.slice — Tier 0 Edge & Control Plane (gateway, redis, caddy, control-plane; exclusive Core 0)
-#   2. dsh-db.slice        — Tier 0 Dedicated Database Plane (postgres; Core 1, CPUWeight=500, guaranteed 2.2 GiB)
-#   3. dsh-elastic.slice   — Tier 1 Dynamic Elastic Pool (worker-1..5, optional sandbox-1..2; Cores 1-3, CPUWeight=100)
+#   1. dsh-protected.slice — Tier 0 Edge & Control Plane (gateway, redis, caddy, control-plane; Core 0, CPUWeight=800)
+#   2. dsh-db.slice        — Tier 0 Dedicated Database Plane (postgres; separate 2.2 GiB memory cgroup; Core 0 CPUWeight=100 on 8vCPU, dedicated Cores 1-2 on 16+vCPU)
+#   3. dsh-elastic.slice   — Tier 1 Dynamic Elastic Pool (worker-1..5, optional sandbox-1..2; exclusive Cores 1-3 on 8vCPU, CPUWeight=100)
 #
 # Auto-detects true SMT sibling groups in numeric CPU order (`sort -V`) from
-# `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list` so Tier-0 Edge (`dsh-protected.slice`)
-# NEVER shares a physical CPU core with PostgreSQL or elastic Workers, and enforces MemoryLow + MemorySwapMax=0.
+# `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list`, isolates memory cgroups with MemoryLow + MemorySwapMax=0,
+# and keeps elastic Workers strictly off Core 0 while giving Workers full exclusive compute cores on 8-vCPU hosts.
 #
 # Usage:
 #   sudo bash deploy/setup-cgroups.sh
@@ -61,35 +61,49 @@ NUM_PHYS_CORES="${#CORE_GROUPS[@]}"
 
 if [[ -z "${DSH_PROTECTED_CPUS:-}" || -z "${DSH_DB_CPUS:-}" || -z "${DSH_ELASTIC_CPUS:-}" ]]; then
   if (( NUM_PHYS_CORES >= 8 )); then
+    # 16+ vCPU / 8+ physical cores: dedicated physical cores for Edge, DB, and Elastic Workers
     PROTECTED_CPUS="${CORE_GROUPS[0]}"
     DB_CPUS="${CORE_GROUPS[1]},${CORE_GROUPS[2]}"
     ELASTIC_CPUS="$(IFS=,; echo "${CORE_GROUPS[*]:3}")"
+    PROTECTED_CPU_WEIGHT=800
+    DB_CPU_WEIGHT=500
   elif (( NUM_PHYS_CORES >= 4 )); then
     # 8 vCPU / 4 physical cores:
-    #   Core 0     -> exclusively dsh-protected.slice (gateway, redis, caddy, control-plane)
-    #   Core 1     -> dsh-db.slice (postgres, CPUWeight=500)
-    #   Cores 1-3  -> dsh-elastic.slice (workers, CPUWeight=100; harvests idle Core 1 without ever touching Core 0)
+    #   Core 0 (0,4)   -> dsh-protected.slice (CPUWeight=800, 2.5G) + dsh-db.slice (CPUWeight=100, 2.2G)
+    #                     After hot-path PG optimizations (~0.12–0.31 cores avg at 100–500c), Edge (~0.38c) + PG (~0.31c)
+    #                     use <35% of Core 0 while 8:1 CFS priority + separate memory cgroups protect Gateway/Redis.
+    #   Cores 1-3 (6v) -> dsh-elastic.slice (100% exclusive to Workers — zero PG preemption, zero stranded Core 0 CPU!)
     PROTECTED_CPUS="${CORE_GROUPS[0]}"
-    DB_CPUS="${CORE_GROUPS[1]}"
+    DB_CPUS="${CORE_GROUPS[0]}"
     ELASTIC_CPUS="$(IFS=,; echo "${CORE_GROUPS[*]:1}")"
+    PROTECTED_CPU_WEIGHT=800
+    DB_CPU_WEIGHT=100
   elif (( NUM_PHYS_CORES >= 2 )); then
     PROTECTED_CPUS="${CORE_GROUPS[0]}"
-    DB_CPUS="${CORE_GROUPS[1]}"
+    DB_CPUS="${CORE_GROUPS[0]}"
     ELASTIC_CPUS="${CORE_GROUPS[1]}"
+    PROTECTED_CPU_WEIGHT=800
+    DB_CPU_WEIGHT=100
   elif (( TOTAL_VCPUS >= 2 )); then
     PROTECTED_CPUS="0"
-    DB_CPUS="1"
+    DB_CPUS="0"
     ELASTIC_CPUS="1-$((TOTAL_VCPUS - 1))"
+    PROTECTED_CPU_WEIGHT=800
+    DB_CPU_WEIGHT=100
   else
     PROTECTED_CPUS="0"
     DB_CPUS="0"
     ELASTIC_CPUS="0"
+    PROTECTED_CPU_WEIGHT=800
+    DB_CPU_WEIGHT=100
   fi
 fi
 
 PROTECTED_CPUS="${DSH_PROTECTED_CPUS:-$PROTECTED_CPUS}"
 DB_CPUS="${DSH_DB_CPUS:-$DB_CPUS}"
 ELASTIC_CPUS="${DSH_ELASTIC_CPUS:-$ELASTIC_CPUS}"
+PROTECTED_CPU_WEIGHT="${DSH_PROTECTED_CPU_WEIGHT:-${PROTECTED_CPU_WEIGHT:-800}}"
+DB_CPU_WEIGHT="${DSH_DB_CPU_WEIGHT:-${DB_CPU_WEIGHT:-100}}"
 
 # Zero-overcommit memory budget calculation (handles partial overrides safely without overcommitting RAM!)
 if (( TOTAL_MEM_MIB >= 14500 )); then
@@ -151,6 +165,7 @@ Before=slices.target
 CPUAccounting=yes
 MemoryAccounting=yes
 TasksAccounting=yes
+CPUWeight=${PROTECTED_CPU_WEIGHT}
 AllowedCPUs=${PROTECTED_CPUS}
 MemoryLow=${PROTECTED_MEM_LOW}
 MemoryMax=${PROTECTED_MEM_MAX}
@@ -166,7 +181,7 @@ Before=slices.target
 CPUAccounting=yes
 MemoryAccounting=yes
 TasksAccounting=yes
-CPUWeight=500
+CPUWeight=${DB_CPU_WEIGHT}
 AllowedCPUs=${DB_CPUS}
 MemoryLow=${DB_MEM_LOW}
 MemoryMax=${DB_MEM_MAX}
@@ -194,8 +209,8 @@ systemctl daemon-reload
 systemctl start dsh-protected.slice dsh-db.slice dsh-elastic.slice
 
 echo "[setup-cgroups] Provisioned systemd cgroup v2 slices on ${TOTAL_VCPUS} vCPU (${NUM_PHYS_CORES} physical cores), ${TOTAL_MEM_MIB} MiB RAM (OS reserve=${OS_RESERVE_MIB}M):"
-echo "  dsh-protected.slice -> AllowedCPUs=${PROTECTED_CPUS} | MemoryLow=${PROTECTED_MEM_LOW} | MemoryMax=${PROTECTED_MEM_MAX} | MemorySwapMax=0"
-echo "  dsh-db.slice        -> AllowedCPUs=${DB_CPUS} | CPUWeight=500 | MemoryLow=${DB_MEM_LOW} | MemoryMax=${DB_MEM_MAX} | MemorySwapMax=0"
+echo "  dsh-protected.slice -> AllowedCPUs=${PROTECTED_CPUS} | CPUWeight=${PROTECTED_CPU_WEIGHT} | MemoryLow=${PROTECTED_MEM_LOW} | MemoryMax=${PROTECTED_MEM_MAX} | MemorySwapMax=0"
+echo "  dsh-db.slice        -> AllowedCPUs=${DB_CPUS} | CPUWeight=${DB_CPU_WEIGHT} | MemoryLow=${DB_MEM_LOW} | MemoryMax=${DB_MEM_MAX} | MemorySwapMax=0"
 echo "  dsh-elastic.slice   -> AllowedCPUs=${ELASTIC_CPUS} | CPUWeight=100 | MemoryLow=${ELASTIC_MEM_LOW} | MemoryMax=${ELASTIC_MEM_MAX} | MemorySwapMax=0 | TasksMax=${ELASTIC_TASKS_MAX}"
 echo ""
 echo "Ensure these match your .env when deploying with deploy/docker-compose.isolation.yml:"

@@ -54,6 +54,25 @@ export class PgStorageRepository {
     return { tables, global: globalVal, unitVersion }
   }
 
+  async putRecordJson(
+    tenantId: string,
+    unitName: string,
+    unitVersion: number,
+    tableName: string,
+    recordKey: string,
+    preSerializedJson: string,
+  ): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO storage_kv (tenant_id, unit_name, table_name, record_key, unit_version, value_json, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, NOW())
+       ON CONFLICT (tenant_id, unit_name, table_name, record_key)
+       DO UPDATE SET value_json = EXCLUDED.value_json,
+                     unit_version = EXCLUDED.unit_version,
+                     updated_at = NOW()`,
+      [tenantId, unitName, tableName, recordKey, unitVersion, preSerializedJson],
+    )
+  }
+
   async putRecord(
     tenantId: string,
     unitName: string,
@@ -62,16 +81,7 @@ export class PgStorageRepository {
     recordKey: string,
     value: unknown,
   ): Promise<void> {
-    const json = serializePgJson(value ?? null)
-    await this.pool.query(
-      `INSERT INTO storage_kv (tenant_id, unit_name, table_name, record_key, unit_version, value_json, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb, NOW())
-       ON CONFLICT (tenant_id, unit_name, table_name, record_key)
-       DO UPDATE SET value_json = EXCLUDED.value_json,
-                     unit_version = EXCLUDED.unit_version,
-                     updated_at = NOW()`,
-      [tenantId, unitName, tableName, recordKey, unitVersion, json],
-    )
+    await this.putRecordJson(tenantId, unitName, unitVersion, tableName, recordKey, serializePgJson(value ?? null))
   }
 
   async deleteRecord(tenantId: string, unitName: string, tableName: string, recordKey: string): Promise<void> {
