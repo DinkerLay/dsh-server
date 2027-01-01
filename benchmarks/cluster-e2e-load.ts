@@ -24,6 +24,15 @@
 import crypto from 'node:crypto'
 import fsp from 'node:fs/promises'
 import { performance } from 'node:perf_hooks'
+import {
+  classifyFailureKind,
+  computeBaselineSummary,
+  DEFAULT_ADAPTIVE_TIMEOUT_POLICY,
+  resolveTurnTimeoutMs,
+  type AdaptiveTimeoutPolicy,
+  type FailureKind,
+  type TimeoutMode,
+} from './adaptive-timeout.js'
 
 interface CliArgs {
   url: string
@@ -42,6 +51,8 @@ interface CliArgs {
   mockCategories: string
   mockDatasets: string
   mockDepthTier: '' | 'short' | 'medium' | 'long'
+  mockMinIdleSec?: number
+  mockMaxIdleSec?: number
   mockChainTurns: number
   mockMultiTurnRatio?: number
   mockSampleMode: 'weighted' | 'drain-all'
@@ -53,7 +64,11 @@ interface CliArgs {
   userStaggerMs: number
   sessionStaggerMs: number
   thinkMs: number
+  taskTimeoutMode: TimeoutMode
   taskTimeoutMs: number
+  timeoutMultiplier: number
+  timeoutMinMs: number
+  timeoutMaxMs: number
   stallTimeoutMs: number
   seed: number
   cleanup: boolean
@@ -61,6 +76,8 @@ interface CliArgs {
 }
 
 function parseArgs(): CliArgs {
+  let explicitTimeoutMode = false
+  let explicitFixedTimeout = false
   const args: CliArgs = {
     url: process.env.BENCH_GATEWAY_URL ?? 'http://127.0.0.1:3080',
     opsUrl: process.env.BENCH_OPS_URL ?? 'http://127.0.0.1:3090',
@@ -78,6 +95,8 @@ function parseArgs(): CliArgs {
     mockCategories: '',
     mockDatasets: '',
     mockDepthTier: '',
+    mockMinIdleSec: undefined,
+    mockMaxIdleSec: undefined,
     mockChainTurns: 1,
     mockMultiTurnRatio: 0.35,
     mockSampleMode: 'weighted',
@@ -89,8 +108,12 @@ function parseArgs(): CliArgs {
     userStaggerMs: 4_000,
     sessionStaggerMs: 1_500,
     thinkMs: 1_800,
-    taskTimeoutMs: 360_000,
-    stallTimeoutMs: 120_000,
+    taskTimeoutMode: DEFAULT_ADAPTIVE_TIMEOUT_POLICY.mode,
+    taskTimeoutMs: DEFAULT_ADAPTIVE_TIMEOUT_POLICY.fixedTimeoutMs,
+    timeoutMultiplier: DEFAULT_ADAPTIVE_TIMEOUT_POLICY.multiplier,
+    timeoutMinMs: DEFAULT_ADAPTIVE_TIMEOUT_POLICY.minTimeoutMs,
+    timeoutMaxMs: DEFAULT_ADAPTIVE_TIMEOUT_POLICY.maxTimeoutMs,
+    stallTimeoutMs: 180_000,
     seed: 20261231,
     cleanup: true,
   }
@@ -131,6 +154,12 @@ function parseArgs(): CliArgs {
     else if (k === '--mock-datasets') args.mockDatasets = v.trim()
     else if (k === '--depth-tier' && (v === 'short' || v === 'medium' || v === 'long' || v === '')) {
       args.mockDepthTier = v
+    } else if (k === '--mock-min-idle-sec') {
+      const n = Number(v)
+      if (Number.isFinite(n) && n >= 0) args.mockMinIdleSec = n
+    } else if (k === '--mock-max-idle-sec') {
+      const n = Number(v)
+      if (Number.isFinite(n) && n >= 0) args.mockMaxIdleSec = n
     } else if (k === '--chain-turns') args.mockChainTurns = Math.min(10, Math.max(1, Number(v) || 1))
     else if (k === '--multi-turn-ratio') {
       const r = Number(v)
@@ -144,12 +173,26 @@ function parseArgs(): CliArgs {
     else if (k === '--user-stagger-ms' || k === '--ramp-ms') args.userStaggerMs = Math.max(0, Number(v) || 0)
     else if (k === '--session-stagger-ms' || k === '--slot-ramp-ms') args.sessionStaggerMs = Math.max(0, Number(v) || 0)
     else if (k === '--think-ms') args.thinkMs = Math.max(0, Number(v) || 0)
-    else if (k === '--timeout-ms' || k === '--task-timeout-ms') {
+    else if (k === '--task-timeout-mode' && (v === 'adaptive' || v === 'fixed')) {
+      explicitTimeoutMode = true
+      args.taskTimeoutMode = v
+    } else if (k === '--timeout-multiplier') {
+      const n = Number(v)
+      if (Number.isFinite(n) && n > 0) args.timeoutMultiplier = n
+    } else if (k === '--timeout-min-ms') {
+      args.timeoutMinMs = Math.max(15_000, Number(v) || DEFAULT_ADAPTIVE_TIMEOUT_POLICY.minTimeoutMs)
+    } else if (k === '--timeout-max-ms') {
+      args.timeoutMaxMs = Math.max(30_000, Number(v) || DEFAULT_ADAPTIVE_TIMEOUT_POLICY.maxTimeoutMs)
+    } else if (k === '--timeout-ms' || k === '--task-timeout-ms') {
+      explicitFixedTimeout = true
       args.taskTimeoutMs = Math.max(15_000, Number(v) || 360_000)
     } else if (k === '--stall-timeout-ms') {
-      args.stallTimeoutMs = Math.max(15_000, Number(v) || 120_000)
+      args.stallTimeoutMs = Math.max(15_000, Number(v) || 180_000)
     } else if (k === '--seed') args.seed = v === 'random' ? Date.now() : Number(v) || 20261231
     else if (k === '--report-out') args.reportOut = v
+  }
+  if (!explicitTimeoutMode && explicitFixedTimeout) {
+    args.taskTimeoutMode = 'fixed'
   }
   return args
 }
@@ -273,12 +316,16 @@ interface SessionTaskResult {
   wsReadyMs: number
   ttftMs: number | null
   totalTaskMs: number
+  estimatedPureLlmSec?: number
+  estimatedIdleSec?: number
+  turnEstimatedIdleSecs?: readonly (number | undefined)[]
   toolCallsObserved: number
   streamFramesObserved: number
   gateway503Retries: number
   turnsCompleted: number
   turnsTotal: number
   passed: boolean
+  failureKind: FailureKind
   verifiedMarker: boolean
   error?: string
 }
@@ -297,10 +344,14 @@ interface MultiTurnWorkloadAdapter {
   readonly title: string
   readonly language: string
   readonly sourceUrl?: string
+  readonly estimatedPureLlmSec?: number
+  readonly estimatedIdleSec?: number
   readonly turns: ReadonlyArray<{
     readonly turnIndex: number
     readonly title: string
     readonly stepCount?: number
+    readonly estimatedPureLlmSec?: number
+    readonly estimatedIdleSec?: number
     readonly buildPrompt: (runId: string, userTag: string) => string
     readonly expectedMarker: (runId: string) => string
   }>
@@ -315,7 +366,7 @@ async function runRealisticMultiTurnSession(opts: {
   taskIndex: number
   workload: MultiTurnWorkloadAdapter
   mockModel: string
-  timeoutMs: number
+  timeoutPolicy: AdaptiveTimeoutPolicy
   stallTimeoutMs: number
   turnThinkMs: number
   max503Retries: number
@@ -676,14 +727,18 @@ async function runRealisticMultiTurnSession(opts: {
         return
       }
       resolveReady = resolve
+      const connectTimeoutMs = Math.max(
+        30_000,
+        Math.min(opts.timeoutPolicy.minTimeoutMs, opts.timeoutPolicy.fixedTimeoutMs),
+      )
       connectTimer = setTimeout(() => {
         connectTimer = undefined
         if (resolveReady) {
           const fn = resolveReady
           resolveReady = null
-          fn(`WebSocket snapshot timeout after ${opts.timeoutMs}ms`)
+          fn(`WebSocket snapshot timeout after ${connectTimeoutMs}ms`)
         }
-      }, opts.timeoutMs)
+      }, connectTimeoutMs)
       connectTimer.unref()
     })
     if (connectTimer) {
@@ -715,6 +770,7 @@ async function runRealisticMultiTurnSession(opts: {
 
       const turn = opts.workload.turns[turnIdx]!
       const expectedMarker = turn.expectedMarker(runId)
+      const turnTimeoutMs = resolveTurnTimeoutMs(turn.estimatedIdleSec, opts.timeoutPolicy)
 
       const turnOutcome = await new Promise<{ passed: boolean; error?: string }>((resolve) => {
         const armStallTimer = () => {
@@ -749,14 +805,15 @@ async function runRealisticMultiTurnSession(opts: {
           turnTimer = setTimeout(() => {
             turnTimer = undefined
             const evRes = evaluateTurnState(turnState)
+            const idleHint = turn.estimatedIdleSec !== undefined ? `, estIdle=${turn.estimatedIdleSec}s` : ''
             settleActiveTurn({
               passed: evRes.ready && evRes.passed,
               error:
                 evRes.ready && evRes.passed
                   ? undefined
-                  : `Turn ${turnIdx + 1}/${turnsTotal} timeout after ${opts.timeoutMs}ms (frames=${streamFramesObserved}, tools=${toolCallsObserved}, turnEnd=${turnState.turnEndKind ?? 'none'})`,
+                  : `Turn ${turnIdx + 1}/${turnsTotal} timeout after ${turnTimeoutMs}ms (frames=${streamFramesObserved}, tools=${toolCallsObserved}, turnEnd=${turnState.turnEndKind ?? 'none'}${idleHint})`,
             })
-          }, opts.timeoutMs)
+          }, turnTimeoutMs)
           turnTimer.unref()
         }
         armTurnTimer()
@@ -833,17 +890,22 @@ async function runRealisticMultiTurnSession(opts: {
       wsReadyMs,
       ttftMs,
       totalTaskMs: performance.now() - tStart,
+      estimatedPureLlmSec: opts.workload.estimatedPureLlmSec,
+      estimatedIdleSec: opts.workload.estimatedIdleSec,
+      turnEstimatedIdleSecs: opts.workload.turns.map((tn) => tn.estimatedIdleSec),
       toolCallsObserved,
       streamFramesObserved,
       gateway503Retries,
       turnsCompleted,
       turnsTotal,
       passed: allPassed,
+      failureKind: classifyFailureKind(allPassed, lastError),
       verifiedMarker: allPassed,
       error: lastError,
     }
   } catch (err) {
     const diffLabel = opts.workload.depthTier ? `${opts.workload.depthTier}/${turnsTotal}T` : `${turnsTotal}-turn`
+    const errMsg = err instanceof Error ? err.message : String(err)
     return {
       username: opts.username,
       sessionSlot: opts.sessionSlot,
@@ -863,14 +925,18 @@ async function runRealisticMultiTurnSession(opts: {
       wsReadyMs,
       ttftMs,
       totalTaskMs: performance.now() - tStart,
+      estimatedPureLlmSec: opts.workload.estimatedPureLlmSec,
+      estimatedIdleSec: opts.workload.estimatedIdleSec,
+      turnEstimatedIdleSecs: opts.workload.turns.map((tn) => tn.estimatedIdleSec),
       toolCallsObserved,
       streamFramesObserved,
       gateway503Retries,
       turnsCompleted,
       turnsTotal,
       passed: false,
+      failureKind: classifyFailureKind(false, errMsg),
       verifiedMarker: false,
-      error: err instanceof Error ? err.message : String(err),
+      error: errMsg,
     }
   } finally {
     clearAllTimers()
@@ -933,6 +999,9 @@ interface RemoteSampledPlan {
   primaryTraceId?: string
   depthTier?: string
   turnCount?: number
+  estimatedPureLlmSec?: number
+  estimatedIdleSec?: number
+  maxTurnEstimatedIdleSec?: number
   // v1 fallback fields
   id?: string
   officialId?: string
@@ -952,6 +1021,10 @@ interface RemoteSampledPlan {
     depthTier?: string
     title: string
     stepCount?: number
+    toolCallCount?: number
+    estimatedOutputTokens?: number
+    estimatedPureLlmSec?: number
+    estimatedIdleSec?: number
     prompt: string
     expectedMarker?: string
   }>
@@ -972,6 +1045,8 @@ async function fetchRemoteMockScenarios(params: {
   categories?: string
   datasets?: string
   depthTier?: '' | 'short' | 'medium' | 'long'
+  minEstimatedIdleSec?: number
+  maxEstimatedIdleSec?: number
   chainTurns?: number
   multiTurnRatio?: number
 }): Promise<MultiTurnWorkloadAdapter[]> {
@@ -986,6 +1061,8 @@ async function fetchRemoteMockScenarios(params: {
       ...(params.categories ? { categories: params.categories } : {}),
       ...(params.datasets ? { datasets: params.datasets } : {}),
       ...(params.depthTier ? { depthTier: params.depthTier } : {}),
+      ...(params.minEstimatedIdleSec !== undefined ? { minEstimatedIdleSec: params.minEstimatedIdleSec } : {}),
+      ...(params.maxEstimatedIdleSec !== undefined ? { maxEstimatedIdleSec: params.maxEstimatedIdleSec } : {}),
       ...(params.chainTurns && params.chainTurns > 1 ? { chainTurns: params.chainTurns } : {}),
       ...(params.multiTurnRatio !== undefined ? { multiTurnRatio: params.multiTurnRatio } : {}),
       userTag: '__USER_TAG__',
@@ -1011,10 +1088,14 @@ async function fetchRemoteMockScenarios(params: {
       title: plan.title,
       language: plan.language ?? 'dsh-native',
       sourceUrl: plan.sourceUrl ?? 'https://github.com/DinkerLay/mock-llm',
+      estimatedPureLlmSec: plan.estimatedPureLlmSec,
+      estimatedIdleSec: plan.estimatedIdleSec,
       turns: plan.turns.map((t) => ({
         turnIndex: t.turnIndex,
         title: t.title,
         stepCount: t.stepCount,
+        estimatedPureLlmSec: t.estimatedPureLlmSec,
+        estimatedIdleSec: t.estimatedIdleSec,
         buildPrompt: (sessionRunId: string, userTag: string) =>
           t.prompt
             .replaceAll(plan.runId, sessionRunId)
@@ -1029,6 +1110,13 @@ async function fetchRemoteMockScenarios(params: {
 async function main() {
   const args = parseArgs()
   const rng = createRng(args.seed)
+  const timeoutPolicy: AdaptiveTimeoutPolicy = {
+    mode: args.taskTimeoutMode,
+    fixedTimeoutMs: args.taskTimeoutMs,
+    multiplier: args.timeoutMultiplier,
+    minTimeoutMs: args.timeoutMinMs,
+    maxTimeoutMs: args.timeoutMaxMs,
+  }
 
   const mockBefore = await fetchMockHealth(args.mockUrl)
   if (!mockBefore?.ok) {
@@ -1058,20 +1146,39 @@ async function main() {
     categories: args.mockCategories || undefined,
     datasets: args.mockDatasets || undefined,
     depthTier: args.mockDepthTier || undefined,
+    minEstimatedIdleSec: args.mockMinIdleSec,
+    maxEstimatedIdleSec: args.mockMaxIdleSec,
     chainTurns: args.mockChainTurns,
     multiTurnRatio: args.mockMultiTurnRatio,
   })
 
+  const idleRangeDesc =
+    args.mockMinIdleSec !== undefined || args.mockMaxIdleSec !== undefined
+      ? `${args.mockMinIdleSec ?? 0}..${args.mockMaxIdleSec ?? 'inf'}s`
+      : 'all'
+  const timeoutDesc =
+    timeoutPolicy.mode === 'adaptive'
+      ? `adaptive(${timeoutPolicy.multiplier}x idle, ${Math.round(timeoutPolicy.minTimeoutMs / 1000)}s..${Math.round(timeoutPolicy.maxTimeoutMs / 1000)}s, fallback=${timeoutPolicy.fixedTimeoutMs}ms)`
+      : `fixed(${timeoutPolicy.fixedTimeoutMs}ms)`
+  const preSampledIdles = remoteMockPlans
+    .map((p) => p.estimatedIdleSec)
+    .filter((v): v is number => typeof v === 'number' && v > 0)
+
   console.log('=== DSH Server v2 Multi-User × Multi-Session Live Cluster Simulator ===')
   console.log(
-    `Standalone @dinkerlay/mock-llm Remote Catalog: arch=${mockBefore.architecture ?? 'v1'} | profile=${mockBefore.profile ?? 'unknown'} | loaded=${mockLoadedTotal} | sampled=${remoteMockPlans.length} (mode=${args.mockSampleMode}, categories=${args.mockCategories || 'all'}, datasets=${args.mockDatasets || 'all'}, depth=${args.mockDepthTier || 'all'}, multiTurnRatio=${args.mockMultiTurnRatio ?? 0}) | ByCategory=${JSON.stringify(mockByCategory)}`,
+    `Standalone @dinkerlay/mock-llm Remote Catalog: arch=${mockBefore.architecture ?? 'v1'} | profile=${mockBefore.profile ?? 'unknown'} | loaded=${mockLoadedTotal} | sampled=${remoteMockPlans.length} (mode=${args.mockSampleMode}, categories=${args.mockCategories || 'all'}, datasets=${args.mockDatasets || 'all'}, depth=${args.mockDepthTier || 'all'}, idleRange=${idleRangeDesc}, multiTurnRatio=${args.mockMultiTurnRatio ?? 0}) | ByCategory=${JSON.stringify(mockByCategory)}`,
   )
+  if (preSampledIdles.length > 0) {
+    console.log(
+      `Sampled Baseline Duration (idle @ ${mockBefore.configuredTokPerSec ?? 200} tok/s): p50=${percentile(preSampledIdles, 50)}s | p95=${percentile(preSampledIdles, 95)}s | max=${Math.round(Math.max(...preSampledIdles) * 10) / 10}s`,
+    )
+  }
   console.log(
     `Workload [mock-llm/${args.mode}]: ${args.users} users × ${args.sessionsPerUser} concurrent sessions/user = ${targetConcurrentSessions} parallel slots (${totalScheduledTasks} total sessions, seed=${args.seed})`,
   )
   const resolvedMax503 = args.max503Retries ?? (args.mode === 'drain-pool' ? 6 : 0)
   console.log(
-    `Pacing: userStagger=${args.userStaggerMs}ms | sessionStagger=${args.sessionStaggerMs}ms | thinkTime=${args.thinkMs}ms | turnThinkTime=${args.turnThinkMs}ms | refillJitter=${args.refillJitterMs}ms | timeout=${args.taskTimeoutMs}ms | stall=${args.stallTimeoutMs}ms | max503Retries=${resolvedMax503}`,
+    `Pacing: userStagger=${args.userStaggerMs}ms | sessionStagger=${args.sessionStaggerMs}ms | thinkTime=${args.thinkMs}ms | turnThinkTime=${args.turnThinkMs}ms | refillJitter=${args.refillJitterMs}ms | timeout=${timeoutDesc} | stall=${args.stallTimeoutMs}ms | max503Retries=${resolvedMax503}`,
   )
   console.log(
     `Mock LLM: ${args.mockUrl} (service=${mockBefore.service ?? 'mock-llm'}, ver=${mockBefore.version ?? 'unknown'}, model=${mockBefore.model}, speed=${mockBefore.configuredTokPerSec} tok/s, ttft=${mockBefore.configuredTtftMs}ms, loaded=${mockLoadedTotal})`,
@@ -1550,7 +1657,7 @@ async function main() {
         taskIndex: ctx.taskIndex,
         workload: item.workload,
         mockModel: args.mockModel,
-        timeoutMs: args.taskTimeoutMs,
+        timeoutPolicy,
         stallTimeoutMs: args.stallTimeoutMs,
         turnThinkMs: args.turnThinkMs,
         max503Retries: effectiveMax503Retries,
@@ -1607,12 +1714,16 @@ async function main() {
                 wsReadyMs: 0,
                 ttftMs: null,
                 totalTaskMs: 0,
+                estimatedPureLlmSec: item.workload.estimatedPureLlmSec,
+                estimatedIdleSec: item.workload.estimatedIdleSec,
+                turnEstimatedIdleSecs: item.workload.turns.map((tn) => tn.estimatedIdleSec),
                 toolCallsObserved: 0,
                 streamFramesObserved: 0,
                 gateway503Retries: 0,
                 turnsCompleted: 0,
                 turnsTotal: item.workload.turns.length,
                 passed: false,
+                failureKind: classifyFailureKind(false, msg),
                 verifiedMarker: false,
                 error: msg,
               })
@@ -1812,6 +1923,17 @@ async function main() {
   const ttfts = allResults.map((r) => r.ttftMs).filter((v): v is number => v !== null)
   const createMs = allResults.map((r) => r.sessionCreateMs).filter((v) => v > 0)
   const taskMs = allResults.map((r) => r.totalTaskMs).filter((v) => v > 0)
+  const baselineSummary = computeBaselineSummary(
+    allResults.map((r) => ({
+      passed: r.passed,
+      failureKind: r.failureKind,
+      totalTaskMs: r.totalTaskMs,
+      estimatedPureLlmSec: r.estimatedPureLlmSec,
+      estimatedIdleSec: r.estimatedIdleSec,
+      turnEstimatedIdleSecs: r.turnEstimatedIdleSecs,
+    })),
+    timeoutPolicy,
+  )
 
   const summary = {
     generatedAt: new Date().toISOString(),
@@ -1831,6 +1953,8 @@ async function main() {
       mockCategories: args.mockCategories || 'all',
       mockDatasets: args.mockDatasets || 'all',
       mockDepthTier: args.mockDepthTier || 'all',
+      mockMinIdleSec: args.mockMinIdleSec ?? null,
+      mockMaxIdleSec: args.mockMaxIdleSec ?? null,
       mockChainTurns: args.mockChainTurns,
       mockMultiTurnRatio: args.mockMultiTurnRatio ?? 0,
       mockSampleMode: args.mockSampleMode,
@@ -1847,7 +1971,11 @@ async function main() {
       thinkMs: args.thinkMs,
       turnThinkMs: args.turnThinkMs,
       refillJitterMs: args.refillJitterMs,
+      taskTimeoutMode: timeoutPolicy.mode,
       taskTimeoutMs: args.taskTimeoutMs,
+      timeoutMultiplier: timeoutPolicy.multiplier,
+      timeoutMinMs: timeoutPolicy.minTimeoutMs,
+      timeoutMaxMs: timeoutPolicy.maxTimeoutMs,
       stallTimeoutMs: args.stallTimeoutMs,
       max503Retries: effectiveMax503Retries,
       configuredTokPerSec: mockAfter?.configuredTokPerSec ?? 200,
@@ -1862,6 +1990,10 @@ async function main() {
       totalTurnsCompleted,
       passRatePct: Math.round((passed.length / Math.max(1, allResults.length)) * 1000) / 10,
       firstAttemptPassRatePct: Math.round((firstAttemptPassed.length / Math.max(1, allResults.length)) * 1000) / 10,
+      passRateVsAchievablePct: baselineSummary.passRateVsAchievablePct,
+      theoreticalAchievableTasks: baselineSummary.theoreticalAchievableTasks,
+      theoreticalAchievablePct: baselineSummary.theoreticalAchievablePct,
+      failureBreakdown: baselineSummary.failureBreakdown,
       gateway503Events: totalGateway503Events,
       tasksRetriedOn503: allResults.filter((r) => r.gateway503Retries > 0).length,
       userInitErrors,
@@ -1876,6 +2008,7 @@ async function main() {
       byMode,
       byDifficulty,
     },
+    baseline: baselineSummary,
     llmMetrics: {
       llmRequests: deltaLlmCalls,
       auxiliaryRequestsBypassed: deltaAuxBypassed,
@@ -1920,6 +2053,7 @@ async function main() {
         category: first.category,
         difficulty: first.difficulty,
         sourceUrl: first.sourceUrl,
+        ...(first.estimatedIdleSec !== undefined ? { estimatedIdleSec: first.estimatedIdleSec } : {}),
       }
     }),
     errors: failed.map((f) => `${f.username}[S${f.sessionSlot}]/${f.taskId}: ${f.error ?? 'unknown'}`).slice(0, 20),
@@ -1932,7 +2066,10 @@ async function main() {
 
   console.log('\n=== REALISTIC NATIVE-DSH MULTI-USER SIMULATION SUMMARY ===')
   console.log(
-    `Result [mock-llm/${args.mode}]: ${summary.outcome.passedTasks}/${summary.outcome.totalTasks} PASSED (${summary.outcome.passRatePct}%) | Turns=${totalTurnsCompleted}/${totalTurnsScheduled} | First-Attempt=${summary.outcome.firstAttemptPassedTasks}/${summary.outcome.totalTasks} (${summary.outcome.firstAttemptPassRatePct}%) | 503Backoffs=${summary.outcome.gateway503Events} (${summary.outcome.tasksRetriedOn503} sessions) | Wall=${summary.outcome.wallTimeSec}s | Concurrency p50/p95/Peak=${summary.outcome.steadyStateConcurrencyP50}/${summary.outcome.steadyStateConcurrencyP95}/${summary.outcome.peakConcurrentSessions} (target=${targetConcurrentSessions})`,
+    `Result [mock-llm/${args.mode}]: ${summary.outcome.passedTasks}/${summary.outcome.totalTasks} PASSED (${summary.outcome.passRatePct}%, vsAchievable=${baselineSummary.passRateVsAchievablePct}% of ${baselineSummary.theoreticalAchievableTasks}) | Turns=${totalTurnsCompleted}/${totalTurnsScheduled} | First-Attempt=${summary.outcome.firstAttemptPassedTasks}/${summary.outcome.totalTasks} (${summary.outcome.firstAttemptPassRatePct}%) | 503Backoffs=${summary.outcome.gateway503Events} (${summary.outcome.tasksRetriedOn503} sessions) | Wall=${summary.outcome.wallTimeSec}s | Concurrency p50/p95/Peak=${summary.outcome.steadyStateConcurrencyP50}/${summary.outcome.steadyStateConcurrencyP95}/${summary.outcome.peakConcurrentSessions} (target=${targetConcurrentSessions})`,
+  )
+  console.log(
+    `Baseline & Failure Breakdown: idleSec p50/p95/max=${baselineSummary.baselineIdleSecP50}/${baselineSummary.baselineIdleSecP95}/${baselineSummary.baselineIdleSecMax}s | slowdown(actual/idle) p50/p95=${baselineSummary.slowdownRatioP50}x/${baselineSummary.slowdownRatioP95}x | failures=${JSON.stringify(baselineSummary.failureBreakdown)}`,
   )
   const poolMap = mockByCategory
   const totalPool = mockLoadedTotal

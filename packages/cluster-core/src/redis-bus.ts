@@ -210,6 +210,7 @@ export type ClusterControlEvent =
       provider?: string
       ts: number
     }
+  | { type: 'node_removed'; nodeId: string; ts: number }
 
 export type ClusterControlEventInput =
   | { type: 'kick_user'; userId: string; reason?: string }
@@ -245,6 +246,7 @@ export type ClusterControlEventInput =
       userId?: string
       provider?: string
     }
+  | { type: 'node_removed'; nodeId: string }
 
 const CONTROL_CHANNEL = 'dsh:control:events'
 const NODES_INDEX_KEY = 'dsh:nodes:index'
@@ -373,6 +375,8 @@ export class RedisClusterBus {
   async removeNode(nodeId: string): Promise<void> {
     await this.redis.del(`${NODE_KEY_PREFIX}${nodeId}`)
     this.invalidateNodeCache()
+    this.invalidateStickyRouteCache()
+    await this.publishControl({ type: 'node_removed', nodeId }).catch(() => {})
   }
 
   private async fetchAllLiveNodesUncached(): Promise<LiveNodeHeartbeat[]> {
@@ -835,9 +839,9 @@ export class RedisClusterBus {
           const parsed = JSON.parse(msg) as ClusterControlEvent
           if (parsed.type === 'kick_user' || parsed.type === 'reroute_user') {
             this.invalidateStickyRouteCache(parsed.userId)
-          } else if (parsed.type === 'drain_node' || parsed.type === 'resume_node') {
+          } else if (parsed.type === 'drain_node' || parsed.type === 'resume_node' || parsed.type === 'node_removed') {
             this.invalidateNodeCache()
-            if (parsed.type === 'drain_node') {
+            if (parsed.type === 'drain_node' || parsed.type === 'node_removed') {
               this.invalidateStickyRouteCache()
             }
           }
