@@ -27,15 +27,15 @@
 - **`INV-T6`（真实 2 小时轮换浸泡压测模式）**：
   - `benchmarks/cluster-e2e-load.ts` 新增 `--mode=soak`（`--total-users=500 --online-users=250 --sessions-min=1 --sessions-max=2 --duration-sec=7200 --user-churn-tasks=2`），在 500 用户池中动态保持 250 人在线（跑完随机任务数后下线、释放连接、随机换新人上线），全程采样并报告：平台 E2E 通过率、沙盒 Infra 健康率、命令 `exit=0` 率、2 小时 Worker/AppVM/SandboxVM 内存轨迹与峰值。
 
-## 3. 待办与执行进度
+## 3. 待办与执行进度（CLOSED — `dc78ce0`）
 - [x] 建立 L2/L3 task board 与全链路源码审计
-- [ ] 实现 `INV-T1`（权威 `activeTurns` + 配额刷新）与 `INV-T2`（Redis 粘性均衡选路 + 协调器防误缩容）
-- [ ] 实现 `INV-T3`（统一基础沙盒镜像）与 `INV-T4`（`/workspace` + `/opt/user-env` 隔离叠层）与 `INV-T5` 后端状态分层
-- [ ] 实现 `INV-T5` Ops 监控大盘 v2（后端聚合 + UI 5 项升级）
-- [ ] 实现 `INV-T6` 2 小时 `soak` 轮换压测模式 + 全量新增单测
-- [ ] 独立 L2/L3 对抗评审（`history/findings/round-1.md`）并清零 P0/P1/P2
-- [ ] 部署到 GCP 双 8C16G 集群 + 核验 `/ops` 大盘 + 执行 2 小时 500U/250 在线浸泡测试
-- [ ] 恢复干净生产态 + 落盘压测证据（`history/evidence/`）与关闭 task
+- [x] 实现 `INV-T1`（权威 `activeTurns` + 配额刷新）与 `INV-T2`（Redis 粘性均衡选路 + 协调器防误缩容）
+- [x] 实现 `INV-T3`（统一基础沙盒镜像）与 `INV-T4`（`/workspace` + `/opt/user-env` 隔离叠层）与 `INV-T5` 后端状态分层
+- [x] 实现 `INV-T5` Ops 监控大盘 v2（后端聚合 + UI 5 项升级 + cgroup v2 工作集内存 `memory.current - inactive_file`）
+- [x] 实现 `INV-T6` 2 小时 `soak` 轮换压测模式 + 全量新增单测（`11/11` 测试文件 / `95/95` 用例全绿）
+- [x] 独立 L2/L3 对抗评审（3 轮：`history/findings/round-1.md`、`round-2.md`，Round-3 PASS 零遗留 P0/P1）
+- [x] 部署到 GCP 双 8C16G 集群 + 90s 冒烟 + 执行 1 小时（`3,550s`）500U/250 在线轮换实测（按用户指令提前收尾并提取全量问题清单）
+- [x] 恢复干净生产态 + 落盘实测证据与待修问题总清单（`history/evidence/soak-1h-500u-250online-findings.md`）并关闭本 task（新发现的 7 项待修问题转入下一期修复 task）
 
 ## 4. 生产红线（部署/压测阶段强制守卫）
 - VM-2（`10.168.0.10`）严格保持 `NONE_AIRGAPPED`，绝不放开公网出站。
