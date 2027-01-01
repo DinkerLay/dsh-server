@@ -178,14 +178,37 @@ async function readCgroupV2MemoryLimitMb(cgroupDir: string | null, hostTotalMb: 
   }
 }
 
-/** Read total cgroup v2 container memory usage (`memory.current`), including all child `bwrap` processes (P1-6). */
+/**
+ * Compute cgroup v2 working-set memory bytes matching `docker stats` / Kubernetes cAdvisor:
+ * `max(0, memory.current - inactive_file)` so reclaimable kernel page cache (e.g. NFS reads)
+ * does not falsely inflate container RAM % toward 100%.
+ */
+export function parseCgroupV2WorkingSetBytes(currentRaw: string, statRaw: string | null): number | undefined {
+  const trimmed = currentRaw.trim()
+  if (!trimmed) return undefined
+  const current = Number(trimmed)
+  if (!Number.isFinite(current) || current < 0) return undefined
+  let inactiveFile = 0
+  if (statRaw) {
+    const m = /^inactive_file\s+(\d+)/m.exec(statRaw)
+    if (m) {
+      const parsed = Number(m[1])
+      if (Number.isFinite(parsed) && parsed > 0) inactiveFile = parsed
+    }
+  }
+  return Math.max(0, current - inactiveFile)
+}
+
+/** Read cgroup v2 container working-set memory (`memory.current - inactive_file`), including all child `bwrap` processes. */
 async function readCgroupV2MemoryCurrentMb(cgroupDir: string | null): Promise<number | undefined> {
   if (!cgroupDir) return undefined
   try {
-    const raw = (await fs.readFile(`${cgroupDir}/memory.current`, 'utf8')).trim()
-    if (!raw) return undefined
-    const bytes = Number(raw)
-    if (!Number.isFinite(bytes) || bytes < 0) return undefined
+    const [currentRaw, statRaw] = await Promise.all([
+      fs.readFile(`${cgroupDir}/memory.current`, 'utf8'),
+      fs.readFile(`${cgroupDir}/memory.stat`, 'utf8').catch(() => null),
+    ])
+    const bytes = parseCgroupV2WorkingSetBytes(currentRaw, statRaw)
+    if (bytes === undefined) return undefined
     return round1(bytes / (1024 * 1024))
   } catch {
     return undefined

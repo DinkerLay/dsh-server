@@ -33,6 +33,7 @@ export {
   detectContainerMemoryLimitMb,
   parseCgroupV2CpuStatUsageUsec,
   parseCgroupV2EffectiveCpus,
+  parseCgroupV2WorkingSetBytes,
   parseProcSelfCgroupV2Path,
 } from './telemetry.js'
 export type { ClusterNodeReporterOptions, NodeLiveCounts } from './telemetry.js'

@@ -832,4 +832,21 @@ describe('INV-T5: Sandbox Outcome Separation & Ops Control Plane v2 UI', () => {
       }
     }
   })
+
+  it('computes cgroup v2 working-set memory by subtracting reclaimable inactive_file page cache', async () => {
+    const { parseCgroupV2WorkingSetBytes } = await import('../packages/cluster-core/src/telemetry.js')
+    const stat = [
+      'anon 41525248',
+      'file 2020155392',
+      'inactive_file 2019880960',
+      'active_file 274432',
+      'slab 75449536',
+    ].join('\n')
+    // Real live sample from sandbox-light-1: 2140672000 - 2019880960 = 120791040 (~115 MiB, not 2041 MiB)
+    expect(parseCgroupV2WorkingSetBytes('2140672000\n', stat)).toBe(120_791_040)
+    // Graceful fallback when memory.stat is unavailable
+    expect(parseCgroupV2WorkingSetBytes('536870912', null)).toBe(536_870_912)
+    // Never negative even if counter races slightly
+    expect(parseCgroupV2WorkingSetBytes('1000', 'inactive_file 5000')).toBe(0)
+  })
 })
