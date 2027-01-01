@@ -910,6 +910,13 @@ interface MockHealth {
   totalCompletionTokens?: number
   totalPacedTokens?: number
   toolCallsEmitted?: number
+  activeSessions?: number
+  maxSessions?: number
+  sessionsCreated?: number
+  sessionsEvicted?: number
+  sessionChainsTotal?: number
+  jobWaitPollsEmitted?: number
+  undeclaredToolsFiltered?: number
   sessions?: {
     activeSessions?: number
     maxSessions?: number
@@ -1750,11 +1757,14 @@ async function main() {
   const deltaAuxBypassed =
     (mockAfter?.auxiliaryRequestsBypassed ?? 0) - (mockBefore?.auxiliaryRequestsBypassed ?? 0)
   const deltaJobWaitPolls =
-    (mockAfter?.sessions?.jobWaitPollsEmitted ?? 0) - (mockBefore?.sessions?.jobWaitPollsEmitted ?? 0)
+    (mockAfter?.jobWaitPollsEmitted ?? mockAfter?.sessions?.jobWaitPollsEmitted ?? 0) -
+    (mockBefore?.jobWaitPollsEmitted ?? mockBefore?.sessions?.jobWaitPollsEmitted ?? 0)
   const deltaSessionChains =
-    (mockAfter?.sessions?.sessionChainsTotal ?? 0) - (mockBefore?.sessions?.sessionChainsTotal ?? 0)
+    (mockAfter?.sessionChainsTotal ?? mockAfter?.sessions?.sessionChainsTotal ?? 0) -
+    (mockBefore?.sessionChainsTotal ?? mockBefore?.sessions?.sessionChainsTotal ?? 0)
   const deltaUndeclaredFiltered =
-    (mockAfter?.sessions?.undeclaredToolsFiltered ?? 0) - (mockBefore?.sessions?.undeclaredToolsFiltered ?? 0)
+    (mockAfter?.undeclaredToolsFiltered ?? mockAfter?.sessions?.undeclaredToolsFiltered ?? 0) -
+    (mockBefore?.undeclaredToolsFiltered ?? mockBefore?.sessions?.undeclaredToolsFiltered ?? 0)
   const aggregateTokPerSec =
     wallTimeSec > 0 ? Math.round((deltaCompletionTokens / wallTimeSec) * 10) / 10 : 0
 
