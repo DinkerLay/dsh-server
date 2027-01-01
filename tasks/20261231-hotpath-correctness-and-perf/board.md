@@ -34,16 +34,17 @@
 - 无（方案已拍板，按 L2/L3 规范闭环实现、独立 Review、部署并做 100→200→500 同口径对比压测）。
 
 ## 3. 进行中
-- Step 7: 提交双仓至 GitHub、部署至 GCP 双机集群并执行 `100 → 200 → 500` 同口径对比压测。
+- 无（任务已完整闭环并通过真机三档对比压测与干净生产态恢复校验）。
 
-## 4. 遗留与已知问题
-- 基线数据（优化前 2026-12-31 GCP 实测，`native_dsh_stress_report.md`）：
-  - 100c: 96/120 (80.0%), AppVM CPU 60.3%, Worker EL99 310ms, TTFT p50 2.33s
-  - 200c: 161/200 (80.5%), AppVM CPU 99.2%, Worker EL99 542ms, TTFT p50 3.63s
-  - 500c: 300/500 (60.0%), AppVM CPU 100%, Worker EL99 840ms / RSS 1,459MB, TTFT p50 7.20s, 43 条 PG 代理对报错
+## 4. 遗留与已知问题（后续演进建议，不在本任务范围）
+- **实测物理上限清晰暴露**：热路径重构后，500 并发下 `PostgreSQL (0.35c) + Redis (0.04c) + Gateway (0.18c) + Control Plane (0.27c)` 合计仅占 **0.82 核**（整机 10%）；剩余 **84% 算力（4.42 核均值）** 已纯粹集中在 5 个单线程 Node.js Worker 内部（上游 DSH Agent Runtime 与 Per-User Cordis `UserHost` 自身）。
+- **500c 突发建连粘性倾斜**：冷启动突发期 `worker-2` 分到 138 会话（峰值 218% CPU）而 `worker-3` 仅分到 50 会话，造成 500c 突发 356 次 503 退避重试（均平滑重试完成，最终 E2E p50 仍快 8.3s、通过率升至 304/500）。后续若冲刺 500–1,000 并发低延迟，建议：① 水平扩展 Worker 节点（增加第 2 台 8C16G 无状态 Worker 机或升配 16C）；② 在冷启动窗口优化 `resolveOrAssignWorker` 的用户数均衡分布。
 
-## 5. 完成
-- 完成全链路源码审计并确立 6 项核心不变量（`INV-HP-1` ~ `INV-HP-6`）。
-- 完成 `DinkerLay/mock-llm` 与 `DinkerLay/dsh-server` 全部热路径代码重构与 SQL 迁移 `0007_hotpath_index_cleanup.sql`。
-- 完成 Round-1 独立对抗评审（见 `history/findings/round-1.md`）全部 **4 P0 / 8 P1 / 4 P2** 根因修复与回归测试。
-- 通过 Round-2 独立对抗评审复核（见 `history/findings/round-2.md`）：**`PASS (0 P0 / 0 P1 / 0 P2)`**，双仓全量测试 100% 通过（`mock-llm` 26/26、`dsh-server` 9/9 文件 82/82 用例）。
+## 5. 完成（CLOSED — 2027-01-01 08:06 UTC）
+- 完成全链路源码审计并确立 6 项核心不变量（`INV-HP-1` ~ `INV-HP-6`），完整保留 `Per-User Cordis UserHost` 强隔离与 `dsh-session-checkpoint-policy` 耐久检查点 / `owner_fence` 防脑裂语义。
+- 完成 `DinkerLay/mock-llm`（`c7c0828`）与 `DinkerLay/dsh-server`（`4d75267` + 真机调优 `d1cd7fa`：0ms 领沿微任务+在途 KV 合批 `putRecordJson` 及 8 核机 Worker 独占 6 核 cgroup 隔离）全部热路径重构与 SQL 迁移 `0007_hotpath_index_cleanup.sql`。
+- 完成 Round-1 独立对抗评审（`history/findings/round-1.md`）全部 **4 P0 / 8 P1 / 4 P2** 根因修复，通过 Round-2 独立对抗评审（`history/findings/round-2.md`）：**`PASS (0 P0 / 0 P1 / 0 P2)`**；双仓全量测试 100% 通过（`mock-llm` 26/26、`dsh-server` 9/9 文件 **83/83** 用例）。
+- 完成 GCP 双机集群部署与 `100c → 200c → 500c` 同种子对比压测（证据见 `history/evidence/hotpath-before-after-benchmark.md`）：
+  - **正确性清零**：820 条长会话 / 40,271 次 LLM 调用 / 43,707 次沙盒工具 / 27.83M tokens 下，**PG UTF-16 代理对报错 `43 → 0`**、**PG 全量报错 `0`**、**5 个 Worker 日志报错 `0`**。
+  - **全阶梯通过率与延迟改善**：`100c` `96→97/120`（`sessionCreate p95 -23.4%`, `E2E p50 -14.0s`）、`200c` `161→163/200`（`0` 503, `sessionCreate p95 -14.2%`, `E2E p50 -6.2s`, `Worker EL99 p50 51.5ms`）、`500c` `300→304/500`（`sessionCreate p50/p95 -48.9%/-47.8%`, `E2E p50 -8.3s`, 吞吐 `17,448→17,778 tok/s`）。
+- 已恢复干净生产态并通过全项核验：VM-2 卸除 `mock-llm` 保持 3 沙盒 + 严格 `NONE_AIRGAPPED`；VM-1 卸除 `bench` 叠加层与弹性 Worker，保持 7 容器健康、`DSH_MOCK_LLM_URL=<UNSET>`、`users=12`、`deepseek keys=2` 完好、`https://dsh.dongdesign.uk/health` HTTP 200。
