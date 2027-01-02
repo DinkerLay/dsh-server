@@ -58,10 +58,21 @@ export function readNodeSandboxProfile(node: {
   return 'heavy'
 }
 
+// Empirically measured on single-core VM-2 (`dsh-sandbox-heavy:v2`):
+//   pandas+seaborn+docx+pptx (2180ms), sklearn+pandas+numpy (1954ms), pytest --version (1722ms),
+//   numpy+pandas+scipy+reportlab+fitz (1363ms), sqlite3+sklearn (1323ms), scipy+sympy (1052ms),
+//   fitz+openpyxl (710ms), fastapi+httpx (633ms), openpyxl (566ms), docx+pptx (325ms).
+// Routing these >=300ms / 150-250 MiB cold-import stacks to `heavy` keeps `light` (2 cores)
+// strictly for genuinely fast (<250ms) commands (`python3 --version` 3ms, stdlib json 34ms,
+// PIL.Image 52ms, bs4 221ms, mkdir/ls/cat/rg/sqlite3/jq/git).
+const HEAVY_PYTHON_IMPORT_STACKS_RE =
+  /\b(?:numpy|pandas|scipy|sklearn|scikit-learn|matplotlib|seaborn|sympy|xarray|torch|tensorflow|keras|jax|cv2|reportlab|openpyxl|fitz|pymupdf|pypdf|pdfplumber|docx|pptx|fastapi|uvicorn|starlette|django|pytest)\b/
+
 // Fast-path version/help/existence probe patterns: never route trivial metadata probes to Heavy!
 // Matches individual sub-commands separated by `&&`, `||`, `;`, `|`.
 // NOTE: Only allows standalone `-v` for runtimes where `-v` is strictly version (`node`/`npm`/`pnpm`/`yarn`)
 // and disallows positional args after `--version`/`-V`/`--help` so `pytest -v tests/` always routes HEAVY.
+// `pytest --version` is explicitly excluded by `isTrivialProbeCommand` (measured 1,722ms CPU plugin scan).
 const TRIVIAL_PROBE_SUBCMD_RE =
   /^\s*(?:mkdir\b[^;&|]*|cd\b[^;&|]*|pwd\b|ls\b[^;&|]*|head\b[^;&|]*|tail\b[^;&|]*|echo\b[^;&|]*|true\b|which\b[^;&|]*|command\s+-v\b[^;&|]*|type\b[^;&|]*|(?:\/[^\s;&|]+\/)?(?:node|npm|pnpm|yarn|gcc|g\+\+|clang|clang\+\+)\s+-v\s*(?:2>&1)?\s*|(?:\/[^\s;&|]+\/)?[a-zA-Z0-9_.+-]+\s+(?:--version|-V|--help)\s*(?:2>&1)?\s*)$/
 
@@ -90,8 +101,8 @@ const HEAVY_COMMAND_PATTERNS: readonly RegExp[] = [
   // Opaque Python / Shell script files whose internal compute cost is unbounded (supports `-W ignore`, `-X dev`, `-u`, etc.)
   /(?:^|[\s;|&`(=/"'])python3?\b(?:\s+(?:-[WX]\s+\S+|-(?!c\b)[a-zA-Z]+))*\s+["']?[^\s"'`;&|()-][^\s"'`;&|()]*\.py\b/,
   /(?:^|[\s;|&`(=/"'])(?:ba|da|z)?sh\b(?:\s+-(?!c\b|lc\b|cl\b)[a-zA-Z]+)*\s+["']?[^\s"'`;&|()-][^\s"'`;&|()]*\.sh\b/,
-  // Heavy numerical / scientific / ML / plotting Python stacks
-  /\b(?:numpy|pandas|scipy|sklearn|scikit-learn|matplotlib|seaborn|sympy|xarray|torch|tensorflow|cv2)\b/,
+  // Heavy scientific / ML / PDF / Office / web-framework Python stacks (>=300ms cold import)
+  HEAVY_PYTHON_IMPORT_STACKS_RE,
   // Frontend bundlers, TypeScript compiler & package installers/test suites
   /(?:^|[\s;|&`(=/"'])(?:tsc|vite|esbuild|webpack|rollup)(?=$|[\s;|&`)"'])/,
   /\bnode\s+--test\b/,
@@ -183,6 +194,7 @@ function stripPassiveFileWriteHeredocs(cmd: string): string {
 /**
  * Returns true if the entire command consists strictly of trivial version/help/mkdir/ls/which probes
  * (e.g. `mkdir -p work && g++ --version | head -n 1 && make --version | head -n 1`).
+ * Excludes `pytest --version` (empirically measured 1,722ms single-core plugin autoload).
  */
 function isTrivialProbeCommand(cmd: string): boolean {
   if (
@@ -192,7 +204,8 @@ function isTrivialProbeCommand(cmd: string): boolean {
     cmd.includes('`') ||
     cmd.includes('$(') ||
     cmd.includes('<(') ||
-    cmd.includes('>(')
+    cmd.includes('>(') ||
+    /\bpytest\b/.test(cmd)
   ) {
     return false
   }
@@ -206,8 +219,9 @@ function isTrivialProbeCommand(cmd: string): boolean {
 }
 
 /**
- * Returns true for trivial inline Python import/version probes like
- * `mkdir -p w && python3 -c "import sqlite3, sklearn; print('SEARCH_STACK_OK')"` with zero heavy numeric compute.
+ * Returns true for genuinely fast (<250ms) inline Python stdlib/lightweight import probes like
+ * `python3 -c "import json, sqlite3; print('OK')"` while excluding >=300ms C-extension stacks
+ * (`pandas`, `numpy`, `scipy`, `matplotlib`, `sklearn`, `openpyxl`, `fitz`, `fastapi`, etc.).
  */
 function isTrivialPythonImportProbe(cmd: string): boolean {
   if (
@@ -221,7 +235,7 @@ function isTrivialPythonImportProbe(cmd: string): boolean {
   ) {
     return false
   }
-  if (HEAVY_NUMERIC_OPS_RE.test(cmd)) return false
+  if (HEAVY_NUMERIC_OPS_RE.test(cmd) || HEAVY_PYTHON_IMPORT_STACKS_RE.test(cmd)) return false
   const parts = cmd.split(/&&|\|\|/)
   if (parts.length === 0 || parts.length > 6) return false
   let sawPyProbe = false

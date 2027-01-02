@@ -338,9 +338,9 @@ describe('INV-S1..S5: Kernel cgroup v2 Per-Exec Isolation, Cost Classifier, Prox
     const lightCmds: string[][] = [
       ['bash', '-lc', 'g++ --version'],
       ['bash', '-lc', 'gcc -v'],
-      ['bash', '-lc', 'pytest --version && python3 --version'],
-      ['bash', '-lc', 'node -v && npm -v'],
-      ['bash', '-lc', 'mkdir -p work && python3 -c "import bs4, requests, sklearn, pytz, PIL; print(\'OK\')"'],
+      ['bash', '-lc', 'python3 --version'],
+      ['bash', '-lc', 'node -v && npm -v && esbuild --version'],
+      ['bash', '-lc', 'mkdir -p work && python3 -c "import json, sqlite3, bs4, PIL; print(\'OK\')"'],
       ['bash', '-lc', "cat > test_app.py << 'PYEOF'\nimport pytest\nimport numpy as np\ndef test_ok(): assert True\nPYEOF"],
       ['bash', '-lc', "cat << 'EOF' > Makefile\ng++ -O2 main.cpp -o main\nEOF"],
     ]
@@ -349,7 +349,10 @@ describe('INV-S1..S5: Kernel cgroup v2 Per-Exec Isolation, Cost Classifier, Prox
     }
 
     const heavyCmds: string[][] = [
+      ['bash', '-lc', 'pytest --version && python3 --version'],
       ['bash', '-lc', 'pytest -v work_py_01/tests'],
+      ['bash', '-lc', 'mkdir -p work && python3 -c "import pandas, seaborn, docx, pptx; print(\'OK\')"'],
+      ['bash', '-lc', 'mkdir -p work && python3 -c "import sklearn, pandas, numpy; print(\'OK\')"'],
       ['bash', '-lc', 'g++ -O2 main.cpp -o main'],
       ['bash', '-lc', 'make -C build -j4'],
       ['bash', '-lc', 'npx esbuild src/index.ts --bundle --outfile=dist/out.js'],
