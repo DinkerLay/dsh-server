@@ -1,11 +1,11 @@
 /**
  * Single authoritative Sandbox Tier (`light` vs `heavy`) contract & compute-cost classifier.
  *
- * Design invariants (`INV-2` / `INV-4` / `INV-S3`):
+ * Design invariants (INV-2 / INV-4 / INV-S3):
  *   - Both `light` and `heavy` tiers run the unified `dsh-sandbox-heavy:v2` image and mount the
  *     exact same VPC NFSv4.2 `/var/lib/dsh-server/users/<uid>/{workspace,tmp,env}`.
  *   - Classification is therefore governed by **real compute cost**, NOT missing-package fear:
- *       - `light`: isolated physical cores (`0-1`, `0.5C / 512M` per-exec cgroup v2 + 2s MLFQ demotion)
+ *       - `light`: isolated physical cores (`0-1`, `0.75C / 512M` per-exec cgroup v2 + 3s MLFQ demotion)
  *         for fast filesystem, text/JSON/HTML/SQLite checks, git metadata, `--version`/`--help`/`which`
  *         probes, and lightweight inline Python/Node checks.
  *       - `heavy`: isolated physical cores (`2-6`, `1.0C / 1024M` per-exec cgroup v2) for true
@@ -66,7 +66,7 @@ export function readNodeSandboxProfile(node: {
 // strictly for genuinely fast (<250ms) commands (`python3 --version` 3ms, stdlib json 34ms,
 // PIL.Image 52ms, bs4 221ms, mkdir/ls/cat/rg/sqlite3/jq/git).
 const HEAVY_PYTHON_IMPORT_STACKS_RE =
-  /\b(?:numpy|pandas|scipy|sklearn|scikit-learn|matplotlib|seaborn|sympy|xarray|torch|tensorflow|keras|jax|cv2|reportlab|openpyxl|fitz|pymupdf|pypdf|pdfplumber|docx|pptx|fastapi|uvicorn|starlette|django|pytest)\b/
+  /\b(?:numpy|pandas|scipy|sklearn|scikit-learn|matplotlib|seaborn|sympy|mpmath|xarray|torch|tensorflow|keras|jax|cv2|reportlab|openpyxl|fitz|pymupdf|pypdf|pdfplumber|pdfminer|pypdfium2|docx|pptx|flask|werkzeug|jinja2|fastapi|uvicorn|starlette|pydantic|pydantic_core|django|pytest)\b/
 
 // Fast-path version/help/existence probe patterns: never route trivial metadata probes to Heavy!
 // Matches individual sub-commands separated by `&&`, `||`, `;`, `|`.
@@ -93,14 +93,17 @@ const HEAVY_COMMAND_PATTERNS: readonly RegExp[] = [
   /(?:^|[\s;|&`(=/"'])go\s+(?:build|test)\b/,
   // Python test runners, pip, & SWE-bench repositories
   /(?:^|[\s;|&`(=/"'])(?:pytest|pip3?)(?=$|[\s;|&`)"'])/,
-  /-m\s+(?:pytest|pip)\b/,
+  /(?:^|[\s;|&`(=/"'])-[bBdEhiIOPqRsStuvVx]*m\s*(?:pytest|pip)\b/,
   /\/opt\/swe-repos\b/,
   /\.swe_fix\.patch\b/,
   /\bgit\s+(?:-c\s+\S+\s+)*clone\b/,
   /\bcatch2(?:_main\.o|\.hpp)?\b/i,
-  // Opaque Python / Shell script files whose internal compute cost is unbounded (supports `-W ignore`, `-X dev`, `-u`, etc.)
-  /(?:^|[\s;|&`(=/"'])python3?\b(?:\s+(?:-[WX]\s+\S+|-(?!c\b)[a-zA-Z]+))*\s+["']?[^\s"'`;&|()-][^\s"'`;&|()]*\.py\b/,
-  /(?:^|[\s;|&`(=/"'])(?:ba|da|z)?sh\b(?:\s+-(?!c\b|lc\b|cl\b)[a-zA-Z]+)*\s+["']?[^\s"'`;&|()-][^\s"'`;&|()]*\.sh\b/,
+  // Opaque Python / Shell script files whose internal compute cost is unbounded (supports `-W ignore`, `-RW ignore`, `-X dev`, `-u`, `--`, `python3.12`, etc.)
+  /(?:^|[\s;|&`(=/"'])python(?:\d+(?:\.\d+)*)?\b(?:\s+(?:-[bBdEhiIOPqRsStuvVx]*[WXQ]\s+\S+|-(?!c\b)[a-zA-Z]+|--))*\s+["']?[^\s"'`;&|()-][^\s"'`;&|()]*\.py\b/,
+  /(?:^|[\s;|&`(=/"'])(?:ba|da|z)?sh\b(?:\s+(?:-[oO]\s+\S+|-(?!c\b|lc\b|cl\b)[a-zA-Z]+|--))*\s+["']?[^\s"'`;&|()-][^\s"'`;&|()]*\.sh\b/,
+  // Shell startup-script hooks & `find -exec` opaque command dispatch
+  /\b(?:BASH_ENV|PYTHONSTARTUP)\s*=/,
+  /(?:^|[\s;|&`(])find\b[^;\n|&]*\s-(?:exec|execdir|ok|okdir)\b/,
   // Heavy scientific / ML / PDF / Office / web-framework Python stacks (>=300ms cold import)
   HEAVY_PYTHON_IMPORT_STACKS_RE,
   // Frontend bundlers, TypeScript compiler & package installers/test suites
@@ -111,10 +114,11 @@ const HEAVY_COMMAND_PATTERNS: readonly RegExp[] = [
 
 const HEAVY_SCRIPT_BYTES_THRESHOLD = 6_000
 const INTERACTIVE_SHELL_RE = /^(?:\/(?:usr\/)?bin\/)?(?:ba|z|da)?sh$/
+const ENV_BIN_RE = /^(?:\/(?:usr\/)?bin\/)?env$/
 
 function isBareInteractiveShell(argv: readonly string[]): boolean {
   let idx = 0
-  if (argv[0] === '/usr/bin/env' || argv[0] === 'env') idx = 1
+  if (argv[0] && ENV_BIN_RE.test(argv[0])) idx = 1
   const bin = argv[idx]
   if (!bin || !INTERACTIVE_SHELL_RE.test(bin)) return false
   for (let i = idx + 1; i < argv.length; i++) {
@@ -129,7 +133,7 @@ function isBareInteractiveShell(argv: readonly string[]): boolean {
 /** Extract the inner command string if argv is a shell `-c`/`-lc` wrapper, otherwise join argv. */
 function extractCommandBody(argv: readonly string[]): string {
   let idx = 0
-  if (argv[0] === '/usr/bin/env' || argv[0] === 'env') idx = 1
+  if (argv[0] && ENV_BIN_RE.test(argv[0])) idx = 1
   const bin = argv[idx]
   if (bin && INTERACTIVE_SHELL_RE.test(bin)) {
     for (let i = idx + 1; i < argv.length - 1; i++) {

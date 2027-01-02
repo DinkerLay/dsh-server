@@ -481,6 +481,7 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
       }
       const tplEnv = parseEnv(template.Config?.Env)
       const tplMock = (tplEnv.get('DSH_MOCK_LLM_URL') ?? '').trim()
+      const tplMockCtx = (tplEnv.get('DSH_MOCK_LLM_CONTEXT_WINDOW') ?? '').trim()
       const tplPrivate = tplEnv.get('DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS') ?? ''
       const tplUv = tplEnv.get('UV_THREADPOOL_SIZE') ?? ''
       const tplCgroup = template.HostConfig?.CgroupParent ?? ''
@@ -496,12 +497,14 @@ export class DockerSocketNodeScaler implements ElasticNodeScaler {
         if (insp.status < 200 || insp.status >= 300) continue
         const wEnv = parseEnv(insp.data.Config?.Env)
         const wMock = (wEnv.get('DSH_MOCK_LLM_URL') ?? '').trim()
+        const wMockCtx = (wEnv.get('DSH_MOCK_LLM_CONTEXT_WINDOW') ?? '').trim()
         const wPrivate = wEnv.get('DSH_SERVER_ALLOW_PRIVATE_LLM_ENDPOINTS') ?? ''
         const wUv = wEnv.get('UV_THREADPOOL_SIZE') ?? ''
         const wCgroup = insp.data.HostConfig?.CgroupParent ?? ''
         const wCpuset = insp.data.HostConfig?.CpusetCpus ?? ''
         if (
           wMock !== tplMock ||
+          wMockCtx !== tplMockCtx ||
           wPrivate !== tplPrivate ||
           wUv !== tplUv ||
           wCgroup !== tplCgroup ||

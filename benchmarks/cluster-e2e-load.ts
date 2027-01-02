@@ -33,6 +33,21 @@ import {
   type FailureKind,
   type TimeoutMode,
 } from './adaptive-timeout.js'
+import {
+  computeTurnBucketDegradation,
+  createStateStreamGuard,
+  createTailWindowBuffer,
+  extractAssistantMessageText,
+  extractAssistantStreamTextDelta,
+  isAssistantStreamContentFrame,
+  isToolResultError,
+  resolveEffectiveMax503Retries,
+  resolveSseIntegrityPreflight,
+  shouldRecordSteadyStateConcurrencySample,
+  verifyTurnSseIntegrity,
+  type TailWindowBuffer,
+  type TurnLatencySample,
+} from './long-horizon-metrics.js'
 
 interface CliArgs {
   url: string
@@ -53,7 +68,11 @@ interface CliArgs {
   churnMinTasks: number
   churnMaxTasks: number
   tasksPerSession: number
-  mode: 'fixed' | 'drain-pool' | 'soak'
+  mode: 'fixed' | 'drain-pool' | 'soak' | 'long-horizon'
+  stressMode: 'task-per-turn' | 'stateful-project'
+  verifySseIntegrity: boolean
+  explicitVerifyIntegrity: boolean
+  wsReconnectEvery: number
   mockCategories: string
   mockDatasets: string
   mockDepthTier: '' | 'short' | 'medium' | 'long'
@@ -85,6 +104,10 @@ function parseArgs(): CliArgs {
   let explicitTimeoutMode = false
   let explicitFixedTimeout = false
   let explicitUserPrefix = Boolean(process.env.BENCH_USER_PREFIX)
+  let explicitChainTurns = false
+  let explicitMultiTurnRatio = false
+  let explicitTurnThinkMs = false
+  let explicitVerifyIntegrity = false
   const args: CliArgs = {
     url: process.env.BENCH_GATEWAY_URL ?? 'http://127.0.0.1:3080',
     opsUrl: process.env.BENCH_OPS_URL ?? 'http://127.0.0.1:3090',
@@ -105,6 +128,10 @@ function parseArgs(): CliArgs {
     churnMaxTasks: 3,
     tasksPerSession: 1,
     mode: 'drain-pool',
+    stressMode: 'task-per-turn',
+    verifySseIntegrity: false,
+    explicitVerifyIntegrity: false,
+    wsReconnectEvery: 0,
     mockCategories: '',
     mockDatasets: '',
     mockDepthTier: '',
@@ -139,6 +166,18 @@ function parseArgs(): CliArgs {
       args.cleanup = true
       continue
     }
+    if (raw === '--verify-sse-integrity') {
+      explicitVerifyIntegrity = true
+      args.explicitVerifyIntegrity = true
+      args.verifySseIntegrity = true
+      continue
+    }
+    if (raw === '--no-verify-sse-integrity') {
+      explicitVerifyIntegrity = true
+      args.explicitVerifyIntegrity = true
+      args.verifySseIntegrity = false
+      continue
+    }
     const eq = raw.indexOf('=')
     if (eq === -1) continue
     const k = raw.slice(0, eq)
@@ -168,8 +207,13 @@ function parseArgs(): CliArgs {
     } else if (k === '--churn-min') args.churnMinTasks = Math.max(1, Number(v) || 1)
     else if (k === '--churn-max') args.churnMaxTasks = Math.max(1, Number(v) || 3)
     else if (k === '--tasks-per-session') args.tasksPerSession = Math.max(1, Number(v) || 1)
-    else if (k === '--mode' && (v === 'fixed' || v === 'drain-pool' || v === 'soak')) args.mode = v
-    else if (k === '--workload') {
+    else if (k === '--mode' && (v === 'fixed' || v === 'drain-pool' || v === 'soak' || v === 'long-horizon')) {
+      args.mode = v
+    } else if (k === '--stress-mode' && (v === 'task-per-turn' || v === 'stateful-project')) {
+      args.stressMode = v
+    } else if (k === '--ws-reconnect-every') {
+      args.wsReconnectEvery = Math.max(0, Math.floor(Number(v) || 0))
+    } else if (k === '--workload') {
       if (v !== 'mock-llm') {
         throw new Error(
           `Legacy --workload=${v} was removed from dsh-server. Use standalone @dinkerlay/mock-llm (--workload=mock-llm or omit flag).`,
@@ -185,13 +229,18 @@ function parseArgs(): CliArgs {
     } else if (k === '--mock-max-idle-sec') {
       const n = Number(v)
       if (Number.isFinite(n) && n >= 0) args.mockMaxIdleSec = n
-    } else if (k === '--chain-turns') args.mockChainTurns = Math.min(10, Math.max(1, Number(v) || 1))
-    else if (k === '--multi-turn-ratio') {
+    } else if (k === '--chain-turns') {
+      explicitChainTurns = true
+      args.mockChainTurns = Math.min(500, Math.max(1, Math.floor(Number(v) || 1)))
+    } else if (k === '--multi-turn-ratio') {
+      explicitMultiTurnRatio = true
       const r = Number(v)
       args.mockMultiTurnRatio = Number.isFinite(r) ? Math.min(1, Math.max(0, r)) : undefined
     } else if (k === '--mock-sample-mode' && (v === 'weighted' || v === 'drain-all')) args.mockSampleMode = v
-    else if (k === '--turn-think-ms') args.turnThinkMs = Math.max(0, Number(v) || 0)
-    else if (k === '--drain-rounds') args.drainRounds = Math.max(1, Number(v) || 1)
+    else if (k === '--turn-think-ms') {
+      explicitTurnThinkMs = true
+      args.turnThinkMs = Math.max(0, Number(v) || 0)
+    } else if (k === '--drain-rounds') args.drainRounds = Math.max(1, Number(v) || 1)
     else if (k === '--drain-tasks') args.drainTasks = Math.max(1, Number(v) || 1)
     else if (k === '--refill-jitter-ms') args.refillJitterMs = Math.max(0, Number(v) || 0)
     else if (k === '--max-503-retries') args.max503Retries = Math.max(0, Number(v) || 0)
@@ -218,6 +267,15 @@ function parseArgs(): CliArgs {
   }
   if (!explicitTimeoutMode && explicitFixedTimeout) {
     args.taskTimeoutMode = 'fixed'
+  }
+  if (args.mode === 'long-horizon') {
+    if (!explicitChainTurns) args.mockChainTurns = 200
+    if (!explicitTurnThinkMs) args.turnThinkMs = 0
+    if (!explicitVerifyIntegrity) args.verifySseIntegrity = true
+  }
+  if ((explicitChainTurns && args.mockChainTurns > 1) || args.mode === 'long-horizon') {
+    // Prevent default multiTurnRatio=0.35 from silently overriding an explicit multi-turn chain length
+    if (!explicitMultiTurnRatio) args.mockMultiTurnRatio = undefined
   }
   // Never reuse production `user0..user9` accounts in soak mode unless explicitly requested (P2-6)
   if (args.mode === 'soak' && !explicitUserPrefix) {
@@ -349,7 +407,14 @@ interface SessionTaskResult {
   estimatedIdleSec?: number
   turnEstimatedIdleSecs?: readonly (number | undefined)[]
   toolCallsObserved: number
+  toolErrorsObserved?: number
   streamFramesObserved: number
+  maxInterFrameGapMs?: number
+  sseIntegrityChecked?: number
+  sseIntegrityPassed?: number
+  wsReconnectsCompleted?: number
+  wsReconnectMaxSnapshotMs?: number
+  turnSamples?: readonly TurnLatencySample[]
   gateway503Retries: number
   turnsCompleted: number
   turnsTotal: number
@@ -361,8 +426,9 @@ interface SessionTaskResult {
 
 /**
  * Executes a multi-turn session inside ONE persistent DSH session & ONE WebSocket `/api/remote.mux`,
- * sequentially running 1-3 real native DSH trace turns separated by human think time (`turnThinkMs`),
- * verifying authoritative DSH `turn/end` completion & streamed assistant output on EVERY turn.
+ * sequentially running 1-500 real native DSH trace turns separated by optional think time (`turnThinkMs`),
+ * verifying authoritative DSH `turn/end` completion, optional `[SSE_OK]` cryptographic payload integrity,
+ * periodic WS reconnect snapshots, and per-turn degradation telemetry.
  */
 interface MultiTurnWorkloadAdapter {
   readonly id: string
@@ -399,6 +465,10 @@ async function runRealisticMultiTurnSession(opts: {
   stallTimeoutMs: number
   turnThinkMs: number
   max503Retries: number
+  stressMode?: 'task-per-turn' | 'stateful-project'
+  verifySseIntegrity?: boolean
+  wsReconnectEvery?: number
+  getCurrentWorkerRssMb?: () => number
   rng: () => number
   onSessionActiveDelta: (delta: 1 | -1) => void
   onBackoffDelta?: (delta: 1 | -1) => void
@@ -413,8 +483,15 @@ async function runRealisticMultiTurnSession(opts: {
   let wsReadyMs = 0
   let ttftMs: number | null = null
   let toolCallsObserved = 0
+  let toolErrorsObserved = 0
   let streamFramesObserved = 0
+  let sessionMaxInterFrameGapMs = 0
+  let sseIntegrityChecked = 0
+  let sseIntegrityPassed = 0
+  let wsReconnectsCompleted = 0
+  let wsReconnectMaxSnapshotMs = 0
   let gateway503Retries = 0
+  const turnSamples: TurnLatencySample[] = []
 
   const sleepBackoff503 = async (retryAfterSec?: number) => {
     const baseMs = Math.min(10_000, Math.max(1_500, (retryAfterSec ?? 4) * 1000))
@@ -513,34 +590,41 @@ async function runRealisticMultiTurnSession(opts: {
     })
     if (!selRes.ok) throw new Error(`session/selectModel failed: ${JSON.stringify(selRes.error)}`)
 
-    // 3. Open ONE persistent WebSocket `/api/remote.mux` and wait for initial snapshot
+    // 3. Open persistent WebSocket `/api/remote.mux` (supports optional periodic reconnect checks)
     const wsBase = opts.gatewayUrl.replace(/^http/i, 'ws')
     const wsUrl = `${wsBase}/api/remote.mux?dsh_session=${encodeURIComponent(opts.token)}`
-    const tWs = performance.now()
-    ws = new WebSocket(wsUrl)
 
     let wsFatalError: string | null = null
-    let snapshotSeen = false
     let resolveReady: ((err?: string) => void) | null = null
 
     const TOOL_INFRA_FAILURE_MARKER = '[MOCK_LLM_TOOL_INFRA_FAILURE]'
 
     interface ActiveTurnState {
       turnIdx: number
+      turnNumber: number
       expectedMarker: string
       promptSentAt: number
+      turnTtftMs: number | null
+      lastFrameAt: number
+      maxInterFrameGapMs: number
+      turnStreamFrames: number
+      turnToolCalls: number
+      turnToolErrors: number
       sawRunning: boolean
       assistantFrames: number
       turnEndKind?: string
       turnEndError?: string
+      observedTail: TailWindowBuffer
+      currentStepStreamText: string
+      lastAssistantMessageText: string
       sandboxInfraError?: string
       streamTail: string
-      observedText: string
       settled: boolean
-      resolve: (outcome: { passed: boolean; error?: string }) => void
+      resolve: (outcome: { passed: boolean; error?: string; integrityOk: boolean }) => void
       touchActivity: () => void
     }
     let activeTurn: ActiveTurnState | null = null
+    const stateGuard = createStateStreamGuard()
 
     const inspectTextForInfraFailure = (t: ActiveTurnState, snippet: string) => {
       if (!snippet) return
@@ -558,50 +642,48 @@ async function runRealisticMultiTurnSession(opts: {
       }
     }
 
-    const extractStreamFrameText = (frame: unknown): string => {
-      if (!frame || typeof frame !== 'object') return ''
-      const f = frame as {
-        delta?: unknown
-        text?: unknown
-        content?: unknown
-        chunk?: { type?: unknown; text?: unknown; block?: { text?: unknown } }
-      }
-      if (f.chunk && typeof f.chunk === 'object') {
-        if (typeof f.chunk.text === 'string' && f.chunk.text) return f.chunk.text
-        if (f.chunk.block && typeof f.chunk.block.text === 'string' && f.chunk.block.text) {
-          return f.chunk.block.text
-        }
-      }
-      if (typeof f.delta === 'string') return f.delta
-      if (typeof f.text === 'string') return f.text
-      if (typeof f.content === 'string') return f.content
-      return ''
-    }
-
-    const evaluateTurnState = (t: ActiveTurnState): { ready: boolean; passed: boolean; error?: string } => {
+    const evaluateTurnState = (
+      t: ActiveTurnState,
+    ): { ready: boolean; passed: boolean; integrityOk: boolean; error?: string } => {
       if (t.turnEndError) {
-        return { ready: true, passed: false, error: t.turnEndError }
+        return { ready: true, passed: false, integrityOk: false, error: t.turnEndError }
       }
       if (t.sandboxInfraError) {
-        return { ready: true, passed: false, error: t.sandboxInfraError }
+        return { ready: true, passed: false, integrityOk: false, error: t.sandboxInfraError }
       }
       if (t.turnEndKind && t.turnEndKind !== 'completed' && t.turnEndKind !== 'max-tokens') {
-        return { ready: true, passed: false, error: `turn/end:${t.turnEndKind}` }
+        return { ready: true, passed: false, integrityOk: false, error: `turn/end:${t.turnEndKind}` }
       }
       if (t.expectedMarker) {
-        const ok = t.observedText.includes(t.expectedMarker) && t.observedText.includes('VERIFIED_PASS')
-        return { ready: ok, passed: ok, error: ok ? undefined : `Missing golden marker ${t.expectedMarker}` }
+        const tailText = t.observedTail.tail()
+        const ok = tailText.includes(t.expectedMarker) && tailText.includes('VERIFIED_PASS')
+        return { ready: ok, passed: ok, integrityOk: ok, error: ok ? undefined : `Missing golden marker ${t.expectedMarker}` }
       }
       // Authoritative Native DSH v2 completion: `turn/end` with `completed` / `max-tokens` + real assistant output
       if ((t.turnEndKind === 'completed' || t.turnEndKind === 'max-tokens') && t.assistantFrames > 0) {
-        return { ready: true, passed: true }
+        if (opts.verifySseIntegrity) {
+          const check = verifyTurnSseIntegrity(t.lastAssistantMessageText, t.currentStepStreamText, t.turnNumber)
+          if (!check.valid) {
+            // Defer settlement to `state-1` + `graceTimer` so trailing `assistant/message` or stream frames can arrive
+            return { ready: false, passed: false, integrityOk: false, error: check.error }
+          }
+          return { ready: true, passed: true, integrityOk: true }
+        }
+        return { ready: true, passed: true, integrityOk: true }
       }
-      return { ready: false, passed: false }
+      return { ready: false, passed: false, integrityOk: false }
     }
 
-    const settleActiveTurn = (outcome: { passed: boolean; error?: string }) => {
+    let graceArmedByStateIdle = false
+
+    const settleActiveTurn = (
+      outcome: { passed: boolean; error?: string; integrityOk: boolean },
+      settledBeforeStateIdle = false,
+    ) => {
       if (!activeTurn || activeTurn.settled) return
       activeTurn.settled = true
+      graceArmedByStateIdle = false
+      stateGuard.onTurnSettled(settledBeforeStateIdle)
       if (turnTimer) {
         clearTimeout(turnTimer)
         turnTimer = undefined
@@ -619,6 +701,68 @@ async function runRealisticMultiTurnSession(opts: {
       fn(outcome)
     }
 
+    const armGraceTimer = (turnRef: ActiveTurnState, fromStateIdle: boolean) => {
+      if (fromStateIdle) graceArmedByStateIdle = true
+      if (graceTimer) return
+      graceTimer = setTimeout(() => {
+        graceTimer = undefined
+        const settledBeforeStateIdle = !graceArmedByStateIdle
+        graceArmedByStateIdle = false
+        if (!activeTurn || activeTurn !== turnRef || turnRef.settled) return
+        const finalEv = evaluateTurnState(turnRef)
+        if (finalEv.ready) {
+          settleActiveTurn(
+            {
+              passed: finalEv.passed,
+              integrityOk: finalEv.integrityOk,
+              error: finalEv.error,
+            },
+            settledBeforeStateIdle,
+          )
+          return
+        }
+        // Fallback: if turn cleanly completed with real assistant output and no error
+        if (
+          !turnRef.expectedMarker &&
+          !turnRef.turnEndError &&
+          !turnRef.sandboxInfraError &&
+          turnRef.assistantFrames > 0
+        ) {
+          if (opts.verifySseIntegrity) {
+            const check = verifyTurnSseIntegrity(
+              turnRef.lastAssistantMessageText,
+              turnRef.currentStepStreamText,
+              turnRef.turnNumber,
+            )
+            settleActiveTurn(
+              {
+                passed: check.valid,
+                integrityOk: check.valid,
+                error: check.valid ? undefined : check.error,
+              },
+              settledBeforeStateIdle,
+            )
+            return
+          }
+          settleActiveTurn({ passed: true, integrityOk: true }, settledBeforeStateIdle)
+          return
+        }
+        settleActiveTurn(
+          {
+            passed: false,
+            integrityOk: false,
+            error:
+              turnRef.turnEndError ??
+              turnRef.sandboxInfraError ??
+              finalEv.error ??
+              `Turn finished without assistant output (turnEnd=${turnRef.turnEndKind ?? 'none'}, frames=${turnRef.assistantFrames})`,
+          },
+          settledBeforeStateIdle,
+        )
+      }, 2_000)
+      graceTimer.unref()
+    }
+
     const failConnection = (reason: string) => {
       wsFatalError = wsFatalError ?? reason
       if (resolveReady) {
@@ -626,216 +770,301 @@ async function runRealisticMultiTurnSession(opts: {
         resolveReady = null
         fn(reason)
       }
-      settleActiveTurn({ passed: false, error: reason })
+      settleActiveTurn({ passed: false, integrityOk: false, error: reason })
     }
 
-    ws.addEventListener('open', () => {
-      ws?.send(
-        JSON.stringify({
-          type: 'open',
-          streamId: 'follow-1',
-          endpoint: 'session/follow',
-          payload: {
-            args: {
-              request: {
-                address: { kind: 'session', sessionId },
-                activate: true,
-                assistantStream: true,
+    const connectSessionWebSocket = async (): Promise<number> => {
+      stateGuard.resetOnReconnect()
+      if (ws) {
+        const prevWs = ws
+        ws = null
+        try {
+          prevWs.close()
+        } catch {
+          // ignore
+        }
+      }
+      const tWs = performance.now()
+      const myWs = new WebSocket(wsUrl)
+      ws = myWs
+      let localSnapshotSeen = false
+      let localSnapshotMs = 0
+
+      myWs.addEventListener('open', () => {
+        if (ws !== myWs) return
+        myWs.send(
+          JSON.stringify({
+            type: 'open',
+            streamId: 'follow-1',
+            endpoint: 'session/follow',
+            payload: {
+              args: {
+                request: {
+                  address: { kind: 'session', sessionId },
+                  activate: true,
+                  assistantStream: true,
+                },
               },
             },
-          },
-        }),
-      )
-      ws?.send(
-        JSON.stringify({
-          type: 'open',
-          streamId: 'state-1',
-          endpoint: 'session/observeState',
-          payload: { args: { request: { sessionId } } },
-        }),
-      )
-    })
+          }),
+        )
+        myWs.send(
+          JSON.stringify({
+            type: 'open',
+            streamId: 'state-1',
+            endpoint: 'session/observeState',
+            payload: { args: { request: { sessionId } } },
+          }),
+        )
+      })
 
-    ws.addEventListener('error', (ev) => {
-      const detail =
-        (ev as { message?: string; error?: { message?: string } })?.message ??
-        (ev as { error?: { message?: string } })?.error?.message ??
-        ''
-      failConnection(`WebSocket error${detail ? `: ${detail}` : ''}`)
-    })
+      myWs.addEventListener('error', (ev) => {
+        if (ws !== myWs) return
+        const detail =
+          (ev as { message?: string; error?: { message?: string } })?.message ??
+          (ev as { error?: { message?: string } })?.error?.message ??
+          ''
+        failConnection(`WebSocket error${detail ? `: ${detail}` : ''}`)
+      })
 
-    ws.addEventListener('close', (ev) => {
-      failConnection(
-        `WebSocket closed early (code=${ev.code}, snapshot=${snapshotSeen}, turns=${turnsCompleted}/${turnsTotal}, frames=${streamFramesObserved})`,
-      )
-    })
+      myWs.addEventListener('close', (ev) => {
+        if (ws !== myWs) return
+        failConnection(
+          `WebSocket closed early (code=${ev.code}, snapshot=${localSnapshotSeen}, turns=${turnsCompleted}/${turnsTotal}, frames=${streamFramesObserved})`,
+        )
+      })
 
-    ws.addEventListener('message', (ev) => {
-      let msg: { type?: string; streamId?: string; value?: unknown; error?: { code?: string; message?: string } }
-      try {
-        msg = JSON.parse(String(ev.data)) as typeof msg
-      } catch {
-        return
-      }
-      if (msg.type === 'error') {
-        failConnection(`WS stream error (${msg.streamId}): ${msg.error?.code ?? ''} ${msg.error?.message ?? ''}`)
-        return
-      }
-      if (msg.type !== 'item') return
-      streamFramesObserved++
+      myWs.addEventListener('message', (ev) => {
+        if (ws !== myWs) return
+        let msg: { type?: string; streamId?: string; value?: unknown; error?: { code?: string; message?: string } }
+        try {
+          msg = JSON.parse(String(ev.data)) as typeof msg
+        } catch {
+          return
+        }
+        if (msg.type === 'error') {
+          failConnection(`WS stream error (${msg.streamId}): ${msg.error?.code ?? ''} ${msg.error?.message ?? ''}`)
+          return
+        }
+        if (msg.type !== 'item') return
+        streamFramesObserved++
 
-      if (msg.streamId === 'state-1') {
-        const st = msg.value as { running?: boolean } | undefined
+        if (msg.streamId === 'state-1') {
+          const st = msg.value as { running?: boolean; cursor?: number } | undefined
+          if (!activeTurn || activeTurn.settled) {
+            stateGuard.onIdleStateBetweenTurns(st ?? {})
+            return
+          }
+          const transition = stateGuard.onStateUpdate(st ?? {})
+          if (transition === 'ignore') return
+          activeTurn.touchActivity()
+          if (transition === 'running') {
+            activeTurn.sawRunning = true
+            return
+          }
+          if (transition === 'idle') {
+            const turnRef = activeTurn
+            const evRes = evaluateTurnState(turnRef)
+            if (evRes.ready) {
+              settleActiveTurn({ passed: evRes.passed, integrityOk: evRes.integrityOk, error: evRes.error }, false)
+            } else {
+              // Allow final follow-1 `turn/end` or assistant frame up to 2s if state-1 arrived slightly first
+              armGraceTimer(turnRef, true)
+            }
+          }
+          return
+        }
+
+        const val = msg.value as Record<string, unknown> | undefined
+        if (!val) return
+
+        if (val.type === 'snapshot') {
+          if (typeof val.cursor === 'number') stateGuard.onFollowSeq(val.cursor)
+          if (!localSnapshotSeen) {
+            localSnapshotSeen = true
+            localSnapshotMs = performance.now() - tWs
+            if (resolveReady) {
+              const fn = resolveReady
+              resolveReady = null
+              fn(undefined)
+            }
+          }
+          return
+        }
+
+        // Advance durable log sequence cursor even for inter-turn events (e.g. `permission/preset`,
+        // `session/title`, late `turn/end`, or background job notices) so next turnMinCursor stays exact (R5-P2-1)
+        if (val.type !== 'assistant-stream') {
+          const preEvObj = (val.event ?? val) as Record<string, unknown>
+          if (typeof preEvObj.seq === 'number') {
+            stateGuard.onFollowSeq(preEvObj.seq)
+          }
+        }
+
         if (!activeTurn || activeTurn.settled) return
+        const now = performance.now()
+        if (activeTurn.lastFrameAt > 0) {
+          const gap = now - activeTurn.lastFrameAt
+          if (gap > activeTurn.maxInterFrameGapMs) activeTurn.maxInterFrameGapMs = gap
+        }
+        activeTurn.lastFrameAt = now
+        activeTurn.turnStreamFrames++
         activeTurn.touchActivity()
-        if (st?.running) activeTurn.sawRunning = true
-        if (activeTurn.sawRunning && st && st.running === false) {
-          const turnRef = activeTurn
-          const evRes = evaluateTurnState(turnRef)
-          if (evRes.ready) {
-            settleActiveTurn({ passed: evRes.passed, error: evRes.error })
-          } else if (!graceTimer) {
-            // Allow final follow-1 `turn/end` or assistant frame up to 2s if state-1 arrived slightly first
-            graceTimer = setTimeout(() => {
-              graceTimer = undefined
-              if (!activeTurn || activeTurn !== turnRef || turnRef.settled) return
-              const finalEv = evaluateTurnState(turnRef)
-              if (finalEv.ready) {
-                settleActiveTurn({ passed: finalEv.passed, error: finalEv.error })
-                return
-              }
-              // Fallback: if state-1 cleanly transitioned running->false with real assistant output and no error
-              if (
-                !turnRef.expectedMarker &&
-                !turnRef.turnEndError &&
-                !turnRef.sandboxInfraError &&
-                turnRef.assistantFrames > 0
-              ) {
-                settleActiveTurn({ passed: true })
-                return
-              }
-              settleActiveTurn({
-                passed: false,
-                error:
-                  turnRef.turnEndError ??
-                  turnRef.sandboxInfraError ??
-                  finalEv.error ??
-                  `Turn finished without assistant output (turnEnd=${turnRef.turnEndKind ?? 'none'}, frames=${turnRef.assistantFrames})`,
-              })
-            }, 2_000)
-            graceTimer.unref()
+
+        if (val.type === 'assistant-stream') {
+          stateGuard.onFollowTurnActivity()
+          const frameObj = val.frame && typeof val.frame === 'object' ? (val.frame as Record<string, unknown>) : undefined
+          if (frameObj && String(frameObj.type ?? '').toLowerCase() === 'start') {
+            // Reset partial streamed text on retry attempts so Attempt 1 cannot contaminate Attempt 2 integrity (R4-P2-1)
+            activeTurn.currentStepStreamText = ''
+            activeTurn.streamTail = ''
+          }
+          const isContentFrame = isAssistantStreamContentFrame(val.frame)
+          if (isContentFrame) {
+            if (activeTurn.promptSentAt > 0) {
+              const deltaMs = now - activeTurn.promptSentAt
+              if (ttftMs === null) ttftMs = deltaMs
+              if (activeTurn.turnTtftMs === null) activeTurn.turnTtftMs = deltaMs
+            }
+            activeTurn.assistantFrames++
+            const deltaText = extractAssistantStreamTextDelta(val.frame)
+            if (deltaText) {
+              activeTurn.currentStepStreamText += deltaText
+              activeTurn.streamTail = (activeTurn.streamTail + deltaText).slice(-1024)
+              inspectTextForInfraFailure(activeTurn, activeTurn.streamTail)
+            }
+          }
+          if (activeTurn.expectedMarker && val.frame) {
+            activeTurn.observedTail.append('\n' + JSON.stringify(val.frame))
+          }
+          if (graceTimer) {
+            const evRes = evaluateTurnState(activeTurn)
+            if (evRes.ready) {
+              settleActiveTurn(
+                { passed: evRes.passed, integrityOk: evRes.integrityOk, error: evRes.error },
+                !graceArmedByStateIdle,
+              )
+            }
+          }
+          return
+        }
+
+        const evObj = (val.event ?? val) as Record<string, unknown>
+        const evSeq = typeof evObj.seq === 'number' ? evObj.seq : undefined
+        stateGuard.onFollowTurnActivity(evSeq)
+        const evType = String(evObj.type ?? '')
+        if (evType === 'assistant/message') {
+          activeTurn.assistantFrames++
+          if (activeTurn.promptSentAt > 0) {
+            const deltaMs = now - activeTurn.promptSentAt
+            if (ttftMs === null) ttftMs = deltaMs
+            if (activeTurn.turnTtftMs === null) activeTurn.turnTtftMs = deltaMs
+          }
+          const msgText = extractAssistantMessageText(evObj)
+          if (msgText) {
+            activeTurn.lastAssistantMessageText = msgText
+            inspectTextForInfraFailure(activeTurn, msgText)
+          } else {
+            inspectTextForInfraFailure(activeTurn, JSON.stringify(evObj))
+          }
+          if (graceTimer) {
+            const evRes = evaluateTurnState(activeTurn)
+            if (evRes.ready) {
+              settleActiveTurn(
+                { passed: evRes.passed, integrityOk: evRes.integrityOk, error: evRes.error },
+                !graceArmedByStateIdle,
+              )
+            }
+          }
+        } else if (evType === 'tool/call' || (evType.includes('tool') && evType.includes('start'))) {
+          toolCallsObserved++
+          activeTurn.turnToolCalls++
+          // Reset per-step text accumulators so intermediate tool-step prose cannot contaminate final stop integrity
+          activeTurn.currentStepStreamText = ''
+          activeTurn.lastAssistantMessageText = ''
+          activeTurn.streamTail = ''
+        } else if (evType === 'tool/result' || (evType.includes('tool') && evType.includes('result'))) {
+          const surfaceOp = evObj.surfaceOp as { op?: string } | undefined
+          if (surfaceOp?.op !== 'replace') {
+            activeTurn.currentStepStreamText = ''
+            activeTurn.lastAssistantMessageText = ''
+            activeTurn.streamTail = ''
+            if (isToolResultError(evObj)) {
+              toolErrorsObserved++
+              activeTurn.turnToolErrors++
+            }
+          }
+        } else if (evType === 'turn/end') {
+          const data = evObj.data as { reason?: { kind?: string; error?: { code?: string; message?: string } } } | undefined
+          const kind = data?.reason?.kind
+          if (kind) activeTurn.turnEndKind = kind
+          if (kind === 'error') {
+            const errObj = data?.reason?.error
+            activeTurn.turnEndError = `turn/end:error (${errObj?.code ?? 'UNKNOWN'}: ${errObj?.message ?? 'unknown'})`
+          } else if (kind && kind !== 'completed' && kind !== 'max-tokens') {
+            activeTurn.turnEndError = `turn/end:${kind}`
+          }
+          const evRes = evaluateTurnState(activeTurn)
+          if (evRes.ready && (!evRes.passed || graceArmedByStateIdle || !activeTurn.sawRunning)) {
+            const settledBeforeStateIdle = !graceArmedByStateIdle
+            settleActiveTurn(
+              { passed: evRes.passed, integrityOk: evRes.integrityOk, error: evRes.error },
+              settledBeforeStateIdle,
+            )
+          } else {
+            // Even when state-1 coalesced `running: true -> false`, arm 2s grace timer on turn/end so
+            // integrity mismatches or missing output settle promptly with the real diagnostic (R4-P1-3)
+            armGraceTimer(activeTurn, false)
           }
         }
-        return
-      }
 
-      const val = msg.value as Record<string, unknown> | undefined
-      if (!val) return
-
-      if (val.type === 'snapshot' && !snapshotSeen) {
-        snapshotSeen = true
-        wsReadyMs = performance.now() - tWs
-        if (resolveReady) {
-          const fn = resolveReady
-          resolveReady = null
-          fn(undefined)
-        }
-        return
-      }
-
-      if (!activeTurn || activeTurn.settled) return
-      activeTurn.touchActivity()
-
-      if (val.type === 'assistant-stream') {
-        if (ttftMs === null && activeTurn.promptSentAt > 0) {
-          ttftMs = performance.now() - activeTurn.promptSentAt
-        }
-        activeTurn.assistantFrames++
-        if (val.frame) {
-          const piece = extractStreamFrameText(val.frame)
-          if (piece) {
-            activeTurn.streamTail = (activeTurn.streamTail + piece).slice(-1024)
-            inspectTextForInfraFailure(activeTurn, activeTurn.streamTail)
-          }
-          if (activeTurn.expectedMarker && activeTurn.observedText.length < 32_768) {
-            activeTurn.observedText += '\n' + JSON.stringify(val.frame)
+        if (activeTurn && activeTurn.expectedMarker) {
+          activeTurn.observedTail.append('\n' + JSON.stringify(evObj))
+          if (graceTimer) {
+            const evRes = evaluateTurnState(activeTurn)
+            if (evRes.ready) {
+              settleActiveTurn(
+                { passed: evRes.passed, integrityOk: evRes.integrityOk, error: evRes.error },
+                !graceArmedByStateIdle,
+              )
+            }
           }
         }
-        if (graceTimer) {
-          const evRes = evaluateTurnState(activeTurn)
-          if (evRes.ready) settleActiveTurn({ passed: evRes.passed, error: evRes.error })
-        }
-        return
-      }
+      })
 
-      const evObj = (val.event ?? val) as Record<string, unknown>
-      const evType = String(evObj.type ?? '')
-      if (evType === 'assistant/message') {
-        activeTurn.assistantFrames++
-        if (ttftMs === null && activeTurn.promptSentAt > 0) {
-          ttftMs = performance.now() - activeTurn.promptSentAt
+      const readyErr = await new Promise<string | undefined>((resolve) => {
+        if (localSnapshotSeen) {
+          resolve(undefined)
+          return
         }
-        inspectTextForInfraFailure(activeTurn, JSON.stringify(evObj))
-        if (graceTimer) {
-          const evRes = evaluateTurnState(activeTurn)
-          if (evRes.ready) settleActiveTurn({ passed: evRes.passed, error: evRes.error })
+        if (wsFatalError) {
+          resolve(wsFatalError)
+          return
         }
-      } else if (evType === 'tool/call' || (evType.includes('tool') && evType.includes('start'))) {
-        toolCallsObserved++
-      } else if (evType === 'turn/end') {
-        const data = evObj.data as { reason?: { kind?: string; error?: { code?: string; message?: string } } } | undefined
-        const kind = data?.reason?.kind
-        if (kind) activeTurn.turnEndKind = kind
-        if (kind === 'error') {
-          const errObj = data?.reason?.error
-          activeTurn.turnEndError = `turn/end:error (${errObj?.code ?? 'UNKNOWN'}: ${errObj?.message ?? 'unknown'})`
-        } else if (kind && kind !== 'completed' && kind !== 'max-tokens') {
-          activeTurn.turnEndError = `turn/end:${kind}`
-        }
-        const evRes = evaluateTurnState(activeTurn)
-        if (evRes.ready && (!evRes.passed || graceTimer || !activeTurn.sawRunning)) {
-          settleActiveTurn({ passed: evRes.passed, error: evRes.error })
-        }
-      }
-
-      if (activeTurn && activeTurn.expectedMarker && activeTurn.observedText.length < 32_768) {
-        activeTurn.observedText += '\n' + JSON.stringify(evObj)
-        if (graceTimer) {
-          const evRes = evaluateTurnState(activeTurn)
-          if (evRes.ready) settleActiveTurn({ passed: evRes.passed, error: evRes.error })
-        }
-      }
-    })
-
-    const readyErr = await new Promise<string | undefined>((resolve) => {
-      if (snapshotSeen) {
-        resolve(undefined)
-        return
-      }
-      if (wsFatalError) {
-        resolve(wsFatalError)
-        return
-      }
-      resolveReady = resolve
-      const connectTimeoutMs = Math.max(
-        30_000,
-        Math.min(opts.timeoutPolicy.minTimeoutMs, opts.timeoutPolicy.fixedTimeoutMs),
-      )
-      connectTimer = setTimeout(() => {
+        resolveReady = resolve
+        const connectTimeoutMs = Math.max(
+          30_000,
+          Math.min(opts.timeoutPolicy.minTimeoutMs, opts.timeoutPolicy.fixedTimeoutMs),
+        )
+        connectTimer = setTimeout(() => {
+          connectTimer = undefined
+          if (resolveReady) {
+            const fn = resolveReady
+            resolveReady = null
+            fn(`WebSocket snapshot timeout after ${connectTimeoutMs}ms`)
+          }
+        }, connectTimeoutMs)
+        connectTimer.unref()
+      })
+      if (connectTimer) {
+        clearTimeout(connectTimer)
         connectTimer = undefined
-        if (resolveReady) {
-          const fn = resolveReady
-          resolveReady = null
-          fn(`WebSocket snapshot timeout after ${connectTimeoutMs}ms`)
-        }
-      }, connectTimeoutMs)
-      connectTimer.unref()
-    })
-    if (connectTimer) {
-      clearTimeout(connectTimer)
-      connectTimer = undefined
+      }
+      if (readyErr) throw new Error(readyErr)
+      return localSnapshotMs
     }
-    if (readyErr) throw new Error(readyErr)
+
+    wsReadyMs = await connectSessionWebSocket()
 
     // 4. Enable `workspace-auto` once for this persistent session
     const permRes = await rpcWith503Retry('permissionPresets/set', {
@@ -843,12 +1072,17 @@ async function runRealisticMultiTurnSession(opts: {
     })
     if (!permRes.ok) throw new Error(`permissionPresets/set failed: ${JSON.stringify(permRes.error)}`)
 
-    // 5. Run all user turns sequentially inside the SAME session, separated by realistic human Think Time
+    // 5. Run all user turns sequentially inside the SAME session, separated by optional Think Time
     let lastError: string | undefined
     for (let turnIdx = 0; turnIdx < turnsTotal; turnIdx++) {
       if (wsFatalError) {
         lastError = `Turn ${turnIdx + 1}/${turnsTotal}: ${wsFatalError}`
         break
+      }
+      if (opts.wsReconnectEvery && opts.wsReconnectEvery > 0 && turnIdx > 0 && turnIdx % opts.wsReconnectEvery === 0) {
+        const snapMs = await connectSessionWebSocket()
+        wsReconnectsCompleted++
+        if (snapMs > wsReconnectMaxSnapshotMs) wsReconnectMaxSnapshotMs = snapMs
       }
       if (turnIdx > 0 && opts.turnThinkMs > 0) {
         await sleep(Math.round(opts.turnThinkMs * (0.5 + opts.rng())))
@@ -859,10 +1093,13 @@ async function runRealisticMultiTurnSession(opts: {
       }
 
       const turn = opts.workload.turns[turnIdx]!
+      const turnNumber = turnIdx + 1
       const expectedMarker = turn.expectedMarker(runId)
       const turnTimeoutMs = resolveTurnTimeoutMs(turn.estimatedIdleSec, opts.timeoutPolicy)
+      const turnStartedAt = performance.now()
 
-      const turnOutcome = await new Promise<{ passed: boolean; error?: string }>((resolve) => {
+      let capturedTurnState!: ActiveTurnState
+      const turnOutcome = await new Promise<{ passed: boolean; error?: string; integrityOk: boolean }>((resolve) => {
         const armStallTimer = () => {
           if (turnState.settled) return
           if (stallTimer) clearTimeout(stallTimer)
@@ -870,7 +1107,8 @@ async function runRealisticMultiTurnSession(opts: {
             stallTimer = undefined
             settleActiveTurn({
               passed: false,
-              error: `Turn ${turnIdx + 1}/${turnsTotal} stalled (no frames for ${opts.stallTimeoutMs}ms, frames=${streamFramesObserved}, tools=${toolCallsObserved})`,
+              integrityOk: false,
+              error: `Turn ${turnNumber}/${turnsTotal} stalled (no frames for ${opts.stallTimeoutMs}ms, frames=${streamFramesObserved}, tools=${toolCallsObserved})`,
             })
           }, opts.stallTimeoutMs)
           stallTimer.unref()
@@ -878,17 +1116,28 @@ async function runRealisticMultiTurnSession(opts: {
 
         const turnState: ActiveTurnState = {
           turnIdx,
+          turnNumber,
           expectedMarker,
           promptSentAt: 0,
+          turnTtftMs: null,
+          lastFrameAt: 0,
+          maxInterFrameGapMs: 0,
+          turnStreamFrames: 0,
+          turnToolCalls: 0,
+          turnToolErrors: 0,
           sawRunning: false,
           assistantFrames: 0,
+          observedTail: createTailWindowBuffer(32_768),
+          currentStepStreamText: '',
+          lastAssistantMessageText: '',
           streamTail: '',
-          observedText: '',
           settled: false,
           resolve,
           touchActivity: armStallTimer,
         }
+        capturedTurnState = turnState
         activeTurn = turnState
+        stateGuard.onTurnStart()
 
         const armTurnTimer = () => {
           if (turnState.settled) return
@@ -899,10 +1148,11 @@ async function runRealisticMultiTurnSession(opts: {
             const idleHint = turn.estimatedIdleSec !== undefined ? `, estIdle=${turn.estimatedIdleSec}s` : ''
             settleActiveTurn({
               passed: evRes.ready && evRes.passed,
+              integrityOk: evRes.integrityOk,
               error:
                 evRes.ready && evRes.passed
                   ? undefined
-                  : `Turn ${turnIdx + 1}/${turnsTotal} timeout after ${turnTimeoutMs}ms (frames=${streamFramesObserved}, tools=${toolCallsObserved}, turnEnd=${turnState.turnEndKind ?? 'none'}${idleHint})`,
+                  : `Turn ${turnNumber}/${turnsTotal} timeout after ${turnTimeoutMs}ms (frames=${streamFramesObserved}, tools=${toolCallsObserved}, turnEnd=${turnState.turnEndKind ?? 'none'}${idleHint})`,
             })
           }, turnTimeoutMs)
           turnTimer.unref()
@@ -912,7 +1162,12 @@ async function runRealisticMultiTurnSession(opts: {
 
         void (async () => {
           try {
-            const promptText = turn.buildPrompt(runId, opts.username)
+            const promptText =
+              opts.stressMode === 'stateful-project'
+                ? turnIdx === 0
+                  ? `[STRESS|stateful-project|${runId}]\nBootstrap stateful project turn 1/${turnsTotal}.`
+                  : `[STRESS|stateful-project|${runId}]\nContinue stateful project evolution turn ${turnNumber}/${turnsTotal}.`
+                : turn.buildPrompt(runId, opts.username)
             const pRes = await rpcWith503Retry(
               'session/prompt',
               {
@@ -941,16 +1196,38 @@ async function runRealisticMultiTurnSession(opts: {
             } else {
               settleActiveTurn({
                 passed: false,
+                integrityOk: false,
                 error: `session/prompt rejected: ${pRes.error?.code ?? ''} ${pRes.error?.message ?? ''}`,
               })
             }
           } catch (err) {
             settleActiveTurn({
               passed: false,
+              integrityOk: false,
               error: err instanceof Error ? err.message : String(err),
             })
           }
         })()
+      })
+
+      const turnElapsedMs = performance.now() - turnStartedAt
+      if (capturedTurnState.maxInterFrameGapMs > sessionMaxInterFrameGapMs) {
+        sessionMaxInterFrameGapMs = capturedTurnState.maxInterFrameGapMs
+      }
+      if (opts.verifySseIntegrity) {
+        sseIntegrityChecked++
+        if (turnOutcome.integrityOk) sseIntegrityPassed++
+      }
+      turnSamples.push({
+        turnNumber,
+        ttftMs: capturedTurnState.turnTtftMs,
+        turnMs: turnElapsedMs,
+        maxInterFrameGapMs: capturedTurnState.maxInterFrameGapMs,
+        streamFrames: capturedTurnState.turnStreamFrames,
+        toolCalls: capturedTurnState.turnToolCalls,
+        toolErrors: capturedTurnState.turnToolErrors,
+        ...(opts.verifySseIntegrity ? { sseIntegrityOk: turnOutcome.integrityOk } : {}),
+        workerRssMb: opts.getCurrentWorkerRssMb?.(),
       })
 
       if (!turnOutcome.passed) {
@@ -965,7 +1242,7 @@ async function runRealisticMultiTurnSession(opts: {
             sleep(2_000),
           ])
         }
-        lastError = `Turn ${turnIdx + 1}/${turnsTotal} (${turn.title}): ${turnOutcome.error ?? 'failed'}`
+        lastError = `Turn ${turnNumber}/${turnsTotal} (${turn.title}): ${turnOutcome.error ?? 'failed'}`
         break
       }
       turnsCompleted++
@@ -996,7 +1273,14 @@ async function runRealisticMultiTurnSession(opts: {
       estimatedIdleSec: opts.workload.estimatedIdleSec,
       turnEstimatedIdleSecs: opts.workload.turns.map((tn) => tn.estimatedIdleSec),
       toolCallsObserved,
+      toolErrorsObserved,
       streamFramesObserved,
+      maxInterFrameGapMs: Math.round(sessionMaxInterFrameGapMs * 10) / 10,
+      sseIntegrityChecked,
+      sseIntegrityPassed,
+      wsReconnectsCompleted,
+      wsReconnectMaxSnapshotMs: Math.round(wsReconnectMaxSnapshotMs * 10) / 10,
+      turnSamples,
       gateway503Retries,
       turnsCompleted,
       turnsTotal,
@@ -1031,7 +1315,14 @@ async function runRealisticMultiTurnSession(opts: {
       estimatedIdleSec: opts.workload.estimatedIdleSec,
       turnEstimatedIdleSecs: opts.workload.turns.map((tn) => tn.estimatedIdleSec),
       toolCallsObserved,
+      toolErrorsObserved,
       streamFramesObserved,
+      maxInterFrameGapMs: Math.round(sessionMaxInterFrameGapMs * 10) / 10,
+      sseIntegrityChecked,
+      sseIntegrityPassed,
+      wsReconnectsCompleted,
+      wsReconnectMaxSnapshotMs: Math.round(wsReconnectMaxSnapshotMs * 10) / 10,
+      turnSamples,
       gateway503Retries,
       turnsCompleted,
       turnsTotal,
@@ -1042,9 +1333,11 @@ async function runRealisticMultiTurnSession(opts: {
     }
   } finally {
     clearAllTimers()
-    if (ws) {
+    const closingWs = ws as WebSocket | null
+    if (closingWs) {
+      ws = null
       try {
-        ws.close()
+        closingWs.close()
       } catch {
         // ignore
       }
@@ -1060,6 +1353,7 @@ interface MockHealth {
   architecture?: string
   model?: string
   profile?: string
+  sseIntegrityMarker?: boolean
   loadedTracesTotal?: number
   tracesByCategory?: Record<string, number>
   tracesByDataset?: Record<string, number>
@@ -1072,6 +1366,7 @@ interface MockHealth {
   pacedStreamsCompleted?: number
   requestsTotal?: number
   auxiliaryRequestsBypassed?: number
+  compactionBypassedTotal?: number
   activeStreams?: number
   peakActiveStreams?: number
   totalPromptTokens?: number
@@ -1085,6 +1380,11 @@ interface MockHealth {
   sessionChainsTotal?: number
   jobWaitPollsEmitted?: number
   undeclaredToolsFiltered?: number
+  stepRollbacksTotal?: number
+  maxTurnDepthObserved?: number
+  rollingGcStepsEmitted?: number
+  sseBackpressureEvents?: number
+  sseBackpressureWaitMs?: number
   sessions?: {
     activeSessions?: number
     maxSessions?: number
@@ -1209,6 +1509,36 @@ async function fetchRemoteMockScenarios(params: {
   })
 }
 
+function buildSyntheticStatefulProjectPlans(count: number, chainTurns: number): MultiTurnWorkloadAdapter[] {
+  const safeCount = Math.max(1, Math.floor(count))
+  const safeTurns = Math.max(1, Math.floor(chainTurns))
+  const out: MultiTurnWorkloadAdapter[] = []
+  for (let i = 0; i < safeCount; i++) {
+    const id = `stateful-project:plan-${String(i + 1).padStart(4, '0')}`
+    out.push({
+      id,
+      officialId: id,
+      datasetId: 'sandbox-executable',
+      category: 'coding-terminal',
+      depthTier: safeTurns >= 20 ? 'long' : 'medium',
+      title: `[Stateful Project] ${safeTurns}-Turn Evolution #${i + 1}`,
+      language: 'python',
+      sourceUrl: 'https://github.com/DinkerLay/mock-llm',
+      turns: Array.from({ length: safeTurns }, (_, idx) => ({
+        turnIndex: idx + 1,
+        title: `[Stateful Project] Turn ${idx + 1}/${safeTurns}`,
+        stepCount: 5,
+        buildPrompt: (sessionRunId: string) =>
+          idx === 0
+            ? `[STRESS|stateful-project|${sessionRunId}]\nBootstrap stateful project turn 1/${safeTurns}.`
+            : `[STRESS|stateful-project|${sessionRunId}]\nContinue stateful project evolution turn ${idx + 1}/${safeTurns}.`,
+        expectedMarker: () => '',
+      })),
+    })
+  }
+  return out
+}
+
 async function main() {
   const args = parseArgs()
   const rng = createRng(args.seed)
@@ -1229,6 +1559,17 @@ async function main() {
   if (!args.explicitMockModel && mockBefore.model) {
     args.mockModel = mockBefore.model
   }
+  const integrityPreflight = resolveSseIntegrityPreflight({
+    verifySseIntegrity: args.verifySseIntegrity,
+    explicitVerifyIntegrity: args.explicitVerifyIntegrity,
+    mockSseIntegrityMarker: mockBefore.sseIntegrityMarker,
+    mockProfile: mockBefore.profile,
+  })
+  if (integrityPreflight.warning) {
+    console.warn(integrityPreflight.warning)
+  }
+  args.verifySseIntegrity = integrityPreflight.enabled
+
   const mockLoadedTotal = mockBefore.loadedTracesTotal ?? mockBefore.loadedScenariosTotal ?? 100
   const mockByCategory = mockBefore.tracesByCategory ?? mockBefore.scenariosByCategory ?? {}
   const mockByDataset = mockBefore.tracesByDataset ?? mockBefore.scenariosByDataset ?? {}
@@ -1256,20 +1597,22 @@ async function main() {
       ? (args.drainTasks ?? defaultDrainCount)
       : targetConcurrentSessions * args.tasksPerSession
 
-  const fetchMockBatch = (count: number, seedOffset: number) =>
-    fetchRemoteMockScenarios({
-      mockUrl: args.mockUrl,
-      count,
-      seed: args.seed + seedOffset,
-      mode: args.mockSampleMode,
-      categories: args.mockCategories || undefined,
-      datasets: args.mockDatasets || undefined,
-      depthTier: args.mockDepthTier || undefined,
-      minEstimatedIdleSec: args.mockMinIdleSec,
-      maxEstimatedIdleSec: args.mockMaxIdleSec,
-      chainTurns: args.mockChainTurns,
-      multiTurnRatio: args.mockMultiTurnRatio,
-    })
+  const fetchMockBatch = async (count: number, seedOffset: number): Promise<MultiTurnWorkloadAdapter[]> =>
+    args.stressMode === 'stateful-project'
+      ? buildSyntheticStatefulProjectPlans(count, args.mockChainTurns)
+      : fetchRemoteMockScenarios({
+          mockUrl: args.mockUrl,
+          count,
+          seed: args.seed + seedOffset,
+          mode: args.mockSampleMode,
+          categories: args.mockCategories || undefined,
+          datasets: args.mockDatasets || undefined,
+          depthTier: args.mockDepthTier || undefined,
+          minEstimatedIdleSec: args.mockMinIdleSec,
+          maxEstimatedIdleSec: args.mockMaxIdleSec,
+          chainTurns: args.mockChainTurns,
+          multiTurnRatio: args.mockMultiTurnRatio,
+        })
 
   const remoteMockPlans = await fetchMockBatch(totalScheduledTasks, 0)
 
@@ -1287,7 +1630,7 @@ async function main() {
 
   console.log('=== DSH Server v2 Multi-User × Multi-Session Live Cluster Simulator ===')
   console.log(
-    `Standalone @dinkerlay/mock-llm Remote Catalog: arch=${mockBefore.architecture ?? 'v1'} | profile=${mockBefore.profile ?? 'unknown'} | loaded=${mockLoadedTotal} | sampled=${remoteMockPlans.length} (mode=${args.mockSampleMode}, categories=${args.mockCategories || 'all'}, datasets=${args.mockDatasets || 'all'}, depth=${args.mockDepthTier || 'all'}, idleRange=${idleRangeDesc}, multiTurnRatio=${args.mockMultiTurnRatio ?? 0}) | ByCategory=${JSON.stringify(mockByCategory)}`,
+    `Standalone @dinkerlay/mock-llm Remote Catalog: arch=${mockBefore.architecture ?? 'v1'} | profile=${mockBefore.profile ?? 'unknown'} | sseIntegrity=${mockBefore.sseIntegrityMarker ?? 'unknown'} | loaded=${mockLoadedTotal} | sampled=${remoteMockPlans.length} (mode=${args.mockSampleMode}, stressMode=${args.stressMode}, categories=${args.mockCategories || 'all'}, datasets=${args.mockDatasets || 'all'}, depth=${args.mockDepthTier || 'all'}, idleRange=${idleRangeDesc}, multiTurnRatio=${args.mockMultiTurnRatio ?? 0}) | ByCategory=${JSON.stringify(mockByCategory)}`,
   )
   if (preSampledIdles.length > 0) {
     console.log(
@@ -1303,7 +1646,7 @@ async function main() {
       `Workload [mock-llm/${args.mode}]: ${args.users} users × ${args.sessionsPerUser} concurrent sessions/user = ${targetConcurrentSessions} parallel slots (${totalScheduledTasks} total sessions, seed=${args.seed})`,
     )
   }
-  const resolvedMax503 = args.max503Retries ?? (args.mode === 'drain-pool' || isSoak ? 6 : 0)
+  const resolvedMax503 = resolveEffectiveMax503Retries(args.mode, args.max503Retries)
   console.log(
     `Pacing: userStagger=${args.userStaggerMs}ms | sessionStagger=${args.sessionStaggerMs}ms | thinkTime=${args.thinkMs}ms | turnThinkTime=${args.turnThinkMs}ms | refillJitter=${args.refillJitterMs}ms | timeout=${timeoutDesc} | stall=${args.stallTimeoutMs}ms | max503Retries=${resolvedMax503}`,
   )
@@ -1344,8 +1687,10 @@ async function main() {
       maxTotalActiveAgents: number
       dailyRequestLimit: number
       dailyTokenLimit: number
+      workspaceQuotaMb?: number
     }
   >()
+  let latestWorkerRssTotalMb = 0
   const loginLatencies: number[] = []
   const allResults: SessionTaskResult[] = []
   const userInitErrors: string[] = []
@@ -1375,7 +1720,7 @@ async function main() {
     sbxQueued: number
   }> = []
 
-  const effectiveMax503Retries = args.max503Retries ?? (args.mode === 'drain-pool' || isSoak ? 6 : 0)
+  const effectiveMax503Retries = resolveEffectiveMax503Retries(args.mode, args.max503Retries)
   let liveConcurrentSessions = 0
   let inBackoffSessions = 0
   let peakConcurrentSessions = 0
@@ -1536,16 +1881,21 @@ async function main() {
         maxSubagentsPerTree?: number
         dailyRequestLimit?: number
         dailyTokenLimit?: number
+        workspaceQuotaMb?: number
       }
     }
     const allUsersResp = await opsApi<{ users: OpsUserEntry[] }>(args.opsUrl, adminToken, 'users')
     const byName = new Map(allUsersResp.users.map((u) => [u.username, u]))
     const testUsers: Array<{ id: string; username: string; password: string; ephemeral: boolean }> = []
 
+    const isLongHorizonRun = args.mode === 'long-horizon' || args.mockChainTurns >= 20
     const requiredActiveSessions = Math.max(3, effectiveMaxSessionsPerUser + 1)
     const requiredTotalAgents = Math.max(6, effectiveMaxSessionsPerUser * 2 + 2)
     const requiredDailyRequests = 100_000
-    const requiredDailyTokens = 500_000_000
+    const requiredDailyTokens = isLongHorizonRun
+      ? Math.max(5_000_000_000, effectiveMaxSessionsPerUser * args.mockChainTurns * 5_000_000)
+      : 500_000_000
+    const requiredWorkspaceQuotaMb = isLongHorizonRun ? 4_096 : undefined
 
     const toCreateIndices: number[] = []
     for (let i = 0; i < args.users; i++) {
@@ -1557,17 +1907,20 @@ async function main() {
         const origTotal = found.quota?.maxTotalActiveAgents ?? 4
         const origDailyReq = found.quota?.dailyRequestLimit ?? 500
         const origDailyTok = found.quota?.dailyTokenLimit ?? 2_000_000
+        const origWsQuotaMb = found.quota?.workspaceQuotaMb ?? 1_024
         if (
           origActive < requiredActiveSessions ||
           origTotal < requiredTotalAgents ||
           origDailyReq < requiredDailyRequests ||
-          origDailyTok < requiredDailyTokens
+          origDailyTok < requiredDailyTokens ||
+          (requiredWorkspaceQuotaMb !== undefined && origWsQuotaMb < requiredWorkspaceQuotaMb)
         ) {
           originalQuotas.set(found.id, {
             maxActiveSessions: origActive,
             maxTotalActiveAgents: origTotal,
             dailyRequestLimit: origDailyReq,
             dailyTokenLimit: origDailyTok,
+            ...(requiredWorkspaceQuotaMb !== undefined ? { workspaceQuotaMb: origWsQuotaMb } : {}),
           })
         }
       } else {
@@ -1595,12 +1948,13 @@ async function main() {
           maxTotalActiveAgents: 4,
           dailyRequestLimit: 500,
           dailyTokenLimit: 2_000_000,
+          ...(requiredWorkspaceQuotaMb !== undefined ? { workspaceQuotaMb: 1_024 } : {}),
         })
       })
       console.log(`[setup] Provisioned ${toCreateIndices.length} ephemeral user accounts (total pool=${testUsers.length})`)
     }
 
-    // Temporarily lift per-user concurrency & daily billing caps during benchmark runs (restored verbatim in finally)
+    // Temporarily lift per-user concurrency, daily billing, and (for long-horizon) workspace disk caps during benchmark runs (restored verbatim in finally)
     if (originalQuotas.size > 0) {
       await runBatched([...originalQuotas.entries()], 12, async ([uid, orig]) => {
         await opsApi(args.opsUrl, adminToken, `users/${encodeURIComponent(uid)}`, {
@@ -1611,12 +1965,15 @@ async function main() {
               maxTotalActiveAgents: Math.max(orig.maxTotalActiveAgents, requiredTotalAgents),
               dailyRequestLimit: Math.max(orig.dailyRequestLimit, requiredDailyRequests),
               dailyTokenLimit: Math.max(orig.dailyTokenLimit, requiredDailyTokens),
+              ...(requiredWorkspaceQuotaMb !== undefined
+                ? { workspaceQuotaMb: Math.max(orig.workspaceQuotaMb ?? 1_024, requiredWorkspaceQuotaMb) }
+                : {}),
             },
           }),
         })
       })
       console.log(
-        `[setup] Temporarily lifted concurrency (S=${requiredActiveSessions}, A=${requiredTotalAgents}) & daily budget (req=${requiredDailyRequests}, tok=${requiredDailyTokens}) for ${originalQuotas.size} users (will restore on cleanup)`,
+        `[setup] Temporarily lifted concurrency (S=${requiredActiveSessions}, A=${requiredTotalAgents}), daily budget (req=${requiredDailyRequests}, tok=${requiredDailyTokens})${requiredWorkspaceQuotaMb !== undefined ? `, wsQuota=${requiredWorkspaceQuotaMb}MB` : ''} for ${originalQuotas.size} users (will restore on cleanup)`,
       )
     }
 
@@ -1780,12 +2137,19 @@ async function main() {
           telemetry.peakActiveTurns = Math.max(telemetry.peakActiveTurns, activeTurnsCluster)
           telemetry.peakRunningSandboxes = Math.max(telemetry.peakRunningSandboxes, cl.summary.runningSandboxes)
 
-          // Steady-state concurrency excludes initial user ramp-up, final drain tail, and 503-backoff sleep (P2-6)
-          const pastRamp = args.mode === 'fixed' || elapsedMs >= args.userStaggerMs
-          const stillSteady = isSoak
-            ? Date.now() < soakStopAt
-            : args.mode === 'fixed' || drainCursor < drainQueue.length
-          if (pastRamp && stillSteady && liveRunning > 0) {
+          // Steady-state concurrency excludes initial user ramp-up, final drain tail, and 503-backoff sleep (P2-4, P2-6)
+          if (
+            shouldRecordSteadyStateConcurrencySample({
+              mode: args.mode,
+              elapsedMs,
+              userStaggerMs: args.userStaggerMs,
+              nowMs: Date.now(),
+              soakStopAt,
+              drainCursor,
+              drainQueueLen: drainQueue.length,
+              liveRunning,
+            })
+          ) {
             steadyStateConcurrencySamples.push(liveRunning)
           }
 
@@ -1857,6 +2221,7 @@ async function main() {
             }
           }
           curWorkerRssTotal = Math.round(curWorkerRssTotal)
+          latestWorkerRssTotalMb = curWorkerRssTotal
           telemetry.peakWorkerRssTotalMb = Math.max(telemetry.peakWorkerRssTotalMb, curWorkerRssTotal)
           for (const sn of sbx.nodes) {
             curSbxRun += sn.activeSandboxes
@@ -1981,6 +2346,10 @@ async function main() {
         stallTimeoutMs: args.stallTimeoutMs,
         turnThinkMs: args.turnThinkMs,
         max503Retries: effectiveMax503Retries,
+        stressMode: args.stressMode,
+        verifySseIntegrity: args.verifySseIntegrity,
+        wsReconnectEvery: args.wsReconnectEvery,
+        getCurrentWorkerRssMb: () => latestWorkerRssTotalMb,
         rng,
         onSessionActiveDelta: (d: 1 | -1) => {
           liveConcurrentSessions += d
@@ -2376,6 +2745,8 @@ async function main() {
   const deltaLlmCalls = (mockAfter?.requestsTotal ?? 0) - (mockBefore?.requestsTotal ?? 0)
   const deltaAuxBypassed =
     (mockAfter?.auxiliaryRequestsBypassed ?? 0) - (mockBefore?.auxiliaryRequestsBypassed ?? 0)
+  const deltaCompactionsBypassed =
+    (mockAfter?.compactionBypassedTotal ?? 0) - (mockBefore?.compactionBypassedTotal ?? 0)
   const deltaJobWaitPolls =
     (mockAfter?.jobWaitPollsEmitted ?? mockAfter?.sessions?.jobWaitPollsEmitted ?? 0) -
     (mockBefore?.jobWaitPollsEmitted ?? mockBefore?.sessions?.jobWaitPollsEmitted ?? 0)
@@ -2385,8 +2756,44 @@ async function main() {
   const deltaUndeclaredFiltered =
     (mockAfter?.undeclaredToolsFiltered ?? mockAfter?.sessions?.undeclaredToolsFiltered ?? 0) -
     (mockBefore?.undeclaredToolsFiltered ?? mockBefore?.sessions?.undeclaredToolsFiltered ?? 0)
+  const deltaStepRollbacks =
+    (mockAfter?.stepRollbacksTotal ?? 0) - (mockBefore?.stepRollbacksTotal ?? 0)
+  const deltaRollingGcSteps =
+    (mockAfter?.rollingGcStepsEmitted ?? 0) - (mockBefore?.rollingGcStepsEmitted ?? 0)
+  const deltaBackpressureEvents =
+    (mockAfter?.sseBackpressureEvents ?? 0) - (mockBefore?.sseBackpressureEvents ?? 0)
+  const deltaBackpressureWaitMs =
+    (mockAfter?.sseBackpressureWaitMs ?? 0) - (mockBefore?.sseBackpressureWaitMs ?? 0)
   const aggregateTokPerSec =
     wallTimeSec > 0 ? Math.round((deltaCompletionTokens / wallTimeSec) * 10) / 10 : 0
+
+  const allTurnSamples: TurnLatencySample[] = []
+  let totalToolErrorsObserved = 0
+  let totalSseIntegrityChecked = 0
+  let totalSseIntegrityPassed = 0
+  let globalMaxInterFrameGapMs = 0
+  let totalWsReconnectsCompleted = 0
+  let maxWsReconnectSnapshotMs = 0
+  for (const r of allResults) {
+    if (r.turnSamples) {
+      for (const s of r.turnSamples) allTurnSamples.push(s)
+    }
+    totalToolErrorsObserved += r.toolErrorsObserved ?? 0
+    totalSseIntegrityChecked += r.sseIntegrityChecked ?? 0
+    totalSseIntegrityPassed += r.sseIntegrityPassed ?? 0
+    if ((r.maxInterFrameGapMs ?? 0) > globalMaxInterFrameGapMs) {
+      globalMaxInterFrameGapMs = r.maxInterFrameGapMs ?? 0
+    }
+    totalWsReconnectsCompleted += r.wsReconnectsCompleted ?? 0
+    if ((r.wsReconnectMaxSnapshotMs ?? 0) > maxWsReconnectSnapshotMs) {
+      maxWsReconnectSnapshotMs = r.wsReconnectMaxSnapshotMs ?? 0
+    }
+  }
+  const turnBuckets = computeTurnBucketDegradation(allTurnSamples)
+  const sseIntegrityPassPct: number | null =
+    totalSseIntegrityChecked > 0
+      ? Math.round((totalSseIntegrityPassed / totalSseIntegrityChecked) * 10_000) / 100
+      : null
 
   const passed = allResults.filter((r) => r.passed)
   const firstAttemptPassed = allResults.filter((r) => r.passed && r.gateway503Retries === 0)
@@ -2488,6 +2895,9 @@ async function main() {
       mockMultiTurnRatio: args.mockMultiTurnRatio ?? 0,
       mockSampleMode: args.mockSampleMode,
       mode: args.mode,
+      stressMode: args.stressMode,
+      verifySseIntegrity: args.verifySseIntegrity,
+      wsReconnectEvery: args.wsReconnectEvery,
       drainRounds: args.drainRounds,
       drainTasks: args.drainTasks,
       users: args.users,
@@ -2546,14 +2956,36 @@ async function main() {
       byDifficulty,
     },
     sandboxHealth,
+    longHorizon: {
+      totalTurnsSampled: allTurnSamples.length,
+      sseIntegrityChecked: totalSseIntegrityChecked,
+      sseIntegrityPassed: totalSseIntegrityPassed,
+      sseIntegrityPassPct,
+      totalToolErrorsObserved,
+      maxInterFrameGapMs: globalMaxInterFrameGapMs,
+      wsReconnectsCompleted: totalWsReconnectsCompleted,
+      wsReconnectMaxSnapshotMs: maxWsReconnectSnapshotMs,
+      mockMaxTurnDepthObserved: mockAfter?.maxTurnDepthObserved ?? 0,
+      mockCompactionsBypassed: deltaCompactionsBypassed,
+      mockStepRollbacks: deltaStepRollbacks,
+      mockRollingGcSteps: deltaRollingGcSteps,
+      mockSseBackpressureEvents: deltaBackpressureEvents,
+      mockSseBackpressureWaitMs: deltaBackpressureWaitMs,
+      turnBuckets,
+    },
     baseline: baselineSummary,
     llmMetrics: {
       llmRequests: deltaLlmCalls,
       auxiliaryRequestsBypassed: deltaAuxBypassed,
+      compactionsBypassed: deltaCompactionsBypassed,
       toolCallsExecuted: deltaToolCalls,
       jobWaitPollsEmitted: deltaJobWaitPolls,
       sessionChainsTotal: deltaSessionChains,
       undeclaredToolsFiltered: deltaUndeclaredFiltered,
+      stepRollbacksTotal: deltaStepRollbacks,
+      rollingGcStepsEmitted: deltaRollingGcSteps,
+      sseBackpressureEvents: deltaBackpressureEvents,
+      sseBackpressureWaitMs: deltaBackpressureWaitMs,
       promptTokens: deltaPromptTokens,
       completionTokens: deltaCompletionTokens,
       avgCompletionTokensPerTask: Math.round(deltaCompletionTokens / Math.max(1, allResults.length)),
@@ -2624,8 +3056,23 @@ async function main() {
       `| ${catName} | ${st.passed} | ${st.total} | ${st.passRatePct}% | ${st.turnsPassed}/${st.turnsTotal} | ${poolMap[catName] ?? 0} |`,
     )
   }
+  if (turnBuckets.length > 0 && (args.mode === 'long-horizon' || args.mockChainTurns > 1)) {
+    const sseIntegritySummaryLabel = sseIntegrityPassPct !== null ? `${sseIntegrityPassPct}%` : 'N/A'
+    console.log(
+      `\nLong-Horizon Transport (${args.stressMode}): sseIntegrity=${totalSseIntegrityPassed}/${totalSseIntegrityChecked} (${sseIntegritySummaryLabel}) | maxInterFrameGap=${globalMaxInterFrameGapMs}ms | toolErrors=${totalToolErrorsObserved} | wsReconnects=${totalWsReconnectsCompleted} (maxSnap=${maxWsReconnectSnapshotMs}ms) | compactions=${deltaCompactionsBypassed} | rollbacks=${deltaStepRollbacks} | gcSteps=${deltaRollingGcSteps} | mockBP=${deltaBackpressureEvents} (${deltaBackpressureWaitMs}ms)`,
+    )
+    console.log('\n| Turn Bucket | Turns | TTFT p50/p95 (ms) | Turn p50/p95 (ms) | Max Gap (ms) | Tool Err % | SSE OK % | Worker RSS (MB) |')
+    console.log('|---|---:|---:|---:|---:|---:|---:|---:|')
+    for (const b of turnBuckets) {
+      const rssCol = b.peakWorkerRssMb !== undefined ? `${b.avgWorkerRssMb}/${b.peakWorkerRssMb}` : '-'
+      const sseCol = b.sseIntegrityPassPct !== null ? `${b.sseIntegrityPassPct}%` : '-'
+      console.log(
+        `| ${b.bucket} | ${b.turns} | ${b.ttftP50Ms}/${b.ttftP95Ms} | ${b.turnP50Ms}/${b.turnP95Ms} | ${b.maxGapMs} | ${b.toolErrorRatePct}% | ${sseCol} | ${rssCol} |`,
+      )
+    }
+  }
   console.log(
-    `\nLLM Streaming (200 tok/s cap): per-stream measured=${summary.llmMetrics.measuredPerStreamTokPerSec} tok/s | aggregate cluster=${summary.llmMetrics.aggregateClusterTokPerSec} tok/s | completionTokens=${summary.llmMetrics.completionTokens} (~${summary.llmMetrics.avgCompletionTokensPerTask} tok/session) | llmCalls=${summary.llmMetrics.llmRequests} | auxBypass=${deltaAuxBypassed} | toolCalls=${summary.llmMetrics.toolCallsExecuted} | jobWaitPolls=${deltaJobWaitPolls} | chains=${deltaSessionChains} | peakStreams=${summary.llmMetrics.peakConcurrentLlmStreams}`,
+    `\nLLM Streaming (200 tok/s cap): per-stream measured=${summary.llmMetrics.measuredPerStreamTokPerSec} tok/s | aggregate cluster=${summary.llmMetrics.aggregateClusterTokPerSec} tok/s | completionTokens=${summary.llmMetrics.completionTokens} (~${summary.llmMetrics.avgCompletionTokensPerTask} tok/session) | llmCalls=${summary.llmMetrics.llmRequests} | auxBypass=${deltaAuxBypassed} (compact=${deltaCompactionsBypassed}) | toolCalls=${summary.llmMetrics.toolCallsExecuted} | jobWaitPolls=${deltaJobWaitPolls} | chains=${deltaSessionChains} | peakStreams=${summary.llmMetrics.peakConcurrentLlmStreams}`,
   )
   console.log(
     `Latencies: login p50/p95=${summary.latencyMs.loginP50}/${summary.latencyMs.loginP95}ms | create p50/p95=${summary.latencyMs.sessionCreateP50}/${summary.latencyMs.sessionCreateP95}ms | TTFT p50/p95=${summary.latencyMs.ttftP50}/${summary.latencyMs.ttftP95}ms | E2E p50/p95/p99=${summary.latencyMs.taskE2eP50}/${summary.latencyMs.taskE2eP95}/${summary.latencyMs.taskE2eP99}ms`,
