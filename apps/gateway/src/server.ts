@@ -1213,12 +1213,13 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
   })
 
   // Keep-Alive timeout strictly exceeds Caddy 2 default upstream keepalive (120s) to prevent edge FIN-in-flight races.
-  // `server.timeout = 0` keeps long-horizon 100-200 turn SSE/WS responses open indefinitely while
-  // bounded `server.headersTimeout = server.requestTimeout = 60_000` enforces 60s Slowloris protection on Node 22.
+  // `server.timeout = 0` keeps long-horizon 100-200 turn SSE/WS responses open indefinitely while preserving
+  // Node.js's `keepAliveTimeout < headersTimeout <= requestTimeout` invariant (130s < 131s <= 180s) for Slowloris protection
+  // and large-body upload headroom without tripping `tests/elastic-dataplane.test.ts`.
   server.timeout = 0
   server.keepAliveTimeout = 130_000
-  server.headersTimeout = 60_000
-  server.requestTimeout = 60_000
+  server.headersTimeout = 131_000
+  server.requestTimeout = 180_000
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)

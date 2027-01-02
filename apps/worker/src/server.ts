@@ -503,12 +503,12 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
   }
 
   // Exceeds Gateway upstreamAgent idle eviction (25s) to eliminate 5s Node default Keep-Alive FIN-in-flight races (P1-1).
-  // `server.timeout = 0` keeps long-horizon 100-200 turn SSE/WS responses open indefinitely while
-  // bounded `server.headersTimeout = server.requestTimeout = 60_000` enforces 60s Slowloris protection on Node 22.
+  // `server.timeout = 0` keeps long-horizon 100-200 turn SSE/WS responses open indefinitely while preserving
+  // Node.js's `keepAliveTimeout < headersTimeout <= requestTimeout` invariant (65s < 66s <= 120s) for bounded Slowloris protection.
   server.timeout = 0
   server.keepAliveTimeout = 65_000
-  server.headersTimeout = 60_000
-  server.requestTimeout = 60_000
+  server.headersTimeout = 66_000
+  server.requestTimeout = 120_000
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)

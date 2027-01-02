@@ -5,7 +5,7 @@
  *   - Both `light` and `heavy` tiers run the unified `dsh-sandbox-heavy:v2` image and mount the
  *     exact same VPC NFSv4.2 `/var/lib/dsh-server/users/<uid>/{workspace,tmp,env}`.
  *   - Classification is therefore governed by **real compute cost**, NOT missing-package fear:
- *       - `light`: isolated physical cores (`0-1`, `0.5C / 512M` per-exec cgroup v2 + 3s MLFQ demotion)
+ *       - `light`: isolated physical cores (`0-1`, `0.75C / 512M` per-exec cgroup v2 + 3s MLFQ demotion)
  *         for fast filesystem, text/JSON/HTML/SQLite checks, git metadata, `--version`/`--help`/`which`
  *         probes, and lightweight inline Python/Node checks.
  *       - `heavy`: isolated physical cores (`2-6`, `1.0C / 1024M` per-exec cgroup v2) for true

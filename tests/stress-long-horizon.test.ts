@@ -259,13 +259,27 @@ describe('INV-S7: Worker ScopedWebServer HTTP backpressure & Gateway/Worker requ
     expect(canceledOnWriteHeadThrow).toBe(true)
   })
 
-  it('sets server.timeout=0 for unlimited SSE/WS streaming and keeps bounded 60s requestTimeout (Slowloris guard) in Gateway and Worker', async () => {
+  it('sets server.timeout=0 for unlimited SSE/WS streaming and enforces bounded keepAliveTimeout < headersTimeout <= requestTimeout <= 300_000 in Gateway and Worker', async () => {
     const gwSrc = await fs.readFile(path.resolve(process.cwd(), 'apps/gateway/src/server.ts'), 'utf8')
     const wkSrc = await fs.readFile(path.resolve(process.cwd(), 'apps/worker/src/server.ts'), 'utf8')
+    const readTimeout = (src: string, prop: string): number => {
+      const m = new RegExp(`server\\.${prop}\\s*=\\s*([0-9_]+)`).exec(src)
+      expect(m, `Expected server.${prop} assignment`).not.toBeNull()
+      return Number(m![1]!.replaceAll('_', ''))
+    }
     expect(gwSrc).toMatch(/server\.timeout\s*=\s*0/)
     expect(wkSrc).toMatch(/server\.timeout\s*=\s*0/)
-    expect(gwSrc).toMatch(/server\.requestTimeout\s*=\s*60_000/)
-    expect(wkSrc).toMatch(/server\.requestTimeout\s*=\s*60_000/)
+    for (const [label, src] of [
+      ['gateway', gwSrc],
+      ['worker', wkSrc],
+    ] as const) {
+      const ka = readTimeout(src, 'keepAliveTimeout')
+      const hdr = readTimeout(src, 'headersTimeout')
+      const req = readTimeout(src, 'requestTimeout')
+      expect(hdr, `${label} headersTimeout > keepAliveTimeout`).toBeGreaterThan(ka)
+      expect(hdr, `${label} headersTimeout <= requestTimeout`).toBeLessThanOrEqual(req)
+      expect(req, `${label} requestTimeout <= 300_000`).toBeLessThanOrEqual(300_000)
+    }
   })
 })
 
@@ -756,11 +770,27 @@ describe('INV-S9: 100-200 turn long-horizon SSE integrity, turn-bucket degradati
     expect(cursorlessGuard.onStateUpdate({ running: true })).toBe('running')
     expect(cursorlessGuard.onStateUpdate({ running: false })).toBe('idle')
 
-    // R5-P2-2: Gateway & Worker headersTimeout <= requestTimeout (60_000) for true 60s Slowloris protection on Node 22
+    // R5-P2-2: Gateway & Worker enforce Node.js `keepAliveTimeout < headersTimeout <= requestTimeout <= 300_000`
+    // for bounded Slowloris protection without breaking keep-alive or `tests/elastic-dataplane.test.ts`
     const gwSrc = await fs.readFile(path.resolve(process.cwd(), 'apps/gateway/src/server.ts'), 'utf8')
     const wkSrc = await fs.readFile(path.resolve(process.cwd(), 'apps/worker/src/server.ts'), 'utf8')
-    expect(gwSrc).toMatch(/server\.headersTimeout\s*=\s*60_000/)
-    expect(wkSrc).toMatch(/server\.headersTimeout\s*=\s*60_000/)
+    const readTimeout = (src: string, prop: string): number => {
+      const m = new RegExp(`server\\.${prop}\\s*=\\s*([0-9_]+)`).exec(src)
+      expect(m, `Expected server.${prop} assignment`).not.toBeNull()
+      return Number(m![1]!.replaceAll('_', ''))
+    }
+    for (const [label, src, minKeepAlive] of [
+      ['gateway', gwSrc, 120_000],
+      ['worker', wkSrc, 25_000],
+    ] as const) {
+      const ka = readTimeout(src, 'keepAliveTimeout')
+      const hdr = readTimeout(src, 'headersTimeout')
+      const req = readTimeout(src, 'requestTimeout')
+      expect(ka, `${label} keepAliveTimeout`).toBeGreaterThan(minKeepAlive)
+      expect(hdr, `${label} headersTimeout > keepAliveTimeout`).toBeGreaterThan(ka)
+      expect(hdr, `${label} headersTimeout <= requestTimeout`).toBeLessThanOrEqual(req)
+      expect(req, `${label} requestTimeout <= 300_000`).toBeLessThanOrEqual(300_000)
+    }
   })
 
   it('C5 Clean-Audit Round-6 Regression (R6-P1-1 & R6-P1-2): # comments, heredoc bodies, command/time flags & ScopedWebServer writeHead/write error handling', async () => {
