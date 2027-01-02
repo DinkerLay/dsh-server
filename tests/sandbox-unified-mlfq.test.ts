@@ -26,7 +26,12 @@ import {
   renderPrometheusMetrics,
 } from '../apps/control-plane/src/resource-coordinator.js'
 import { computeDirSizeMb } from '../apps/control-plane/src/server.js'
-import { computeSandboxHealthDelta } from '../benchmarks/long-horizon-metrics.js'
+import {
+  computeSandboxHealthDelta,
+  mergeSandboxExecClassTotal,
+  mergeSandboxPoolTotal,
+  sandboxPoolsToCounterSnapshot,
+} from '../benchmarks/long-horizon-metrics.js'
 import { buildUserHostPatches, DEFAULT_USER_HOST_IDLE_MS } from '../apps/worker/src/user-host-manager.js'
 import { mountTenantBridge } from '../apps/worker/src/seams/tenant-bridge-plugin.js'
 import { QuotaConcurrencyManager } from '@dsh-server/quota'
@@ -1787,6 +1792,23 @@ sleep 20
     expect(sharedRegime2Dec.regime).toBe('worker_pressure')
     expect(sharedRegime2Dec.sandboxTargetGlobal).toBe(6)
 
+    // Monotonicity when operator configures max >= base + 4 (e.g. cur=14, base=8): contention MUST reclaim at least to base (8), not 12
+    const sharedExpandedHot = makeSharedUnpinnedNodes(30, 40, 7000)
+    sharedExpandedHot[0]!.eventLoopP99Ms = 95
+    sharedExpandedHot[1]!.metadata = {
+      sandboxProfile: 'heavy',
+      limits: { maxConcurrentGlobal: 14, maxConcurrentPerUser: 2, maxQueuedGlobal: 48 },
+    }
+    const sharedExpandedDec = evaluateResourcePolicy({
+      now: 3_126_000,
+      config: { ...sharedCfg, sandboxBaseSlots: 8, sandboxMaxSlots: 14 },
+      state: createInitialPolicyState(),
+      autoscaledWorkerIds: [],
+      nodes: sharedExpandedHot,
+    })
+    expect(sharedExpandedDec.regime).toBe('worker_pressure')
+    expect(sharedExpandedDec.sandboxTargetGlobal).toBe(8)
+
     // Round-2 P2 regression: Custom low hostContentionMemPct=65 -> expandContainerMemCap=55 blocks expansion at 60% container RAM
     const lowMemCfg = { ...splitCfg, hostContentionMemPct: 65 }
     const lowMemNodes = makeUnifiedNodes(40, 8, 12, 35, 8)
@@ -1799,6 +1821,67 @@ sleep 20
       nodes: lowMemNodes,
     })
     expect(lowMemDec.sandboxTargetGlobal).toBeNull()
+
+    // Round-3 P2-3 regression: Worker scale-up (REGIME 1 & REGIME 2) and scale-down (REGIME 4)
+    // MUST NOT stall when wall clock jumps backwards (now < lastWorkerScaleUpAt / lastWorkerScaleDownAt)
+    const workerCfg = { ...splitCfg, minWorkers: 2, maxWorkers: 5 }
+    const busyWorkerNodes = [
+      makeHb({ nodeId: 'worker-1', nodeRole: 'worker', cpuPct: 50, memPct: 55, eventLoopP99Ms: 120, activeUsers: 12, activeAgents: 6 }),
+      makeHb({ nodeId: 'worker-2', nodeRole: 'worker', cpuPct: 50, memPct: 55, eventLoopP99Ms: 120, activeUsers: 12, activeAgents: 6 }),
+    ]
+    const skewScaleUpR2 = evaluateResourcePolicy({
+      now: 1_000_000,
+      config: workerCfg,
+      state: {
+        ...createInitialPolicyState(),
+        highWorkerTicks: workerCfg.workerScaleUpConsecutiveTicks - 1,
+        lastWorkerScaleUpAt: 5_000_000,
+      },
+      autoscaledWorkerIds: [],
+      nodes: busyWorkerNodes,
+    })
+    expect(skewScaleUpR2.regime).toBe('worker_pressure')
+    expect(skewScaleUpR2.scaleWorker).toBe('up')
+
+    const contentionBusyNodes = [
+      makeHb({ nodeId: 'worker-1', nodeRole: 'worker', cpuPct: 86, memPct: 60, eventLoopP99Ms: 120, activeUsers: 12, activeAgents: 6 }),
+      makeHb({ nodeId: 'worker-2', nodeRole: 'worker', cpuPct: 86, memPct: 60, eventLoopP99Ms: 120, activeUsers: 12, activeAgents: 6 }),
+    ]
+    const skewScaleUpR1 = evaluateResourcePolicy({
+      now: 1_000_000,
+      config: workerCfg,
+      state: {
+        ...createInitialPolicyState(),
+        hostContentionTicks: (workerCfg.hostContentionConsecutiveTicks ?? 2) - 1,
+        highWorkerTicks: workerCfg.workerScaleUpConsecutiveTicks - 1,
+        lastWorkerScaleUpAt: 5_000_000,
+      },
+      autoscaledWorkerIds: [],
+      nodes: contentionBusyNodes,
+    })
+    expect(skewScaleUpR1.regime).toBe('contention')
+    expect(skewScaleUpR1.scaleWorker).toBe('up')
+
+    const calmWorkersWithElastic = [
+      makeHb({ nodeId: 'worker-1', nodeRole: 'worker', cpuPct: 10, memPct: 20, eventLoopP99Ms: 5, activeUsers: 1, activeAgents: 0 }),
+      makeHb({ nodeId: 'worker-2', nodeRole: 'worker', cpuPct: 10, memPct: 20, eventLoopP99Ms: 5, activeUsers: 1, activeAgents: 0 }),
+      makeHb({ nodeId: 'worker-3', nodeRole: 'worker', cpuPct: 10, memPct: 20, eventLoopP99Ms: 5, activeUsers: 0, activeAgents: 0 }),
+    ]
+    const skewScaleDownR4 = evaluateResourcePolicy({
+      now: 1_000_000,
+      config: workerCfg,
+      state: {
+        ...createInitialPolicyState(),
+        lowWorkerTicks: workerCfg.workerScaleDownConsecutiveTicks - 1,
+        lastWorkerScaleUpAt: 5_000_000,
+        lastWorkerScaleDownAt: 5_000_000,
+      },
+      autoscaledWorkerIds: ['worker-3'],
+      nodes: calmWorkersWithElastic,
+    })
+    expect(skewScaleDownR4.regime).toBe('balanced')
+    expect(skewScaleDownR4.scaleWorker).toBe('down')
+    expect(skewScaleDownR4.drainTargetNodeId).toBe('worker-3')
 
     // ClusterResourceCoordinator: updateConfig clamping + tickOnce() rollback on publishControl failure (P1-4)
     let publishCalls = 0
@@ -1948,6 +2031,89 @@ sleep 20
     expect(resetHealth.backpressureRatePct).toBeGreaterThanOrEqual(0)
     expect(resetHealth.backpressureRatePct).toBeLessThanOrEqual(100)
 
+    // Round-3 P2-2 regression: mergeSandboxPoolTotal / mergeSandboxExecClassTotal / sandboxPoolsToCounterSnapshot
+    // MUST reflect live nodes=0/capacity=0 while preserving last-seen cumulative counters if unified nodes disconnect before final poll
+    const zeroPool = {
+      nodes: 0,
+      capacity: 0,
+      admitted: 0,
+      completed: 0,
+      exitedNonZero: 0,
+      execInfraFailed: 0,
+      infraFailed: 0,
+      queuedTotal: 0,
+      timedOut: 0,
+      rejectedFull: 0,
+      rejectedPressure: 0,
+    }
+    const onlineUnified = mergeSandboxPoolTotal(zeroPool, {
+      onlineNodes: 1,
+      capacity: 8,
+      totalAdmitted: 250,
+      totalCompleted: 240,
+      totalExitedNonZero: 8,
+      totalExecInfraFailed: 1,
+      totalInfraFailed: 2,
+      totalQueued: 30,
+      totalTimedOut: 1,
+      totalRejectedFull: 12,
+      totalRejectedPressure: 4,
+    })
+    expect(onlineUnified.nodes).toBe(1)
+    expect(onlineUnified.admitted).toBe(250)
+    expect(onlineUnified.rejectedPressure).toBe(4)
+
+    const disconnectedUnified = mergeSandboxPoolTotal(onlineUnified, {
+      onlineNodes: 0,
+      capacity: 0,
+      totalAdmitted: 0,
+      totalCompleted: 0,
+      totalExitedNonZero: 0,
+      totalExecInfraFailed: 0,
+      totalInfraFailed: 0,
+      totalQueued: 0,
+      totalTimedOut: 0,
+      totalRejectedFull: 0,
+      totalRejectedPressure: 0,
+    })
+    expect(disconnectedUnified.nodes).toBe(0)
+    expect(disconnectedUnified.capacity).toBe(0)
+    expect(disconnectedUnified.admitted).toBe(250)
+    expect(disconnectedUnified.completed).toBe(240)
+    expect(disconnectedUnified.exitedNonZero).toBe(8)
+    expect(disconnectedUnified.execInfraFailed).toBe(1)
+    expect(disconnectedUnified.timedOut).toBe(1)
+    expect(disconnectedUnified.rejectedFull).toBe(12)
+    expect(disconnectedUnified.rejectedPressure).toBe(4)
+
+    const onlineBatchLane = mergeSandboxExecClassTotal(
+      { capacity: 0, peakRunning: 0, peakQueued: 0, peakQueueWaitP95Ms: 0, admitted: 0, timedOut: 0, rejectedFull: 0 },
+      { running: 7, capacity: 8, queued: 10, queueWaitP95Ms: 420, totalAdmitted: 180, totalTimedOut: 1, totalRejectedFull: 12 },
+      true,
+    )
+    const disconnectedBatchLane = mergeSandboxExecClassTotal(
+      onlineBatchLane,
+      { running: 0, capacity: 0, queued: 0, queueWaitP95Ms: 0, totalAdmitted: 0, totalTimedOut: 0, totalRejectedFull: 0 },
+      false,
+    )
+    expect(disconnectedBatchLane.capacity).toBe(0)
+    expect(disconnectedBatchLane.peakRunning).toBe(7)
+    expect(disconnectedBatchLane.peakQueued).toBe(10)
+    expect(disconnectedBatchLane.peakQueueWaitP95Ms).toBe(420)
+    expect(disconnectedBatchLane.admitted).toBe(180)
+    expect(disconnectedBatchLane.timedOut).toBe(1)
+    expect(disconnectedBatchLane.rejectedFull).toBe(12)
+
+    const preservedAfterSnap = sandboxPoolsToCounterSnapshot([disconnectedUnified])
+    const preservedHealth = computeSandboxHealthDelta(
+      { admitted: 50, completed: 40, exitedNonZero: 8, execInfraFailed: 0, infraFailed: 0, timedOut: 0, rejectedFull: 2, rejectedPressure: 0 },
+      preservedAfterSnap,
+    )
+    expect(preservedHealth.admitted).toBe(200)
+    expect(preservedHealth.completed).toBe(200)
+    expect(preservedHealth.rejected429).toBe(14)
+    expect(preservedHealth.execInfraFailed).toBe(1)
+
     const promText = renderPrometheusMetrics(makeUnifiedNodes(45, 8, 4), {
       config: splitCfg,
       regime: 'balanced',
@@ -1968,6 +2134,9 @@ sleep 20
     expect(benchSrc).toContain('sbx.pools?.unified')
     expect(benchSrc).toContain('sbx.pools?.execClasses')
     expect(benchSrc).toContain('computeSandboxHealthDelta(')
+    expect(benchSrc).toContain('mergeSandboxPoolTotal(')
+    expect(benchSrc).toContain('mergeSandboxExecClassTotal(')
+    expect(benchSrc).toContain('readSandboxOutcomeSnapshot(telemetry.sandboxPoolTotals)')
     expect(benchSrc).toContain('totalRejectedPressure')
     expect(benchSrc).toContain('UNIFIED')
     expect(benchSrc).toContain('execInfraErr=')

@@ -805,7 +805,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     let sharedRegime2PerUser: number | null = null
     if (!config.separateSandboxHost && canPrimaryStepDown && sandboxes.length > 0) {
       if (sustainedHeavyContention) {
-        const nextSbx = Math.max(primaryMinSlots, currentSandboxMaxGlobal - 2)
+        const nextSbx = Math.max(primaryMinSlots, Math.min(primaryBaseSlots, currentSandboxMaxGlobal - 2))
         if (sandboxNeedsGlobalTarget(nextSbx)) {
           sharedRegime2Global = nextSbx
           sharedRegime2PerUser = Math.min(nextSbx, primaryPerUserMin)

@@ -662,3 +662,121 @@ export function computeSandboxHealthDelta(
     commandExitZeroPct,
   }
 }
+
+export interface SandboxPoolTotal {
+  nodes: number
+  capacity: number
+  admitted: number
+  completed: number
+  exitedNonZero: number
+  execInfraFailed: number
+  infraFailed: number
+  queuedTotal: number
+  timedOut: number
+  rejectedFull: number
+  rejectedPressure: number
+}
+
+export interface SandboxPoolPollSample {
+  onlineNodes: number
+  running?: number
+  capacity: number
+  queued?: number
+  queueWaitP95Ms?: number
+  totalAdmitted?: number
+  totalCompleted?: number
+  totalExitedNonZero?: number
+  totalExecInfraFailed?: number
+  totalInfraFailed?: number
+  totalQueued?: number
+  totalTimedOut: number
+  totalRejectedFull: number
+  totalRejectedPressure?: number
+}
+
+export interface SandboxExecClassTotal {
+  capacity: number
+  peakRunning: number
+  peakQueued: number
+  peakQueueWaitP95Ms: number
+  admitted: number
+  timedOut: number
+  rejectedFull: number
+}
+
+export interface SandboxExecClassPollSample {
+  running: number
+  capacity: number
+  queued: number
+  queueWaitP95Ms: number
+  totalAdmitted?: number
+  totalTimedOut?: number
+  totalRejectedFull?: number
+}
+
+/**
+ * Merges a `/api/ops/sandboxes` pool poll sample into `prev`, always reflecting live `nodes`/`capacity`
+ * while preserving last-seen cumulative counters if all nodes in the pool disconnect (`onlineNodes <= 0`).
+ */
+export function mergeSandboxPoolTotal(
+  prev: SandboxPoolTotal,
+  sample: SandboxPoolPollSample,
+): SandboxPoolTotal {
+  if (sample.onlineNodes <= 0) {
+    return { ...prev, nodes: 0, capacity: 0 }
+  }
+  const timedOut = sample.totalTimedOut ?? 0
+  const infraFailed = sample.totalInfraFailed ?? 0
+  return {
+    nodes: sample.onlineNodes,
+    capacity: sample.capacity,
+    admitted: sample.totalAdmitted ?? 0,
+    completed: sample.totalCompleted ?? 0,
+    exitedNonZero: sample.totalExitedNonZero ?? 0,
+    execInfraFailed: sample.totalExecInfraFailed ?? Math.max(0, infraFailed - timedOut),
+    infraFailed,
+    queuedTotal: sample.totalQueued ?? 0,
+    timedOut,
+    rejectedFull: sample.totalRejectedFull ?? 0,
+    rejectedPressure: sample.totalRejectedPressure ?? 0,
+  }
+}
+
+/**
+ * Merges a `/api/ops/sandboxes` unified exec-class lane sample into `prev`, preserving cumulative
+ * lane counters when no unified sandbox node is currently online (`unifiedOnline === false`).
+ */
+export function mergeSandboxExecClassTotal(
+  prev: SandboxExecClassTotal,
+  lane: SandboxExecClassPollSample,
+  unifiedOnline: boolean,
+): SandboxExecClassTotal {
+  return {
+    capacity: lane.capacity,
+    peakRunning: Math.max(prev.peakRunning, lane.running),
+    peakQueued: Math.max(prev.peakQueued, lane.queued),
+    peakQueueWaitP95Ms: Math.max(prev.peakQueueWaitP95Ms, lane.queueWaitP95Ms || 0),
+    admitted: unifiedOnline ? (lane.totalAdmitted ?? 0) : prev.admitted,
+    timedOut: unifiedOnline ? (lane.totalTimedOut ?? 0) : prev.timedOut,
+    rejectedFull: unifiedOnline ? (lane.totalRejectedFull ?? 0) : prev.rejectedFull,
+  }
+}
+
+/**
+ * Aggregates per-pool cumulative totals into a `SandboxCounterSnapshot` for `computeSandboxHealthDelta`.
+ */
+export function sandboxPoolsToCounterSnapshot(
+  pools: readonly SandboxPoolTotal[],
+): SandboxCounterSnapshot {
+  const sum = (pick: (p: SandboxPoolTotal) => number): number => pools.reduce((acc, p) => acc + pick(p), 0)
+  return {
+    admitted: sum((p) => p.admitted),
+    completed: sum((p) => p.completed),
+    exitedNonZero: sum((p) => p.exitedNonZero),
+    execInfraFailed: sum((p) => p.execInfraFailed),
+    infraFailed: sum((p) => p.infraFailed),
+    timedOut: sum((p) => p.timedOut),
+    rejectedFull: sum((p) => p.rejectedFull),
+    rejectedPressure: sum((p) => p.rejectedPressure),
+  }
+}

@@ -42,11 +42,17 @@ import {
   extractAssistantStreamTextDelta,
   isAssistantStreamContentFrame,
   isToolResultError,
+  mergeSandboxExecClassTotal,
+  mergeSandboxPoolTotal,
   resolveEffectiveMax503Retries,
   resolveSseIntegrityPreflight,
+  sandboxPoolsToCounterSnapshot,
   shouldRecordSteadyStateConcurrencySample,
   verifyTurnSseIntegrity,
   type SandboxCounterSnapshot,
+  type SandboxExecClassTotal,
+  type SandboxPoolPollSample,
+  type SandboxPoolTotal,
   type TailWindowBuffer,
   type TurnLatencySample,
 } from './long-horizon-metrics.js'
@@ -1744,54 +1750,7 @@ async function main() {
     rejectedFull: 0,
     rejectedPressure: 0,
   })
-  const readSandboxOutcomeSnapshot = async (): Promise<SandboxCounterSnapshot> => {
-    try {
-      interface PoolCounterShape {
-        totalAdmitted?: number
-        totalCompleted?: number
-        totalExitedNonZero?: number
-        totalExecInfraFailed?: number
-        totalInfraFailed?: number
-        totalTimedOut?: number
-        totalRejectedFull?: number
-        totalRejectedPressure?: number
-      }
-      const sbx = await opsApi<{
-        pools?: {
-          light?: PoolCounterShape
-          heavy?: PoolCounterShape
-          unified?: PoolCounterShape
-        }
-      }>(args.opsUrl, adminToken, 'sandboxes')
-      const tiers = [sbx.pools?.light, sbx.pools?.heavy, sbx.pools?.unified].filter(
-        (t): t is PoolCounterShape => Boolean(t),
-      )
-      const sum = (pick: (t: PoolCounterShape) => number | undefined): number =>
-        tiers.reduce((acc, t) => acc + (pick(t) ?? 0), 0)
-      const timedOut = sum((t) => t.totalTimedOut)
-      const infraFailed = sum((t) => t.totalInfraFailed)
-      const execInfraFailed = tiers.reduce(
-        (acc, t) => acc + (t.totalExecInfraFailed ?? Math.max(0, (t.totalInfraFailed ?? 0) - (t.totalTimedOut ?? 0))),
-        0,
-      )
-      return {
-        admitted: sum((t) => t.totalAdmitted),
-        completed: sum((t) => t.totalCompleted),
-        exitedNonZero: sum((t) => t.totalExitedNonZero),
-        execInfraFailed,
-        infraFailed,
-        timedOut,
-        rejectedFull: sum((t) => t.totalRejectedFull),
-        rejectedPressure: sum((t) => t.totalRejectedPressure),
-      }
-    } catch {
-      return zeroSbxSnapshot()
-    }
-  }
-  let sbxCountersBefore = zeroSbxSnapshot()
-  let sbxCountersAfter = zeroSbxSnapshot()
-
-  const emptyPoolTotal = () => ({
+  const emptyPoolTotal = (): SandboxPoolTotal => ({
     nodes: 0,
     capacity: 0,
     admitted: 0,
@@ -1804,7 +1763,7 @@ async function main() {
     rejectedFull: 0,
     rejectedPressure: 0,
   })
-  const emptyExecClassTotal = () => ({
+  const emptyExecClassTotal = (): SandboxExecClassTotal => ({
     capacity: 0,
     peakRunning: 0,
     peakQueued: 0,
@@ -1813,6 +1772,34 @@ async function main() {
     timedOut: 0,
     rejectedFull: 0,
   })
+
+  const readSandboxOutcomeSnapshot = async (
+    fallbackPools?: { light: SandboxPoolTotal; heavy: SandboxPoolTotal; unified: SandboxPoolTotal },
+  ): Promise<SandboxCounterSnapshot> => {
+    const fallbackSnapshot = (): SandboxCounterSnapshot =>
+      fallbackPools
+        ? sandboxPoolsToCounterSnapshot([fallbackPools.light, fallbackPools.heavy, fallbackPools.unified])
+        : zeroSbxSnapshot()
+    try {
+      const sbx = await opsApi<{
+        pools?: {
+          light?: SandboxPoolPollSample
+          heavy?: SandboxPoolPollSample
+          unified?: SandboxPoolPollSample
+        }
+      }>(args.opsUrl, adminToken, 'sandboxes')
+      const resolved: SandboxPoolTotal[] = (['light', 'heavy', 'unified'] as const).map((tier) => {
+        const prev = fallbackPools ? fallbackPools[tier] : emptyPoolTotal()
+        const sample = sbx.pools?.[tier]
+        return sample ? mergeSandboxPoolTotal(prev, sample) : prev
+      })
+      return sandboxPoolsToCounterSnapshot(resolved)
+    } catch {
+      return fallbackSnapshot()
+    }
+  }
+  let sbxCountersBefore = zeroSbxSnapshot()
+  let sbxCountersAfter = zeroSbxSnapshot()
 
   const telemetry = {
     samples: 0,
@@ -2292,25 +2279,7 @@ async function main() {
               telemetry.peakLightQueueWaitP95Ms,
               sbx.pools.light.queueWaitP95Ms || 0,
             )
-            const prevLight = telemetry.sandboxPoolTotals.light
-            telemetry.sandboxPoolTotals.light =
-              sbx.pools.light.onlineNodes > 0
-                ? {
-                    nodes: sbx.pools.light.onlineNodes,
-                    capacity: sbx.pools.light.capacity,
-                    admitted: sbx.pools.light.totalAdmitted ?? 0,
-                    completed: sbx.pools.light.totalCompleted ?? 0,
-                    exitedNonZero: sbx.pools.light.totalExitedNonZero ?? 0,
-                    execInfraFailed:
-                      sbx.pools.light.totalExecInfraFailed ??
-                      Math.max(0, (sbx.pools.light.totalInfraFailed ?? 0) - sbx.pools.light.totalTimedOut),
-                    infraFailed: sbx.pools.light.totalInfraFailed ?? 0,
-                    queuedTotal: sbx.pools.light.totalQueued ?? 0,
-                    timedOut: sbx.pools.light.totalTimedOut,
-                    rejectedFull: sbx.pools.light.totalRejectedFull,
-                    rejectedPressure: sbx.pools.light.totalRejectedPressure ?? 0,
-                  }
-                : { ...prevLight, nodes: 0, capacity: 0 }
+            telemetry.sandboxPoolTotals.light = mergeSandboxPoolTotal(telemetry.sandboxPoolTotals.light, sbx.pools.light)
           }
           if (sbx.pools?.heavy) {
             curHeavyRun = sbx.pools.heavy.running
@@ -2321,25 +2290,7 @@ async function main() {
               telemetry.peakHeavyQueueWaitP95Ms,
               sbx.pools.heavy.queueWaitP95Ms || 0,
             )
-            const prevHeavy = telemetry.sandboxPoolTotals.heavy
-            telemetry.sandboxPoolTotals.heavy =
-              sbx.pools.heavy.onlineNodes > 0
-                ? {
-                    nodes: sbx.pools.heavy.onlineNodes,
-                    capacity: sbx.pools.heavy.capacity,
-                    admitted: sbx.pools.heavy.totalAdmitted ?? 0,
-                    completed: sbx.pools.heavy.totalCompleted ?? 0,
-                    exitedNonZero: sbx.pools.heavy.totalExitedNonZero ?? 0,
-                    execInfraFailed:
-                      sbx.pools.heavy.totalExecInfraFailed ??
-                      Math.max(0, (sbx.pools.heavy.totalInfraFailed ?? 0) - sbx.pools.heavy.totalTimedOut),
-                    infraFailed: sbx.pools.heavy.totalInfraFailed ?? 0,
-                    queuedTotal: sbx.pools.heavy.totalQueued ?? 0,
-                    timedOut: sbx.pools.heavy.totalTimedOut,
-                    rejectedFull: sbx.pools.heavy.totalRejectedFull,
-                    rejectedPressure: sbx.pools.heavy.totalRejectedPressure ?? 0,
-                  }
-                : { ...prevHeavy, nodes: 0, capacity: 0 }
+            telemetry.sandboxPoolTotals.heavy = mergeSandboxPoolTotal(telemetry.sandboxPoolTotals.heavy, sbx.pools.heavy)
           }
           if (sbx.pools?.unified) {
             curUnifiedRun = sbx.pools.unified.running
@@ -2353,25 +2304,10 @@ async function main() {
               telemetry.peakUnifiedQueueWaitP95Ms,
               sbx.pools.unified.queueWaitP95Ms || 0,
             )
-            const prevUnified = telemetry.sandboxPoolTotals.unified
-            telemetry.sandboxPoolTotals.unified =
-              sbx.pools.unified.onlineNodes > 0
-                ? {
-                    nodes: sbx.pools.unified.onlineNodes,
-                    capacity: sbx.pools.unified.capacity,
-                    admitted: sbx.pools.unified.totalAdmitted ?? 0,
-                    completed: sbx.pools.unified.totalCompleted ?? 0,
-                    exitedNonZero: sbx.pools.unified.totalExitedNonZero ?? 0,
-                    execInfraFailed:
-                      sbx.pools.unified.totalExecInfraFailed ??
-                      Math.max(0, (sbx.pools.unified.totalInfraFailed ?? 0) - sbx.pools.unified.totalTimedOut),
-                    infraFailed: sbx.pools.unified.totalInfraFailed ?? 0,
-                    queuedTotal: sbx.pools.unified.totalQueued ?? 0,
-                    timedOut: sbx.pools.unified.totalTimedOut,
-                    rejectedFull: sbx.pools.unified.totalRejectedFull,
-                    rejectedPressure: sbx.pools.unified.totalRejectedPressure ?? 0,
-                  }
-                : { ...prevUnified, nodes: 0, capacity: 0 }
+            telemetry.sandboxPoolTotals.unified = mergeSandboxPoolTotal(
+              telemetry.sandboxPoolTotals.unified,
+              sbx.pools.unified,
+            )
           }
           if (sbx.pools?.execClasses) {
             curFastRun = sbx.pools.execClasses.fast?.running ?? 0
@@ -2381,16 +2317,11 @@ async function main() {
             for (const cls of ['fast', 'batch', 'background'] as const) {
               const lane = sbx.pools.execClasses[cls]
               if (!lane) continue
-              const dst = telemetry.sandboxExecClassTotals[cls]
-              dst.capacity = lane.capacity
-              dst.peakRunning = Math.max(dst.peakRunning, lane.running)
-              dst.peakQueued = Math.max(dst.peakQueued, lane.queued)
-              dst.peakQueueWaitP95Ms = Math.max(dst.peakQueueWaitP95Ms, lane.queueWaitP95Ms || 0)
-              if (unifiedOnline) {
-                dst.admitted = lane.totalAdmitted ?? 0
-                dst.timedOut = lane.totalTimedOut ?? 0
-                dst.rejectedFull = lane.totalRejectedFull ?? 0
-              }
+              telemetry.sandboxExecClassTotals[cls] = mergeSandboxExecClassTotal(
+                telemetry.sandboxExecClassTotals[cls],
+                lane,
+                unifiedOnline,
+              )
             }
           }
           if (mh) {
@@ -2829,7 +2760,7 @@ async function main() {
     if (allResults.length > 0) {
       await sleep(5_500)
     }
-    sbxCountersAfter = await readSandboxOutcomeSnapshot()
+    sbxCountersAfter = await readSandboxOutcomeSnapshot(telemetry.sandboxPoolTotals)
   } finally {
     polling = false
     await pollLoop
