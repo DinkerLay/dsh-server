@@ -22,6 +22,7 @@ import {
   CgroupV2ExecManager,
   clampCgroupCpuWeight,
   formatCgroupCpuMax,
+  isMountReadOnlyInMountInfo,
   parseMemoryEventsOomKill,
 } from '../apps/sandbox-runner/src/cgroup-exec.js'
 import type { SandboxStreamSpec } from '../apps/sandbox-runner/src/protocol.js'
@@ -221,6 +222,18 @@ describe('INV-S1..S5: Kernel cgroup v2 Per-Exec Isolation, Cost Classifier, Prox
     expect(parseMemoryEventsOomKill('low 0\nhigh 0\nmax 3\noom 1\noom_kill 2\noom_group_kill 1\n')).toBe(2)
     expect(parseMemoryEventsOomKill('low 0\noom_kill 0\noom_group_kill 0\n')).toBe(0)
     expect(parseProcSelfCgroupV2Path('0::/daemon\n')).toBe('/daemon')
+    expect(
+      isMountReadOnlyInMountInfo(
+        '513 512 0:30 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw,nsdelegate,memory_recursiveprot\n',
+        '/sys/fs/cgroup',
+      ),
+    ).toBe(true)
+    expect(
+      isMountReadOnlyInMountInfo(
+        '513 512 0:30 / /sys/fs/cgroup ro,nosuid - cgroup2 cgroup rw\n514 513 0:30 / /sys/fs/cgroup rw,nosuid,relatime - cgroup2 cgroup rw\n',
+        '/sys/fs/cgroup',
+      ),
+    ).toBe(false)
 
     // Simulated cgroup v2 hierarchy on temp filesystem
     const cgRoot = path.join(tmpRoot, 'mock-cgroup2')

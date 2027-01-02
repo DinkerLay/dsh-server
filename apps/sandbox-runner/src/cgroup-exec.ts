@@ -85,6 +85,26 @@ async function pathExists(filePath: string): Promise<boolean> {
 }
 
 /**
+ * Parses `/proc/self/mountinfo` and reports whether the topmost mount at `mountPoint`
+ * has the read-only (`ro`) mount option. Uses the last matching entry to handle overmounts.
+ */
+export function isMountReadOnlyInMountInfo(raw: string, mountPoint: string): boolean {
+  let readOnly = false
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const fields = trimmed.split(' ')
+    // mountinfo format: mountID parentID major:minor root mountPoint mountOptions ...
+    if (fields.length < 6) continue
+    if (fields[4] === mountPoint) {
+      const opts = (fields[5] ?? '').split(',')
+      readOnly = opts.includes('ro')
+    }
+  }
+  return readOnly
+}
+
+/**
  * Verifies we are inside a container with a private cgroup v2 namespace (`cgroup: private`)
  * before mutating `/sys/fs/cgroup`. Prevents touching the host root cgroup on bare metal or
  * under `cgroup: host` (P0-1).
@@ -195,14 +215,28 @@ export class CgroupV2ExecManager {
       }
 
       if (this.manageHierarchy) {
+        let remounted = false
+        if (this.rootDir === '/sys/fs/cgroup') {
+          const mountInfo = await fs.readFile('/proc/self/mountinfo', 'utf8').catch(() => '')
+          if (isMountReadOnlyInMountInfo(mountInfo, '/sys/fs/cgroup')) {
+            // Docker `--cgroupns=private` mounts `/sys/fs/cgroup` read-only by default.
+            // Remounting rw inside the container's own private cgroupns (via `cap_add: [SYS_ADMIN]`)
+            // unlocks subtree delegation without touching host cgroups or needing `privileged: true`.
+            await execFile('mount', ['-o', 'remount,rw', '/sys/fs/cgroup'])
+            remounted = true
+          }
+        }
         try {
           await fs.mkdir(this.daemonDir, { recursive: true })
         } catch (err) {
           const code = (err as NodeJS.ErrnoException | null)?.code
-          // P0-1: Docker `--cgroupns=private` mounts `/sys/fs/cgroup` read-only by default.
-          // Remounting rw inside the container's own private cgroupns (via `cap_add: [SYS_ADMIN]`)
-          // unlocks subtree delegation without touching host cgroups or needing `privileged: true`.
-          if (code === 'EROFS' && this.rootDir === '/sys/fs/cgroup') {
+          // Fallback: on Linux 7.0 + Node 24, recursive mkdir on a read-only cgroup2 root
+          // can surface ENOENT instead of EROFS; retry once after remounting rw.
+          if (
+            !remounted &&
+            this.rootDir === '/sys/fs/cgroup' &&
+            (code === 'EROFS' || code === 'ENOENT' || code === 'EACCES' || code === 'EPERM')
+          ) {
             await execFile('mount', ['-o', 'remount,rw', '/sys/fs/cgroup'])
             await fs.mkdir(this.daemonDir, { recursive: true })
           } else {
