@@ -64,6 +64,7 @@ export function classifyFailureKind(passed: boolean, error?: string): FailureKin
     msg.includes('missing_credential') ||
     msg.includes('rate_limit') ||
     msg.includes('quota') ||
+    msg.includes('turn/end:error') ||
     msg.includes('turn/end error') ||
     msg.includes('session/prompt rejected') ||
     msg.includes('ws closed') ||

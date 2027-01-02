@@ -114,7 +114,7 @@ export interface TurnLatencySample {
   readonly streamFrames: number
   readonly toolCalls: number
   readonly toolErrors: number
-  readonly sseIntegrityOk: boolean
+  readonly sseIntegrityOk?: boolean
   readonly workerRssMb?: number
 }
 
@@ -130,7 +130,7 @@ export interface TurnBucketMetrics {
   readonly toolCallsTotal: number
   readonly toolErrorsTotal: number
   readonly toolErrorRatePct: number
-  readonly sseIntegrityPassPct: number
+  readonly sseIntegrityPassPct: number | null
   readonly avgWorkerRssMb?: number
   readonly peakWorkerRssMb?: number
 }
@@ -184,7 +184,8 @@ export function computeTurnBucketDegradation(
     const framesSum = group.reduce((acc, s) => acc + (s.streamFrames || 0), 0)
     const toolCallsTotal = group.reduce((acc, s) => acc + (s.toolCalls || 0), 0)
     const toolErrorsTotal = group.reduce((acc, s) => acc + (s.toolErrors || 0), 0)
-    const integrityOkCount = group.filter((s) => s.sseIntegrityOk).length
+    const integrityChecked = group.filter((s) => typeof s.sseIntegrityOk === 'boolean')
+    const integrityOkCount = integrityChecked.filter((s) => s.sseIntegrityOk === true).length
     const rssVals = group
       .map((s) => s.workerRssMb)
       .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0)
@@ -201,7 +202,8 @@ export function computeTurnBucketDegradation(
       toolCallsTotal,
       toolErrorsTotal,
       toolErrorRatePct: toolCallsTotal > 0 ? round2((toolErrorsTotal / toolCallsTotal) * 100) : 0,
-      sseIntegrityPassPct: round2((integrityOkCount / group.length) * 100),
+      sseIntegrityPassPct:
+        integrityChecked.length > 0 ? round2((integrityOkCount / integrityChecked.length) * 100) : null,
       ...(rssVals.length > 0
         ? {
             avgWorkerRssMb: round1(rssVals.reduce((a, b) => a + b, 0) / rssVals.length),
@@ -272,19 +274,108 @@ export function extractAssistantMessageText(evObj: Record<string, unknown>): str
   return chunks.join('')
 }
 
+const ASSISTANT_STREAM_LIFECYCLE_TYPES = new Set([
+  'start',
+  'end',
+  'finish',
+  'abort',
+  'reset',
+  'error',
+  'heartbeat',
+  'ping',
+])
+
+const BASH_TOOL_FAILURE_MARKER_RE =
+  /^(?:\[exit code:\s*[1-9]\d*\]|\[killed by signal:\s*[^\]]+\]|\[timed out after\s+[^\]]+\]|\[stopped:\s*[^\]]+\]|\[sandbox(?:\s+denied|:[^\]]*(?:denied|failed))[^\]]*\])\s*$/m
+
+// Real `@deepseek-ai/dsh-tool-jobs` + `@deepseek-ai/dsh-tool-bash` background `job_output` terminal failure status lines
+// (DSH sets `isError: false` for background job non-zero exits / kills / sandbox denials just like foreground bash) (R5-P1-2)
+const JOB_TOOL_FAILURE_MARKER_RE =
+  /^\[status:\s*(?:completed,\s*exit code:\s*[1-9]\d*(?:;[^\n]*)?|completed,\s*exit code:\s*0;\s*\[sandbox(?:\s+denied|:[^\n]*(?:denied|failed))[^\n]*\]|killed\b[^\n]*|failed\b[^\n]*)\]\s*$/m
+
+const ASSISTANT_STREAM_CONTENT_CHUNK_TYPES = new Set([
+  'block-start',
+  'text-delta',
+  'content-delta',
+  'reasoning-delta',
+  'thinking-delta',
+  'thought-delta',
+  'tool-call-delta',
+  'tool-call-start',
+  'block-end',
+])
+
+const ASSISTANT_STREAM_NON_CONTENT_CHUNK_TYPES = new Set([
+  'start',
+  'end',
+  'finish',
+  'done',
+  'complete',
+  'completed',
+  'usage',
+  'error',
+  'abort',
+  'aborted',
+  'reset',
+  'heartbeat',
+  'ping',
+])
+
 /**
- * Extracts incremental assistant text delta from a DSH `assistant-stream` frame (strictly ignoring reasoning/thinking).
+ * Returns `true` ONLY when a DSH `assistant-stream` frame carries actual model content/tool chunk data
+ * (excluding synchronous lifecycle envelopes like DSH 0.4.0 `frame.type === 'start'` / `'end'` and
+ * non-content inner chunks like `usage` / `finish` / `error`).
+ * Prevents TTFT corruption and false zero-output turn passes (P1-3, R4-P2-1).
+ */
+export function isAssistantStreamContentFrame(frame: unknown): boolean {
+  if (!frame || typeof frame !== 'object') return false
+  const f = frame as Record<string, unknown>
+  const topType = String(f.type ?? f.kind ?? '').toLowerCase()
+  if (ASSISTANT_STREAM_LIFECYCLE_TYPES.has(topType)) return false
+  if (topType === 'chunk') {
+    if (!f.chunk || typeof f.chunk !== 'object') return false
+    const c = f.chunk as Record<string, unknown>
+    const chunkType = String(c.type ?? c.kind ?? '').toLowerCase()
+    if (ASSISTANT_STREAM_NON_CONTENT_CHUNK_TYPES.has(chunkType)) return false
+    if (ASSISTANT_STREAM_CONTENT_CHUNK_TYPES.has(chunkType)) return true
+    return Boolean(
+      typeof c.text === 'string' ||
+        typeof c.delta === 'string' ||
+        (c.delta && typeof c.delta === 'object') ||
+        /delta|tool/.test(chunkType),
+    )
+  }
+  return Boolean(
+    typeof f.delta === 'string' ||
+      (f.delta && typeof f.delta === 'object') ||
+      typeof f.text === 'string' ||
+      /delta|tool/.test(topType),
+  )
+}
+
+/**
+ * Extracts incremental assistant text delta from a DSH `assistant-stream` frame (strictly ignoring
+ * lifecycle frames and reasoning/thinking/thought chunks). Supports both real DSH 0.4.0 wrapped
+ * `SessionAssistantStreamFrame` (`{ type: 'chunk', chunk: { type: 'text-delta', text } }`) and
+ * direct legacy delta frames (P1-1).
  */
 export function extractAssistantStreamTextDelta(frame: unknown): string {
   if (!frame || typeof frame !== 'object') return ''
   const f = frame as Record<string, unknown>
-  const frameTag = `${String(f.type ?? '')} ${String(f.kind ?? '')}`.toLowerCase()
+  const topType = String(f.type ?? f.kind ?? '').toLowerCase()
+  if (ASSISTANT_STREAM_LIFECYCLE_TYPES.has(topType)) return ''
+
+  // Unwrap real DSH 0.4.0 `SessionAssistantStreamFrame` (`{ type: 'chunk', chunk: { ... } }`)
+  const target =
+    topType === 'chunk' && f.chunk && typeof f.chunk === 'object' ? (f.chunk as Record<string, unknown>) : f
+
+  const frameTag = `${String(target.type ?? '')} ${String(target.kind ?? '')}`.toLowerCase()
   if (/reason|think|thought/.test(frameTag)) return ''
-  if (f.kind === 'text-delta' || f.type === 'text-delta' || f.type === 'content-delta') {
-    if (typeof f.delta === 'string') return f.delta
-    if (typeof f.text === 'string') return f.text
+  if (target.kind === 'text-delta' || target.type === 'text-delta' || target.type === 'content-delta') {
+    if (typeof target.text === 'string') return target.text
+    if (typeof target.delta === 'string') return target.delta
   }
-  const delta = f.delta as Record<string, unknown> | undefined
+  const delta = target.delta as Record<string, unknown> | undefined
   if (delta && typeof delta === 'object') {
     const deltaTag = `${String(delta.type ?? '')} ${String(delta.kind ?? '')}`.toLowerCase()
     if (/reason|think|thought/.test(deltaTag)) return ''
@@ -294,11 +385,142 @@ export function extractAssistantStreamTextDelta(frame: unknown): string {
   return ''
 }
 
+/**
+ * Accurately detects tool execution errors across real DSH 0.4.0 `tool/result` wire shapes:
+ *   1. `data.message.isError === true` or structured `data.error` (`@deepseek-ai/dsh-session`)
+ *   2. Non-zero exit / signal / timeout / stopped / sandbox-denial or runner-failure markers
+ *      rendered by `@deepseek-ai/dsh-tool-bash`, `@deepseek-ai/dsh-tool-jobs`, & `@deepseek-ai/dsh-sandbox`
+ *   3. Legacy top-level `data.isError === true`, `data.ok === false`, or `data.exitCode !== 0` (P1-2, R4-P1-4, R5-P1-2)
+ */
+export function isToolResultError(evObj: Record<string, unknown>): boolean {
+  const data = (evObj.data ?? evObj) as Record<string, unknown> | undefined
+  if (!data || typeof data !== 'object') return false
+  if (data.isError === true || data.ok === false || (typeof data.exitCode === 'number' && data.exitCode !== 0)) {
+    return true
+  }
+  if (data.error && (typeof data.error === 'object' || (typeof data.error === 'string' && data.error.trim().length > 0))) {
+    return true
+  }
+  const msg = data.message as Record<string, unknown> | undefined
+  if (msg && typeof msg === 'object' && msg.isError === true) {
+    return true
+  }
+  const renderedText = extractAssistantMessageText(evObj)
+  if (renderedText && (BASH_TOOL_FAILURE_MARKER_RE.test(renderedText) || JOB_TOOL_FAILURE_MARKER_RE.test(renderedText))) {
+    return true
+  }
+  return false
+}
+
+export interface StateStreamGuard {
+  onFollowSeq: (seq: number) => void
+  onTurnStart: () => void
+  onFollowTurnActivity: (seq?: number) => void
+  onTurnSettled: (settledBeforeStateIdle: boolean) => void
+  onIdleStateBetweenTurns: (st: { running?: boolean; cursor?: number }) => void
+  onStateUpdate: (st: { running?: boolean; cursor?: number }) => 'ignore' | 'running' | 'idle'
+  resetOnReconnect: () => void
+  sawRunningForActiveTurn: () => boolean
+}
+
+/**
+ * Cross-stream synchronization guard preventing delayed `state-1` (`running: true -> false`)
+ * frames from an earlier turn that settled via `follow-1` `turn/end` from leaking into Turn N+1
+ * under `turnThinkMs = 0` in `--mode=long-horizon`, while allowing cursor-proven fresh
+ * `{ running: true, cursor > turnMinCursor }` transitions without cascading drops (P1-4, R4-P1-3, R5-P2-1).
+ */
+export function createStateStreamGuard(): StateStreamGuard {
+  let lastFollowSeq = -1
+  let turnMinCursor = -1
+  let turnSawFollowActivity = false
+  let turnSawRunning = false
+  let pendingStaleIdleCycles = 0
+
+  return {
+    onFollowSeq(seq: number) {
+      if (Number.isFinite(seq) && seq > lastFollowSeq) {
+        lastFollowSeq = seq
+      }
+    },
+    onTurnStart() {
+      turnMinCursor = lastFollowSeq
+      turnSawFollowActivity = false
+      turnSawRunning = false
+    },
+    onFollowTurnActivity(seq?: number) {
+      if (typeof seq === 'number' && Number.isFinite(seq) && seq > lastFollowSeq) {
+        lastFollowSeq = seq
+      }
+      turnSawFollowActivity = true
+      pendingStaleIdleCycles = 0
+    },
+    onTurnSettled(settledBeforeStateIdle: boolean) {
+      if (settledBeforeStateIdle) {
+        pendingStaleIdleCycles++
+      }
+      turnSawRunning = false
+      turnSawFollowActivity = false
+    },
+    onIdleStateBetweenTurns(st: { running?: boolean; cursor?: number }) {
+      if (st.running === false && pendingStaleIdleCycles > 0) {
+        pendingStaleIdleCycles = Math.max(0, pendingStaleIdleCycles - 1)
+      }
+    },
+    onStateUpdate(st: { running?: boolean; cursor?: number }): 'ignore' | 'running' | 'idle' {
+      const hasCursor = typeof st.cursor === 'number' && Number.isFinite(st.cursor)
+      if (hasCursor && turnMinCursor >= 0 && (st.cursor as number) <= turnMinCursor) {
+        if (st.running === false && pendingStaleIdleCycles > 0) {
+          pendingStaleIdleCycles--
+        }
+        return 'ignore'
+      }
+      // Cursor strictly advanced past prior turn's last follow seq -> provably belongs to active turn
+      if (hasCursor && turnMinCursor >= 0 && (st.cursor as number) > turnMinCursor) {
+        pendingStaleIdleCycles = 0
+        if (st.running === true) {
+          turnSawRunning = true
+          return 'running'
+        }
+        if (turnSawRunning && st.running === false) {
+          return 'idle'
+        }
+        return 'ignore'
+      }
+      // Cursorless fallback (older/mock state streams or pre-snapshot)
+      if (pendingStaleIdleCycles > 0 && !turnSawFollowActivity) {
+        if (st.running === false) {
+          pendingStaleIdleCycles = Math.max(0, pendingStaleIdleCycles - 1)
+        }
+        return 'ignore'
+      }
+      if (st.running === true) {
+        turnSawRunning = true
+        return 'running'
+      }
+      if (turnSawRunning && st.running === false) {
+        return 'idle'
+      }
+      return 'ignore'
+    },
+    resetOnReconnect() {
+      lastFollowSeq = -1
+      turnMinCursor = -1
+      turnSawFollowActivity = false
+      turnSawRunning = false
+      pendingStaleIdleCycles = 0
+    },
+    sawRunningForActiveTurn() {
+      return turnSawRunning
+    },
+  }
+}
+
 export type BenchRunMode = 'fixed' | 'drain-pool' | 'soak' | 'long-horizon'
 
 /**
  * Preflight check reconciling `--verify-sse-integrity` (or `--mode=long-horizon` default)
- * with `@dinkerlay/mock-llm`'s advertised `/health.sseIntegrityMarker` capability (P1-4).
+ * with `@dinkerlay/mock-llm`'s advertised `/health.sseIntegrityMarker` capability (P1-4, P2-5).
+ * Treats both `false` and `undefined` (older mock-llm lacking the field) as unsupported.
  */
 export function resolveSseIntegrityPreflight(opts: {
   verifySseIntegrity: boolean
@@ -307,19 +529,20 @@ export function resolveSseIntegrityPreflight(opts: {
   mockProfile?: string
 }): { enabled: boolean; warning?: string } {
   if (!opts.verifySseIntegrity) return { enabled: false }
-  if (opts.mockSseIntegrityMarker === false) {
+  if (opts.mockSseIntegrityMarker !== true) {
     const profileDesc = opts.mockProfile ?? 'unknown'
+    const reported = opts.mockSseIntegrityMarker === false ? 'false' : 'missing/undefined'
     if (opts.explicitVerifyIntegrity) {
       throw new Error(
         `--verify-sse-integrity requires @dinkerlay/mock-llm with sseIntegrityMarker=true ` +
-          `(current /health reports sseIntegrityMarker=false, profile=${profileDesc}). ` +
+          `(current /health reports sseIntegrityMarker=${reported}, profile=${profileDesc}). ` +
           `Start mock-llm with --profile=stress-exec or MOCK_LLM_SSE_INTEGRITY_MARKER=true, or pass --no-verify-sse-integrity.`,
       )
     }
     return {
       enabled: false,
       warning:
-        `[warn] Disabling automatic SSE integrity verification: remote mock-llm reports sseIntegrityMarker=false ` +
+        `[warn] Disabling automatic SSE integrity verification: remote mock-llm reports sseIntegrityMarker=${reported} ` +
         `(profile=${profileDesc}). Start mock-llm with --profile=stress-exec or MOCK_LLM_SSE_INTEGRITY_MARKER=true to enable [SSE_OK] anchor verification.`,
     }
   }

@@ -23,74 +23,128 @@ export async function writeFetchResponse(
   response: Response,
   headOnly: boolean,
   signal: AbortSignal,
-): Promise<void> {
+): Promise<boolean> {
+  const isStopped = () => signal.aborted || res.writableEnded || res.destroyed || res.closed
+  if (isStopped()) {
+    await response.body?.cancel().catch(() => undefined)
+    return false
+  }
   const headers: Record<string, string | string[]> = {}
+  const getSetCookie = (response.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie
+  const setCookies = typeof getSetCookie === 'function' ? getSetCookie.call(response.headers) : []
   response.headers.forEach((value, key) => {
+    if (key.toLowerCase() === 'set-cookie' && setCookies.length > 0) return
     const prev = headers[key]
     if (prev === undefined) headers[key] = value
     else if (Array.isArray(prev)) prev.push(value)
     else headers[key] = [prev, value]
   })
-  res.writeHead(response.status, response.statusText, headers)
+  if (setCookies.length > 0) {
+    headers['set-cookie'] = setCookies
+  }
+  try {
+    if (!res.headersSent) {
+      res.writeHead(response.status, response.statusText, headers)
+      if (res.socket && typeof res.flushHeaders === 'function') {
+        res.flushHeaders()
+      }
+    }
+  } catch (err) {
+    await response.body?.cancel().catch(() => undefined)
+    if (isStopped()) return false
+    // Propagate unexpected header/status errors so callers return 500 instead of bogus 200 OK (R6-P1-2)
+    throw err
+  }
   if (headOnly || !response.body) {
-    void response.body?.cancel().catch(() => undefined)
-    return
+    await response.body?.cancel().catch(() => undefined)
+    return !isStopped()
+  }
+  if (isStopped()) {
+    await response.body.cancel().catch(() => undefined)
+    return false
   }
   const reader = response.body.getReader()
+  let canceledByStop = false
+  let resErrored = false
   const cancel = () => {
+    canceledByStop = true
     void reader.cancel().catch(() => undefined)
   }
-  if (signal.aborted) cancel()
-  else signal.addEventListener('abort', cancel, { once: true })
+  const onResError = () => {
+    resErrored = true
+    cancel()
+  }
+  if (isStopped()) cancel()
+  else {
+    signal.addEventListener('abort', cancel, { once: true })
+    res.once('close', cancel)
+    res.once('error', onResError)
+  }
   let streamDone = false
-  const isStopped = () => signal.aborted || res.writableEnded || res.destroyed || res.closed
+  let writeFailed = false
   try {
     while (true) {
-      if (isStopped()) break
+      if (isStopped() || canceledByStop) break
       const chunk = await reader.read()
       if (chunk.done) {
-        streamDone = true
+        streamDone = !canceledByStop
         break
       }
-      if (isStopped()) break
+      if (isStopped() || canceledByStop) break
       let canContinue: boolean
       try {
         canContinue = res.write(chunk.value)
       } catch {
+        writeFailed = true
         break
       }
       if (!canContinue) {
-        const alive = await new Promise<boolean>((resolve) => {
+        const waitOutcome = await new Promise<'drain' | 'abort' | 'error'>((resolve) => {
           let settled = false
-          const finish = (ok: boolean) => {
+          const finish = (outcome: 'drain' | 'abort' | 'error') => {
             if (settled) return
             settled = true
             res.off('drain', onDrain)
             res.off('close', onAbort)
-            res.off('error', onAbort)
+            res.off('error', onError)
             res.off('finish', onAbort)
             signal.removeEventListener('abort', onAbort)
-            resolve(ok)
+            resolve(outcome)
           }
-          const onDrain = () => finish(!isStopped())
-          const onAbort = () => finish(false)
+          const onDrain = () => finish(isStopped() ? 'abort' : 'drain')
+          const onAbort = () => finish('abort')
+          const onError = () => finish('error')
           res.once('drain', onDrain)
           res.once('close', onAbort)
-          res.once('error', onAbort)
+          res.once('error', onError)
           res.once('finish', onAbort)
           signal.addEventListener('abort', onAbort, { once: true })
-          if (isStopped()) finish(false)
+          if (isStopped() || canceledByStop) finish('abort')
         })
-        if (!alive) break
+        if (waitOutcome === 'error') {
+          writeFailed = true
+          break
+        }
+        if (waitOutcome !== 'drain') break
       }
     }
   } finally {
     signal.removeEventListener('abort', cancel)
+    res.off('close', cancel)
+    res.off('error', onResError)
     if (!streamDone) {
       await reader.cancel().catch(() => undefined)
     }
     reader.releaseLock()
   }
+  if (writeFailed || resErrored) {
+    // Destroy truncated stream rather than letting serveResource emit a clean chunked EOF (R6-P1-2, R7-P1-2)
+    if (!res.destroyed && !res.writableEnded && typeof res.destroy === 'function') {
+      res.destroy()
+    }
+    return false
+  }
+  return streamDone && !canceledByStop && !isStopped()
 }
 
 export interface ScopedWebServerOptions {
@@ -235,72 +289,83 @@ export class ScopedWebServer extends Service {
   }
 
   async dispatchHttp(req: IncomingMessage, res: ServerResponse, forcedPeer?: PeerScope): Promise<void> {
+    if (res.writableEnded || res.destroyed || res.closed) return
     const abort = new AbortController()
-    res.once('close', () => abort.abort())
+    const onClose = () => abort.abort()
+    res.once('close', onClose)
 
-    let target: URL
     try {
-      target = new URL(req.url ?? '/', 'http://localhost')
-    } catch {
-      res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
-      res.end('bad request')
-      return
+      let target: URL
+      try {
+        target = new URL(req.url ?? '/', 'http://localhost')
+      } catch {
+        if (!res.writableEnded && !res.destroyed && !res.closed) {
+          res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
+          res.end('bad request')
+        }
+        return
+      }
+
+      await this.ctx.waterfall(this as never, 'webserver/request', req, res, async () => {
+        if (res.writableEnded || res.destroyed || res.closed || abort.signal.aborted) return
+        const responder = this.responderFor(target.pathname)
+        if (!responder) {
+          res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+          res.end('not found')
+          return
+        }
+
+        const authReq: WebAuthRequest = {
+          headers: req.headers,
+          method: req.method,
+          url: target,
+          transport: 'http',
+          signal: abort.signal,
+          socket: req.socket,
+        }
+        const admission = this.authorize(authReq, responder.auth, forcedPeer)
+        if (admission.kind === 'deny') {
+          res.writeHead(admission.status, {
+            'cache-control': 'no-store',
+            'content-type': 'text/plain; charset=utf-8',
+          })
+          res.end(admission.status === 401 ? 'unauthorized' : admission.status === 403 ? 'forbidden' : 'service unavailable')
+          return
+        }
+
+        if ('resource' in responder && responder.resource) {
+          await this.serveResource(req, res, target, responder.resource, abort.signal, admission.peer)
+          return
+        }
+        if ('handler' in responder && responder.handler) {
+          await responder.handler(req, res, admission.peer)
+        }
+      })
+    } finally {
+      res.off('close', onClose)
     }
-
-    await this.ctx.waterfall(this as never, 'webserver/request', req, res, async () => {
-      if (res.writableEnded || abort.signal.aborted) return
-      const responder = this.responderFor(target.pathname)
-      if (!responder) {
-        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
-        res.end('not found')
-        return
-      }
-
-      const authReq: WebAuthRequest = {
-        headers: req.headers,
-        method: req.method,
-        url: target,
-        transport: 'http',
-        signal: abort.signal,
-        socket: req.socket,
-      }
-      const admission = this.authorize(authReq, responder.auth, forcedPeer)
-      if (admission.kind === 'deny') {
-        res.writeHead(admission.status, {
-          'cache-control': 'no-store',
-          'content-type': 'text/plain; charset=utf-8',
-        })
-        res.end(admission.status === 401 ? 'unauthorized' : admission.status === 403 ? 'forbidden' : 'service unavailable')
-        return
-      }
-
-      if ('resource' in responder && responder.resource) {
-        await this.serveResource(req, res, target, responder.resource, abort.signal, admission.peer)
-        return
-      }
-      if ('handler' in responder && responder.handler) {
-        await responder.handler(req, res, admission.peer)
-      }
-    })
   }
 
   async dispatchUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, forcedPeer?: PeerScope): Promise<void> {
+    if (socket.destroyed || socket.writableEnded) return
     const onError = () => {
       socket.destroy()
     }
-    socket.on('error', onError)
-    socket.once('close', () => {
+    const cleanupSocket = () => {
       socket.off('error', onError)
       if (this.upgradedSockets.delete(socket)) {
         this.opts.onSocketClosed?.(socket)
       }
-    })
+    }
+    socket.on('error', onError)
+    socket.once('close', cleanupSocket)
 
     let target: URL
     try {
       target = new URL(req.url ?? '/', 'http://localhost')
     } catch {
       socket.destroy()
+      cleanupSocket()
       return
     }
 
@@ -310,6 +375,10 @@ export class ScopedWebServer extends Service {
       return
     }
 
+    if (socket.destroyed || socket.writableEnded) {
+      cleanupSocket()
+      return
+    }
     this.upgradedSockets.add(socket)
     this.opts.onSocketOpened?.(socket)
 
@@ -328,7 +397,10 @@ export class ScopedWebServer extends Service {
       route.auth,
       forcedPeer,
     )
-    if (abort.signal.aborted || socket.destroyed) return
+    if (abort.signal.aborted || socket.destroyed) {
+      cleanupSocket()
+      return
+    }
     if (admission.kind === 'deny') {
       const reason = { 401: 'Unauthorized', 403: 'Forbidden', 503: 'Service Unavailable' }[admission.status]
       const body = reason.toLowerCase()
@@ -421,7 +493,7 @@ export class ScopedWebServer extends Service {
       for (const item of typeof value === 'string' ? [value] : value ?? []) headers.append(name, item)
     }
     const response = await resource(new Request(target, { method: req.method, headers, signal }), peer)
-    await writeFetchResponse(res, response, req.method === 'HEAD', signal)
-    if (!signal.aborted && !res.writableEnded && !res.destroyed && !res.closed) res.end()
+    const completedCleanly = await writeFetchResponse(res, response, req.method === 'HEAD', signal)
+    if (completedCleanly && !signal.aborted && !res.writableEnded && !res.destroyed && !res.closed) res.end()
   }
 }

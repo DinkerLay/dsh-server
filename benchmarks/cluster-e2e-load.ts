@@ -35,9 +35,12 @@ import {
 } from './adaptive-timeout.js'
 import {
   computeTurnBucketDegradation,
+  createStateStreamGuard,
   createTailWindowBuffer,
   extractAssistantMessageText,
   extractAssistantStreamTextDelta,
+  isAssistantStreamContentFrame,
+  isToolResultError,
   resolveEffectiveMax503Retries,
   resolveSseIntegrityPreflight,
   shouldRecordSteadyStateConcurrencySample,
@@ -617,6 +620,7 @@ async function runRealisticMultiTurnSession(opts: {
       touchActivity: () => void
     }
     let activeTurn: ActiveTurnState | null = null
+    const stateGuard = createStateStreamGuard()
 
     const evaluateTurnState = (
       t: ActiveTurnState,
@@ -647,9 +651,16 @@ async function runRealisticMultiTurnSession(opts: {
       return { ready: false, passed: false, integrityOk: false }
     }
 
-    const settleActiveTurn = (outcome: { passed: boolean; error?: string; integrityOk: boolean }) => {
+    let graceArmedByStateIdle = false
+
+    const settleActiveTurn = (
+      outcome: { passed: boolean; error?: string; integrityOk: boolean },
+      settledBeforeStateIdle = false,
+    ) => {
       if (!activeTurn || activeTurn.settled) return
       activeTurn.settled = true
+      graceArmedByStateIdle = false
+      stateGuard.onTurnSettled(settledBeforeStateIdle)
       if (turnTimer) {
         clearTimeout(turnTimer)
         turnTimer = undefined
@@ -667,6 +678,62 @@ async function runRealisticMultiTurnSession(opts: {
       fn(outcome)
     }
 
+    const armGraceTimer = (turnRef: ActiveTurnState, fromStateIdle: boolean) => {
+      if (fromStateIdle) graceArmedByStateIdle = true
+      if (graceTimer) return
+      graceTimer = setTimeout(() => {
+        graceTimer = undefined
+        const settledBeforeStateIdle = !graceArmedByStateIdle
+        graceArmedByStateIdle = false
+        if (!activeTurn || activeTurn !== turnRef || turnRef.settled) return
+        const finalEv = evaluateTurnState(turnRef)
+        if (finalEv.ready) {
+          settleActiveTurn(
+            {
+              passed: finalEv.passed,
+              integrityOk: finalEv.integrityOk,
+              error: finalEv.error,
+            },
+            settledBeforeStateIdle,
+          )
+          return
+        }
+        // Fallback: if turn cleanly completed with real assistant output and no error
+        if (!turnRef.expectedMarker && !turnRef.turnEndError && turnRef.assistantFrames > 0) {
+          if (opts.verifySseIntegrity) {
+            const check = verifyTurnSseIntegrity(
+              turnRef.lastAssistantMessageText,
+              turnRef.currentStepStreamText,
+              turnRef.turnNumber,
+            )
+            settleActiveTurn(
+              {
+                passed: check.valid,
+                integrityOk: check.valid,
+                error: check.valid ? undefined : check.error,
+              },
+              settledBeforeStateIdle,
+            )
+            return
+          }
+          settleActiveTurn({ passed: true, integrityOk: true }, settledBeforeStateIdle)
+          return
+        }
+        settleActiveTurn(
+          {
+            passed: false,
+            integrityOk: false,
+            error:
+              turnRef.turnEndError ??
+              finalEv.error ??
+              `Turn finished without assistant output (turnEnd=${turnRef.turnEndKind ?? 'none'}, frames=${turnRef.assistantFrames})`,
+          },
+          settledBeforeStateIdle,
+        )
+      }, 2_000)
+      graceTimer.unref()
+    }
+
     const failConnection = (reason: string) => {
       wsFatalError = wsFatalError ?? reason
       if (resolveReady) {
@@ -678,6 +745,7 @@ async function runRealisticMultiTurnSession(opts: {
     }
 
     const connectSessionWebSocket = async (): Promise<number> => {
+      stateGuard.resetOnReconnect()
       if (ws) {
         const prevWs = ws
         ws = null
@@ -753,57 +821,26 @@ async function runRealisticMultiTurnSession(opts: {
         streamFramesObserved++
 
         if (msg.streamId === 'state-1') {
-          const st = msg.value as { running?: boolean } | undefined
-          if (!activeTurn || activeTurn.settled) return
+          const st = msg.value as { running?: boolean; cursor?: number } | undefined
+          if (!activeTurn || activeTurn.settled) {
+            stateGuard.onIdleStateBetweenTurns(st ?? {})
+            return
+          }
+          const transition = stateGuard.onStateUpdate(st ?? {})
+          if (transition === 'ignore') return
           activeTurn.touchActivity()
-          if (st?.running) activeTurn.sawRunning = true
-          if (activeTurn.sawRunning && st && st.running === false) {
+          if (transition === 'running') {
+            activeTurn.sawRunning = true
+            return
+          }
+          if (transition === 'idle') {
             const turnRef = activeTurn
             const evRes = evaluateTurnState(turnRef)
             if (evRes.ready) {
-              settleActiveTurn({ passed: evRes.passed, integrityOk: evRes.integrityOk, error: evRes.error })
-            } else if (!graceTimer) {
+              settleActiveTurn({ passed: evRes.passed, integrityOk: evRes.integrityOk, error: evRes.error }, false)
+            } else {
               // Allow final follow-1 `turn/end` or assistant frame up to 2s if state-1 arrived slightly first
-              graceTimer = setTimeout(() => {
-                graceTimer = undefined
-                if (!activeTurn || activeTurn !== turnRef || turnRef.settled) return
-                const finalEv = evaluateTurnState(turnRef)
-                if (finalEv.ready) {
-                  settleActiveTurn({
-                    passed: finalEv.passed,
-                    integrityOk: finalEv.integrityOk,
-                    error: finalEv.error,
-                  })
-                  return
-                }
-                // Fallback: if state-1 cleanly transitioned running->false with real assistant output and no error
-                if (!turnRef.expectedMarker && !turnRef.turnEndError && turnRef.assistantFrames > 0) {
-                  if (opts.verifySseIntegrity) {
-                    const check = verifyTurnSseIntegrity(
-                      turnRef.lastAssistantMessageText,
-                      turnRef.currentStepStreamText,
-                      turnRef.turnNumber,
-                    )
-                    settleActiveTurn({
-                      passed: check.valid,
-                      integrityOk: check.valid,
-                      error: check.valid ? undefined : check.error,
-                    })
-                    return
-                  }
-                  settleActiveTurn({ passed: true, integrityOk: true })
-                  return
-                }
-                settleActiveTurn({
-                  passed: false,
-                  integrityOk: false,
-                  error:
-                    turnRef.turnEndError ??
-                    finalEv.error ??
-                    `Turn finished without assistant output (turnEnd=${turnRef.turnEndKind ?? 'none'}, frames=${turnRef.assistantFrames})`,
-                })
-              }, 2_000)
-              graceTimer.unref()
+              armGraceTimer(turnRef, true)
             }
           }
           return
@@ -812,15 +849,27 @@ async function runRealisticMultiTurnSession(opts: {
         const val = msg.value as Record<string, unknown> | undefined
         if (!val) return
 
-        if (val.type === 'snapshot' && !localSnapshotSeen) {
-          localSnapshotSeen = true
-          localSnapshotMs = performance.now() - tWs
-          if (resolveReady) {
-            const fn = resolveReady
-            resolveReady = null
-            fn(undefined)
+        if (val.type === 'snapshot') {
+          if (typeof val.cursor === 'number') stateGuard.onFollowSeq(val.cursor)
+          if (!localSnapshotSeen) {
+            localSnapshotSeen = true
+            localSnapshotMs = performance.now() - tWs
+            if (resolveReady) {
+              const fn = resolveReady
+              resolveReady = null
+              fn(undefined)
+            }
           }
           return
+        }
+
+        // Advance durable log sequence cursor even for inter-turn events (e.g. `permission/preset`,
+        // `session/title`, late `turn/end`, or background job notices) so next turnMinCursor stays exact (R5-P2-1)
+        if (val.type !== 'assistant-stream') {
+          const preEvObj = (val.event ?? val) as Record<string, unknown>
+          if (typeof preEvObj.seq === 'number') {
+            stateGuard.onFollowSeq(preEvObj.seq)
+          }
         }
 
         if (!activeTurn || activeTurn.settled) return
@@ -834,27 +883,43 @@ async function runRealisticMultiTurnSession(opts: {
         activeTurn.touchActivity()
 
         if (val.type === 'assistant-stream') {
-          if (activeTurn.promptSentAt > 0) {
-            const deltaMs = now - activeTurn.promptSentAt
-            if (ttftMs === null) ttftMs = deltaMs
-            if (activeTurn.turnTtftMs === null) activeTurn.turnTtftMs = deltaMs
+          stateGuard.onFollowTurnActivity()
+          const frameObj = val.frame && typeof val.frame === 'object' ? (val.frame as Record<string, unknown>) : undefined
+          if (frameObj && String(frameObj.type ?? '').toLowerCase() === 'start') {
+            // Reset partial streamed text on retry attempts so Attempt 1 cannot contaminate Attempt 2 integrity (R4-P2-1)
+            activeTurn.currentStepStreamText = ''
           }
-          activeTurn.assistantFrames++
-          const deltaText = extractAssistantStreamTextDelta(val.frame)
-          if (deltaText) {
-            activeTurn.currentStepStreamText += deltaText
+          const isContentFrame = isAssistantStreamContentFrame(val.frame)
+          if (isContentFrame) {
+            if (activeTurn.promptSentAt > 0) {
+              const deltaMs = now - activeTurn.promptSentAt
+              if (ttftMs === null) ttftMs = deltaMs
+              if (activeTurn.turnTtftMs === null) activeTurn.turnTtftMs = deltaMs
+            }
+            activeTurn.assistantFrames++
+            const deltaText = extractAssistantStreamTextDelta(val.frame)
+            if (deltaText) {
+              activeTurn.currentStepStreamText += deltaText
+            }
           }
           if (activeTurn.expectedMarker && val.frame) {
             activeTurn.observedTail.append('\n' + JSON.stringify(val.frame))
           }
           if (graceTimer) {
             const evRes = evaluateTurnState(activeTurn)
-            if (evRes.ready) settleActiveTurn({ passed: evRes.passed, integrityOk: evRes.integrityOk, error: evRes.error })
+            if (evRes.ready) {
+              settleActiveTurn(
+                { passed: evRes.passed, integrityOk: evRes.integrityOk, error: evRes.error },
+                !graceArmedByStateIdle,
+              )
+            }
           }
           return
         }
 
         const evObj = (val.event ?? val) as Record<string, unknown>
+        const evSeq = typeof evObj.seq === 'number' ? evObj.seq : undefined
+        stateGuard.onFollowTurnActivity(evSeq)
         const evType = String(evObj.type ?? '')
         if (evType === 'assistant/message') {
           activeTurn.assistantFrames++
@@ -869,7 +934,12 @@ async function runRealisticMultiTurnSession(opts: {
           }
           if (graceTimer) {
             const evRes = evaluateTurnState(activeTurn)
-            if (evRes.ready) settleActiveTurn({ passed: evRes.passed, integrityOk: evRes.integrityOk, error: evRes.error })
+            if (evRes.ready) {
+              settleActiveTurn(
+                { passed: evRes.passed, integrityOk: evRes.integrityOk, error: evRes.error },
+                !graceArmedByStateIdle,
+              )
+            }
           }
         } else if (evType === 'tool/call' || (evType.includes('tool') && evType.includes('start'))) {
           toolCallsObserved++
@@ -878,16 +948,14 @@ async function runRealisticMultiTurnSession(opts: {
           activeTurn.currentStepStreamText = ''
           activeTurn.lastAssistantMessageText = ''
         } else if (evType === 'tool/result' || (evType.includes('tool') && evType.includes('result'))) {
-          activeTurn.currentStepStreamText = ''
-          activeTurn.lastAssistantMessageText = ''
-          const data = (evObj.data ?? evObj) as Record<string, unknown> | undefined
-          const isToolErr =
-            data?.isError === true ||
-            data?.ok === false ||
-            (typeof data?.exitCode === 'number' && data.exitCode !== 0)
-          if (isToolErr) {
-            toolErrorsObserved++
-            activeTurn.turnToolErrors++
+          const surfaceOp = evObj.surfaceOp as { op?: string } | undefined
+          if (surfaceOp?.op !== 'replace') {
+            activeTurn.currentStepStreamText = ''
+            activeTurn.lastAssistantMessageText = ''
+            if (isToolResultError(evObj)) {
+              toolErrorsObserved++
+              activeTurn.turnToolErrors++
+            }
           }
         } else if (evType === 'turn/end') {
           const data = evObj.data as { reason?: { kind?: string; error?: { code?: string; message?: string } } } | undefined
@@ -900,8 +968,16 @@ async function runRealisticMultiTurnSession(opts: {
             activeTurn.turnEndError = `turn/end:${kind}`
           }
           const evRes = evaluateTurnState(activeTurn)
-          if (evRes.ready && (!evRes.passed || graceTimer || !activeTurn.sawRunning)) {
-            settleActiveTurn({ passed: evRes.passed, integrityOk: evRes.integrityOk, error: evRes.error })
+          if (evRes.ready && (!evRes.passed || graceArmedByStateIdle || !activeTurn.sawRunning)) {
+            const settledBeforeStateIdle = !graceArmedByStateIdle
+            settleActiveTurn(
+              { passed: evRes.passed, integrityOk: evRes.integrityOk, error: evRes.error },
+              settledBeforeStateIdle,
+            )
+          } else {
+            // Even when state-1 coalesced `running: true -> false`, arm 2s grace timer on turn/end so
+            // integrity mismatches or missing output settle promptly with the real diagnostic (R4-P1-3)
+            armGraceTimer(activeTurn, false)
           }
         }
 
@@ -909,7 +985,12 @@ async function runRealisticMultiTurnSession(opts: {
           activeTurn.observedTail.append('\n' + JSON.stringify(evObj))
           if (graceTimer) {
             const evRes = evaluateTurnState(activeTurn)
-            if (evRes.ready) settleActiveTurn({ passed: evRes.passed, integrityOk: evRes.integrityOk, error: evRes.error })
+            if (evRes.ready) {
+              settleActiveTurn(
+                { passed: evRes.passed, integrityOk: evRes.integrityOk, error: evRes.error },
+                !graceArmedByStateIdle,
+              )
+            }
           }
         }
       })
@@ -1018,6 +1099,7 @@ async function runRealisticMultiTurnSession(opts: {
         }
         capturedTurnState = turnState
         activeTurn = turnState
+        stateGuard.onTurnStart()
 
         const armTurnTimer = () => {
           if (turnState.settled) return
@@ -1106,7 +1188,7 @@ async function runRealisticMultiTurnSession(opts: {
         streamFrames: capturedTurnState.turnStreamFrames,
         toolCalls: capturedTurnState.turnToolCalls,
         toolErrors: capturedTurnState.turnToolErrors,
-        sseIntegrityOk: turnOutcome.integrityOk,
+        ...(opts.verifySseIntegrity ? { sseIntegrityOk: turnOutcome.integrityOk } : {}),
         workerRssMb: opts.getCurrentWorkerRssMb?.(),
       })
 
@@ -1768,11 +1850,13 @@ async function main() {
     const byName = new Map(allUsersResp.users.map((u) => [u.username, u]))
     const testUsers: Array<{ id: string; username: string; password: string; ephemeral: boolean }> = []
 
+    const isLongHorizonRun = args.mode === 'long-horizon' || args.mockChainTurns >= 20
     const requiredActiveSessions = Math.max(3, effectiveMaxSessionsPerUser + 1)
     const requiredTotalAgents = Math.max(6, effectiveMaxSessionsPerUser * 2 + 2)
     const requiredDailyRequests = 100_000
-    const requiredDailyTokens = 500_000_000
-    const isLongHorizonRun = args.mode === 'long-horizon' || args.mockChainTurns >= 20
+    const requiredDailyTokens = isLongHorizonRun
+      ? Math.max(5_000_000_000, effectiveMaxSessionsPerUser * args.mockChainTurns * 5_000_000)
+      : 500_000_000
     const requiredWorkspaceQuotaMb = isLongHorizonRun ? 4_096 : undefined
 
     const toCreateIndices: number[] = []
@@ -2668,10 +2752,10 @@ async function main() {
     }
   }
   const turnBuckets = computeTurnBucketDegradation(allTurnSamples)
-  const sseIntegrityPassPct =
+  const sseIntegrityPassPct: number | null =
     totalSseIntegrityChecked > 0
       ? Math.round((totalSseIntegrityPassed / totalSseIntegrityChecked) * 10_000) / 100
-      : 100
+      : null
 
   const passed = allResults.filter((r) => r.passed)
   const firstAttemptPassed = allResults.filter((r) => r.passed && r.gateway503Retries === 0)
@@ -2935,15 +3019,17 @@ async function main() {
     )
   }
   if (turnBuckets.length > 0 && (args.mode === 'long-horizon' || args.mockChainTurns > 1)) {
+    const sseIntegritySummaryLabel = sseIntegrityPassPct !== null ? `${sseIntegrityPassPct}%` : 'N/A'
     console.log(
-      `\nLong-Horizon Transport (${args.stressMode}): sseIntegrity=${totalSseIntegrityPassed}/${totalSseIntegrityChecked} (${sseIntegrityPassPct}%) | maxInterFrameGap=${globalMaxInterFrameGapMs}ms | toolErrors=${totalToolErrorsObserved} | wsReconnects=${totalWsReconnectsCompleted} (maxSnap=${maxWsReconnectSnapshotMs}ms) | compactions=${deltaCompactionsBypassed} | rollbacks=${deltaStepRollbacks} | gcSteps=${deltaRollingGcSteps} | mockBP=${deltaBackpressureEvents} (${deltaBackpressureWaitMs}ms)`,
+      `\nLong-Horizon Transport (${args.stressMode}): sseIntegrity=${totalSseIntegrityPassed}/${totalSseIntegrityChecked} (${sseIntegritySummaryLabel}) | maxInterFrameGap=${globalMaxInterFrameGapMs}ms | toolErrors=${totalToolErrorsObserved} | wsReconnects=${totalWsReconnectsCompleted} (maxSnap=${maxWsReconnectSnapshotMs}ms) | compactions=${deltaCompactionsBypassed} | rollbacks=${deltaStepRollbacks} | gcSteps=${deltaRollingGcSteps} | mockBP=${deltaBackpressureEvents} (${deltaBackpressureWaitMs}ms)`,
     )
     console.log('\n| Turn Bucket | Turns | TTFT p50/p95 (ms) | Turn p50/p95 (ms) | Max Gap (ms) | Tool Err % | SSE OK % | Worker RSS (MB) |')
     console.log('|---|---:|---:|---:|---:|---:|---:|---:|')
     for (const b of turnBuckets) {
       const rssCol = b.peakWorkerRssMb !== undefined ? `${b.avgWorkerRssMb}/${b.peakWorkerRssMb}` : '-'
+      const sseCol = b.sseIntegrityPassPct !== null ? `${b.sseIntegrityPassPct}%` : '-'
       console.log(
-        `| ${b.bucket} | ${b.turns} | ${b.ttftP50Ms}/${b.ttftP95Ms} | ${b.turnP50Ms}/${b.turnP95Ms} | ${b.maxGapMs} | ${b.toolErrorRatePct}% | ${b.sseIntegrityPassPct}% | ${rssCol} |`,
+        `| ${b.bucket} | ${b.turns} | ${b.ttftP50Ms}/${b.ttftP95Ms} | ${b.turnP50Ms}/${b.turnP95Ms} | ${b.maxGapMs} | ${b.toolErrorRatePct}% | ${sseCol} | ${rssCol} |`,
       )
     }
   }

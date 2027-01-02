@@ -353,12 +353,16 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
                 'x-dsh-reject-code': err.code,
               },
             )
+          } else if (!res.writableEnded && !res.destroyed) {
+            res.destroy(err)
           }
           return
         }
         logWarn('worker', `Unhandled HTTP error on ${req.method ?? 'GET'} ${req.url ?? '/'}`, err)
         if (!res.headersSent) {
           sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) })
+        } else if (!res.writableEnded && !res.destroyed) {
+          res.destroy(err instanceof Error ? err : undefined)
         }
       }
     })()
@@ -499,10 +503,12 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
   }
 
   // Exceeds Gateway upstreamAgent idle eviction (25s) to eliminate 5s Node default Keep-Alive FIN-in-flight races (P1-1).
-  // Explicitly disable Node's default 300s requestTimeout so long-horizon 100-200 turn SSE/WS streams never drop mid-stream.
+  // `server.timeout = 0` keeps long-horizon 100-200 turn SSE/WS responses open indefinitely while
+  // bounded `server.headersTimeout = server.requestTimeout = 60_000` enforces 60s Slowloris protection on Node 22.
+  server.timeout = 0
   server.keepAliveTimeout = 65_000
-  server.headersTimeout = 66_000
-  server.requestTimeout = 0
+  server.headersTimeout = 60_000
+  server.requestTimeout = 60_000
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)

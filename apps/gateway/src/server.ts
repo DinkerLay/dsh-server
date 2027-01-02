@@ -392,9 +392,18 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
       let socketConnected = false
       let overflowed = false
       let responseStarted = false
+      if (res.destroyed || res.closed || res.writableEnded) {
+        resolve({ ok: false })
+        return
+      }
+
+      let activeProxyRes: http.IncomingMessage | null = null
+      let activeStatus: number | undefined
+      let onClientClose: (() => void) | undefined
       const finish = (result: ProxyAttemptResult) => {
         if (settled) return
         settled = true
+        if (onClientClose) res.off('close', onClientClose)
         resolve(result)
       }
 
@@ -410,7 +419,15 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
         },
         (proxyRes) => {
           responseStarted = true
+          activeProxyRes = proxyRes
           const status = proxyRes.statusCode ?? 502
+          activeStatus = status
+          if (res.destroyed || res.closed || res.writableEnded) {
+            proxyRes.destroy()
+            proxyReq.destroy()
+            finish({ ok: false, statusCode: status })
+            return
+          }
           const rejectBeforeExec =
             status === 503 && String(proxyRes.headers['x-dsh-reject-before-exec'] ?? '') === '1'
           const rejectCodeRaw = proxyRes.headers['x-dsh-reject-code']
@@ -436,21 +453,48 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
             })
             return
           }
+          const contentType = String(proxyRes.headers['content-type'] ?? '').toLowerCase()
+          const isSse = contentType.includes('text/event-stream')
+          if (isSse) {
+            // Honor `server.timeout = 0` for long-horizon proxied SSE streams instead of cutting off at 120s (R8-P1-1)
+            proxyReq.setTimeout(0)
+            proxyRes.socket?.setTimeout(0)
+          }
           const outHeaders: http.OutgoingHttpHeaders = { ...proxyRes.headers, ...metaHeaders }
           delete outHeaders.connection
           delete outHeaders['keep-alive']
           delete outHeaders['x-dsh-reject-before-exec']
           delete outHeaders['x-dsh-reject-code']
           res.writeHead(status, proxyRes.statusMessage, outHeaders)
+          if (isSse && res.socket && typeof res.flushHeaders === 'function') {
+            res.flushHeaders()
+          }
           proxyRes.pipe(res)
           proxyRes.once('end', () => finish({ ok: status < 500, statusCode: status }))
           proxyRes.once('error', (err) => {
             logWarn('gateway', `Upstream response stream error (${targetBase}${parsedReq.url.pathname})`, err)
-            if (!res.writableEnded) res.end()
+            // Destroy downstream response instead of res.end() so clients see truncation, never clean EOF (R8-P1-1)
+            if (!res.destroyed && !res.writableEnded) res.destroy()
             finish({ ok: false, statusCode: status })
+          })
+          proxyRes.once('close', () => {
+            if (!settled && !proxyRes.complete) {
+              logWarn('gateway', `Upstream response stream closed prematurely (${targetBase}${parsedReq.url.pathname})`)
+              if (!res.destroyed && !res.writableEnded) res.destroy()
+              finish({ ok: false, statusCode: status })
+            }
           })
         },
       )
+
+      onClientClose = () => {
+        if (settled || res.writableFinished) return
+        // Downstream client disconnected mid-stream: tear down upstream Worker stream & settle promise (R8-P1-1)
+        activeProxyRes?.destroy()
+        proxyReq.destroy()
+        finish({ ok: false, statusCode: activeStatus })
+      }
+      res.once('close', onClientClose)
 
       proxyReq.on('socket', (sock) => {
         if (!sock.connecting) {
@@ -470,6 +514,9 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
           finish({ ok: false, payloadTooLarge: true })
           return
         }
+        if (responseStarted && !res.destroyed && !res.writableEnded) {
+          res.destroy()
+        }
         const code = (err as NodeJS.ErrnoException).code ?? ''
         const preConnectError = !socketConnected && PRE_CONNECT_ERROR_CODES.has(code)
         // RFC 9112 / Keep-Alive FIN-in-flight race: a reused pooled socket closed by upstream idle timeout
@@ -485,7 +532,7 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
         )
         finish({
           ok: false,
-          retryable: isIdempotent || preConnectError,
+          retryable: !responseStarted && (isIdempotent || preConnectError),
           preConnectError,
           staleReusedSocket,
         })
@@ -818,7 +865,7 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
               false,
             )
           }
-          if (!r.ok && !r.payloadTooLarge && !res.headersSent) {
+          if (!r.ok && !r.payloadTooLarge && !res.headersSent && !res.destroyed && !res.closed) {
             sendJson(res, 503, { error: 'Control Plane unavailable' })
           }
           return
@@ -993,7 +1040,7 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
           }
         }
 
-        if (!attempt.ok && !attempt.payloadTooLarge && !res.headersSent) {
+        if (!attempt.ok && !attempt.payloadTooLarge && !res.headersSent && !res.destroyed && !res.closed) {
           if (attempt.rejectBeforeExec) {
             const code = attempt.rejectCode || 'WORKER_MEMORY_PRESSURE'
             sendJson(
@@ -1015,11 +1062,14 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
       } catch (err) {
         if (err instanceof PayloadTooLargeError) {
           if (!res.headersSent) sendJson(res, 413, { error: err.message })
+          else if (!res.writableEnded && !res.destroyed) res.destroy(err)
           return
         }
         logWarn('gateway', 'Unhandled HTTP request error', err)
         if (!res.headersSent) {
           sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) })
+        } else if (!res.writableEnded && !res.destroyed) {
+          res.destroy(err instanceof Error ? err : undefined)
         }
       }
     })()
@@ -1163,10 +1213,12 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
   })
 
   // Keep-Alive timeout strictly exceeds Caddy 2 default upstream keepalive (120s) to prevent edge FIN-in-flight races.
-  // Explicitly disable Node's default 300s requestTimeout so long-horizon 100-200 turn SSE/WS streams never drop mid-stream.
+  // `server.timeout = 0` keeps long-horizon 100-200 turn SSE/WS responses open indefinitely while
+  // bounded `server.headersTimeout = server.requestTimeout = 60_000` enforces 60s Slowloris protection on Node 22.
+  server.timeout = 0
   server.keepAliveTimeout = 130_000
-  server.headersTimeout = 131_000
-  server.requestTimeout = 0
+  server.headersTimeout = 60_000
+  server.requestTimeout = 60_000
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)
