@@ -34,5 +34,5 @@
 - [x] 实现 `INV-H5`（超时取消 + 孤儿 Turn 看门狗）与 `INV-H6`（租户全介质销毁 + `MALLOC_ARENA_MAX=2` + 监听器泄漏修复 + 插件瘦身）
 - [x] 更新开源 `README.md`、`docs/ARCHITECTURE.md` 与新版架构图（`docs/images/*.png`）
 - [x] 全量编译、新增回归单测（12/12 文件 104/104 PASS）与独立 L2/L3 对抗评审（Round-2 PASS：0×P0, 0×P1）
-- [ ] 部署到 GCP 双 8C16G 集群 + 90s 冒烟核验（含 `/ops` 图 2/3/5 沙盒曲线实测）+ 重跑完整 2 小时（500U/250 在线）压测
-- [ ] 恢复干净生产态 + 落盘前后对比报告并关闭 task
+- [x] 部署到 GCP 双 8C16G 集群 + 90s 冒烟核验（`45/45` 100%、`commandExitZero=98.9%`、`/ops` 图 2/3/5 沙盒曲线实测）+ 重跑完整 2 小时（`7,370s`，500U/250 在线）真实计算压测（`14,383/16,564` = `86.8%`、`0` OOM / `0` 重启、`181/181` VM-2 指标点、退场 `PG=12 / NFS=12`）
+- [x] 恢复干净生产态（VM-1 7 容器 / VM-2 3 离线沙盒 / `https://dsh.dongdesign.uk/health` 200）+ 落盘前后对比证据（`history/evidence/soak-2h-before-after.md`）并关闭本 task（下一阶段沙盒内核级 cgroup v2 核隔离、轻重重分与 `mock-llm` 失败感知改造另建新 task 推进）
