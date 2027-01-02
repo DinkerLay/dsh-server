@@ -438,7 +438,7 @@ static int parse_bounded_uint(const unsigned char *p, const unsigned char *end, 
   while (p < end && *p >= '0' && *p <= '9') {
     saw_digit = 1;
     int digit = (int)(*p - '0');
-    if (acc > (max_val - digit) / 10) {
+    if (digit > max_val || acc > (max_val - digit) / 10) {
       acc = max_val;
     } else {
       acc = acc * 10 + digit;

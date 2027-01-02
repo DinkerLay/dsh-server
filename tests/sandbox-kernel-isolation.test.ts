@@ -287,6 +287,26 @@ describe('INV-S1..S5: Kernel cgroup v2 Per-Exec Isolation, Cost Classifier, Prox
     await lightHandle!.cleanup()
     await heavyHandle!.cleanup()
 
+    // R2-P1-1: Periodic sweep with empty external activeExecIds MUST NOT touch or kill in-flight live allocations!
+    const liveDuringSweep = await mgr.allocate('sbx_inflight_r2p11', {
+      cpuQuotaPct: 50,
+      memoryMaxMb: 256,
+      pidsMax: 32,
+    })
+    expect(liveDuringSweep).not.toBeNull()
+    await mgr.sweepStaleExecDirs(new Set())
+    const killExistsWhileLive = await fs
+      .access(path.join(liveDuringSweep!.dir, 'cgroup.kill'))
+      .then(() => true)
+      .catch(() => false)
+    expect(killExistsWhileLive).toBe(false)
+    await liveDuringSweep!.cleanup()
+    const killExistsAfterCleanup = await fs
+      .access(path.join(liveDuringSweep!.dir, 'cgroup.kill'))
+      .then(() => true)
+      .catch(() => false)
+    expect(killExistsAfterCleanup).toBe(true)
+
     // Security: path traversal & invalid execId rejected
     await expect(
       mgr.allocate('../escape', { cpuQuotaPct: 50, memoryMaxMb: 256, pidsMax: 32 }),

@@ -125,6 +125,7 @@ export class CgroupV2ExecManager {
   private readonly daemonMemoryLowMb: number
   private enabled = false
   private availableControllers = new Set<string>()
+  private readonly liveAllocations = new Set<string>()
   private totalDemotions = 0
   private totalOomKills = 0
 
@@ -284,7 +285,7 @@ export class CgroupV2ExecManager {
       for (const ent of entries) {
         if (!ent.isDirectory()) continue
         if (!ent.name.startsWith('sbx_') && !ent.name.startsWith('_probe_')) continue
-        if (activeExecIds && activeExecIds.has(ent.name)) continue
+        if (this.liveAllocations.has(ent.name) || (activeExecIds && activeExecIds.has(ent.name))) continue
         const full = path.join(this.execRootDir, ent.name)
         await writeFileQuiet(path.join(full, 'cgroup.kill'), '1\n')
         try {
@@ -306,21 +307,28 @@ export class CgroupV2ExecManager {
       throw new Error(`Invalid execId for cgroup allocation: ${execId}`)
     }
     const dir = path.join(this.execRootDir, execId)
-    await fs.mkdir(dir, { recursive: true })
+    // R2-P1-1: Register before mkdir so concurrent stale-dir sweeps can never race allocate() or wasOomKilled()
+    this.liveAllocations.add(execId)
+    try {
+      await fs.mkdir(dir, { recursive: true })
 
-    if (this.availableControllers.has('cpu')) {
-      await writeFileQuiet(path.join(dir, 'cpu.max'), `${formatCgroupCpuMax(limits.cpuQuotaPct)}\n`)
-      await writeFileQuiet(path.join(dir, 'cpu.weight'), `${clampCgroupCpuWeight(limits.cpuWeight, 100)}\n`)
-    }
-    if (this.availableControllers.has('memory')) {
-      const memBytes = Math.max(32, Math.floor(limits.memoryMaxMb)) * 1024 * 1024
-      await writeFileQuiet(path.join(dir, 'memory.max'), `${memBytes}\n`)
-      await writeFileQuiet(path.join(dir, 'memory.swap.max'), '0\n')
-      await writeFileQuiet(path.join(dir, 'memory.oom.group'), '1\n')
-    }
-    if (this.availableControllers.has('pids')) {
-      const pids = Math.max(8, Math.floor(limits.pidsMax))
-      await writeFileQuiet(path.join(dir, 'pids.max'), `${pids}\n`)
+      if (this.availableControllers.has('cpu')) {
+        await writeFileQuiet(path.join(dir, 'cpu.max'), `${formatCgroupCpuMax(limits.cpuQuotaPct)}\n`)
+        await writeFileQuiet(path.join(dir, 'cpu.weight'), `${clampCgroupCpuWeight(limits.cpuWeight, 100)}\n`)
+      }
+      if (this.availableControllers.has('memory')) {
+        const memBytes = Math.max(32, Math.floor(limits.memoryMaxMb)) * 1024 * 1024
+        await writeFileQuiet(path.join(dir, 'memory.max'), `${memBytes}\n`)
+        await writeFileQuiet(path.join(dir, 'memory.swap.max'), '0\n')
+        await writeFileQuiet(path.join(dir, 'memory.oom.group'), '1\n')
+      }
+      if (this.availableControllers.has('pids')) {
+        const pids = Math.max(8, Math.floor(limits.pidsMax))
+        await writeFileQuiet(path.join(dir, 'pids.max'), `${pids}\n`)
+      }
+    } catch (err) {
+      this.liveAllocations.delete(execId)
+      throw err
     }
 
     let cleaned = false
@@ -367,19 +375,23 @@ export class CgroupV2ExecManager {
       cleanup: async (): Promise<void> => {
         if (cleaned) return
         cleaned = true
-        await writeFileQuiet(path.join(dir, 'cgroup.kill'), '1\n')
-        for (let attempt = 0; attempt < 6; attempt++) {
-          try {
-            await fs.rmdir(dir)
-            return
-          } catch (err) {
-            const code = (err as NodeJS.ErrnoException | null)?.code
-            if (code === 'ENOENT') return
-            if (attempt < 5) {
-              await writeFileQuiet(path.join(dir, 'cgroup.kill'), '1\n')
-              await new Promise((r) => setTimeout(r, 25 * (attempt + 1)))
+        try {
+          await writeFileQuiet(path.join(dir, 'cgroup.kill'), '1\n')
+          for (let attempt = 0; attempt < 6; attempt++) {
+            try {
+              await fs.rmdir(dir)
+              return
+            } catch (err) {
+              const code = (err as NodeJS.ErrnoException | null)?.code
+              if (code === 'ENOENT') return
+              if (attempt < 5) {
+                await writeFileQuiet(path.join(dir, 'cgroup.kill'), '1\n')
+                await new Promise((r) => setTimeout(r, 25 * (attempt + 1)))
+              }
             }
           }
+        } finally {
+          this.liveAllocations.delete(execId)
         }
       },
     }
