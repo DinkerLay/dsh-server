@@ -246,13 +246,42 @@ export function renderControlPlaneHtml(admin: UserRecord): string {
   .panel{display:none}
   .panel.active{display:block}
 
-  .alert-strip{
-    display:none;margin-bottom:8px;padding:7px 12px;border-radius:8px;
-    font-size:12px;font-weight:600;align-items:center;gap:10px;flex-wrap:wrap;
+  .alert-bar-wrap{
+    position:relative;height:36px;margin-bottom:8px;
   }
-  .alert-strip.show{display:flex}
+  .alert-strip{
+    height:36px;min-height:36px;max-height:36px;box-sizing:border-box;
+    padding:0 12px;border-radius:8px;font-size:12px;font-weight:600;
+    display:flex;align-items:center;gap:10px;flex-wrap:nowrap;overflow:hidden;
+  }
+  .alert-strip.ok{background:var(--pill-ok-bg);border:1px solid var(--pill-ok-bd);color:var(--pill-ok-fg)}
   .alert-strip.warn{background:var(--alert-warn-bg);border:1px solid var(--alert-warn-bd);color:var(--alert-warn-fg)}
   .alert-strip.crit{background:var(--alert-crit-bg);border:1px solid var(--alert-crit-bd);color:var(--alert-crit-fg)}
+  .alert-badge{
+    flex-shrink:0;display:inline-flex;align-items:center;gap:5px;
+    font-weight:700;white-space:nowrap;
+  }
+  .alert-track{
+    flex:1;min-width:0;display:flex;align-items:center;gap:10px;
+    white-space:nowrap;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;
+  }
+  .alert-track::-webkit-scrollbar{display:none}
+  .alert-toggle{
+    flex-shrink:0;background:transparent;border:1px solid currentColor;border-radius:6px;
+    color:inherit;font-size:11px;font-weight:700;padding:2px 8px;cursor:pointer;opacity:.88;
+    white-space:nowrap;
+  }
+  .alert-toggle:hover{opacity:1}
+  .alert-popover{
+    display:none;position:absolute;top:40px;left:0;right:0;z-index:40;
+    padding:10px 14px;border-radius:8px;font-size:12px;font-weight:600;line-height:1.55;
+    box-shadow:0 12px 28px rgba(15,23,42,.22);max-height:240px;overflow-y:auto;
+  }
+  .alert-popover.open{display:block}
+  .alert-popover.warn{background:var(--alert-warn-bg);border:1px solid var(--alert-warn-bd);color:var(--alert-warn-fg)}
+  .alert-popover.crit{background:var(--alert-crit-bg);border:1px solid var(--alert-crit-bd);color:var(--alert-crit-fg)}
+  .alert-popover-item{padding:4px 0;border-bottom:1px solid rgba(128,128,128,.18)}
+  .alert-popover-item:last-child{border-bottom:none}
 
   /* Row grids */
   .kpi-strip{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px;margin-bottom:10px}
@@ -270,11 +299,12 @@ export function renderControlPlaneHtml(admin: UserRecord): string {
 
   .kpi{
     background:var(--surface);border:1px solid var(--border);border-radius:10px;
-    padding:8px 11px;display:flex;flex-direction:column;justify-content:space-between;min-height:66px;
+    padding:8px 11px;display:flex;flex-direction:column;justify-content:space-between;
+    height:68px;min-height:68px;box-sizing:border-box;overflow:hidden;
     box-shadow:var(--card-shadow);
   }
-  .kpi-top{display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--muted)}
-  .kpi-val{font-size:18.5px;font-weight:800;letter-spacing:-0.02em;line-height:1.15;margin:2px 0;color:var(--heading)}
+  .kpi-top{display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11px;color:var(--muted);white-space:nowrap}
+  .kpi-val{font-size:18.5px;font-weight:800;letter-spacing:-0.02em;line-height:1.15;margin:2px 0;color:var(--heading);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
   .kpi-sub{font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
   .card{
@@ -283,10 +313,10 @@ export function renderControlPlaneHtml(admin: UserRecord): string {
     box-shadow:var(--card-shadow);
   }
   .card-hd{
-    display:flex;align-items:center;justify-content:space-between;gap:8px;
+    display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:24px;
     margin-bottom:7px;padding-bottom:6px;border-bottom:1px solid var(--border-soft);
   }
-  .card-title{font-size:12.5px;font-weight:800;color:var(--heading);display:flex;align-items:center;gap:6px}
+  .card-title{font-size:12.5px;font-weight:800;color:var(--heading);display:flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .card-meta{font-size:11px;color:var(--muted);white-space:nowrap}
 
   /* Active Users 4-tile mini summary strip inside the right-hand card */
@@ -318,7 +348,7 @@ export function renderControlPlaneHtml(admin: UserRecord): string {
   .bar-fill.warn{background:var(--warn)}
   .bar-fill.crit{background:var(--crit)}
 
-  .probe-strip{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:7px}
+  .probe-strip{display:flex;flex-wrap:wrap;align-content:flex-start;gap:5px;margin-bottom:7px;min-height:24px;max-height:52px;overflow-y:auto}
   .probe-chip{
     display:inline-flex;align-items:center;gap:4px;padding:2.5px 7px;border-radius:7px;
     background:var(--chip-bg);border:1px solid var(--border);font-size:10.5px;color:var(--text);
@@ -384,7 +414,10 @@ export function renderControlPlaneHtml(admin: UserRecord): string {
   </header>
 
   <main class="wrap">
-    <div id="alertStrip" class="alert-strip"></div>
+    <div class="alert-bar-wrap">
+      <div id="alertStrip" class="alert-strip ok"><span class="alert-badge">✓ 集群正常</span><div class="alert-track">当前无活动告警</div></div>
+      <div id="alertPopover" class="alert-popover"></div>
+    </div>
 
     <!-- ==================== VIEW 1: HIGH-DENSITY OPS COCKPIT ==================== -->
     <section id="tab-cockpit" class="panel active">
@@ -618,6 +651,27 @@ let toastTimer = null;
 let lastMetricsHistory = null;
 let lastActiveUsers = [];
 let lastSbxExecs = [];
+let alertPopoverOpen = false;
+
+window.toggleAlertPopover = (ev) => {
+  if (ev) ev.stopPropagation();
+  alertPopoverOpen = !alertPopoverOpen;
+  const pop = $('alertPopover');
+  if (pop) pop.classList.toggle('open', alertPopoverOpen);
+  const btn = $('alertToggleBtn');
+  if (btn) btn.textContent = alertPopoverOpen ? '收起 ▴' : '详情 ▾';
+};
+document.addEventListener('click', (ev) => {
+  if (!alertPopoverOpen) return;
+  const wrap = ev.target && ev.target.closest ? ev.target.closest('.alert-bar-wrap') : null;
+  if (!wrap) {
+    alertPopoverOpen = false;
+    const pop = $('alertPopover');
+    if (pop) pop.classList.remove('open');
+    const btn = $('alertToggleBtn');
+    if (btn) btn.textContent = '详情 ▾';
+  }
+});
 
 function notify(msg, isErr = false) {
   const el = $('toast');
@@ -879,18 +933,44 @@ async function loadCockpit() {
     api('autoscale').catch(() => null),
   ]);
 
-  // Top health dot & slim alert strip
+  // Top health dot & fixed-height 36px alert strip (never shifts layout vertically)
   const dot = $('healthDot');
   const alertEl = $('alertStrip');
+  const popEl = $('alertPopover');
+  const prevTrack = alertEl ? alertEl.querySelector('.alert-track') : null;
+  const prevScrollLeft = prevTrack ? prevTrack.scrollLeft : 0;
   if (cluster.alerts.length === 0) {
     dot.className = 'dot';
-    alertEl.className = 'alert-strip';
-    alertEl.innerHTML = '';
+    alertPopoverOpen = false;
+    alertEl.className = 'alert-strip ok';
+    alertEl.innerHTML = '<span class="alert-badge">✓ 集群正常</span><div class="alert-track">当前无活动告警</div>';
+    if (popEl) {
+      popEl.className = 'alert-popover';
+      popEl.innerHTML = '';
+    }
   } else {
     const hasCrit = cluster.alerts.some((a) => a.level === 'crit');
-    dot.className = 'dot ' + (hasCrit ? 'crit' : 'warn');
-    alertEl.className = 'alert-strip show ' + (hasCrit ? 'crit' : 'warn');
-    alertEl.innerHTML = cluster.alerts.map((a) => '<span>['+esc(a.code)+'] '+esc(a.message)+'</span>').join(' · ');
+    const levelCls = hasCrit ? 'crit' : 'warn';
+    const badgeIcon = hasCrit ? '⛔' : '⚠';
+    const plainList = cluster.alerts.map((a) => '[' + a.code + '] ' + a.message).join(' · ');
+    dot.className = 'dot ' + levelCls;
+    alertEl.className = 'alert-strip ' + levelCls;
+    alertEl.innerHTML =
+      '<span class="alert-badge">' + badgeIcon + ' ' + cluster.alerts.length + ' 条告警</span>' +
+      '<div class="alert-track" title="' + esc(plainList) + '">' +
+        cluster.alerts.map((a) => '<span>[' + esc(a.code) + '] ' + esc(a.message) + '</span>').join('<span>·</span>') +
+      '</div>' +
+      '<button id="alertToggleBtn" class="alert-toggle" type="button" onclick="toggleAlertPopover(event)">' +
+        (alertPopoverOpen ? '收起 ▴' : '详情 ▾') +
+      '</button>';
+    const nextTrack = alertEl.querySelector('.alert-track');
+    if (nextTrack && prevScrollLeft > 0) nextTrack.scrollLeft = prevScrollLeft;
+    if (popEl) {
+      popEl.className = 'alert-popover ' + levelCls + (alertPopoverOpen ? ' open' : '');
+      popEl.innerHTML = cluster.alerts.map((a) =>
+        '<div class="alert-popover-item"><span class="pill ' + (a.level === 'crit' ? 'crit' : 'warn') + '" style="margin-right:6px">' + esc(a.code) + '</span>' + esc(a.message) + '</div>'
+      ).join('');
+    }
   }
 
   // Row 1: 6-card dense KPI strip

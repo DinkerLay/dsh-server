@@ -627,6 +627,12 @@ describe('INV-S1..S5: Kernel cgroup v2 Per-Exec Isolation, Cost Classifier, Prox
     expect(html).toContain('真故障 ')
     expect(html).toContain('totalExecInfraFailed')
     expect(html).toContain('cg2✓')
+    // Fixed-height 36px alert strip with floating popover (zero vertical layout shift on 10s polls)
+    expect(html).toContain('class="alert-bar-wrap"')
+    expect(html).toContain('height:36px;min-height:36px;max-height:36px')
+    expect(html).toContain('flex-wrap:nowrap;overflow:hidden')
+    expect(html).toContain('id="alertPopover"')
+    expect(html).toContain('toggleAlertPopover')
 
     // INV-S5: Worker disables per-UserHost 100ms fs.watchFile polling in `skill-filesystem`
     const patches = buildUserHostPatches({
