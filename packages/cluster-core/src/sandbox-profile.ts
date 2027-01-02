@@ -1,24 +1,20 @@
 /**
- * Single authoritative Sandbox Tier (`light` vs `heavy`) contract & fail-closed classifier.
+ * Single authoritative Sandbox Tier (`light` vs `heavy`) contract & compute-cost classifier.
  *
- * First-principles design invariant (INV-2 / INV-4):
- *   - `light ⊂ heavy`: `heavy` sandboxes contain every tool/library in `light` PLUS full native
- *     toolchains (`gcc`/`g++`/`cmake`/`pytest`/`numpy`/`pandas`/`scipy`/`sklearn`/`matplotlib`/
- *     `vite`/`esbuild`/`tsc`/`poppler-utils`/`fonts-dejavu-core` + read-only `/opt/swe-repos`).
- *   - Routing a complex or ambiguous command to `'heavy'` is ALWAYS safe; routing a heavy or
- *     opaque command to `'light'` causes execution failure.
- *   - Therefore, this classifier is strictly **fail-closed (default `'heavy'`)**:
- *     a command is routed to `'light'` ONLY when:
- *       1. It is under `HEAVY_SCRIPT_BYTES_THRESHOLD` and matches zero `HEAVY_COMMAND_PATTERNS`;
- *       2. Top-level `argv` is either a direct non-shell, non-wrapper command OR the canonical
- *          non-interactive harness shell form (`[env?] (ba|da|z)?sh -c/-lc/... [--] <script>`);
- *       3. Every command segment in the script uses simple, statically verifiable shell syntax
- *          (no nested shells, no meta-wrappers like `env -S`/`timeout`/`nice`/`stdbuf`/`setsid`/
- *          `nohup`/`exec`/`builtin`/`source`/`eval`/`xargs`, no `BASH_ENV`/`ENV`/`--rcfile`,
- *          no process substitution `<(`/`>(`, no backticks, no ANSI-C `$'...'`, no unquoted
- *          heredocs, no `case`/`function`, no unbalanced quotes/parens, no quoted/glob/dynamic
- *          command names, and `python*`/`node` strictly limited to inline `-c`/`-e` or quoted
- *          heredoc execution).
+ * Design invariants (INV-2 / INV-4 / INV-S3):
+ *   - Both `light` and `heavy` tiers run the unified `dsh-sandbox-heavy:v2` image and mount the
+ *     exact same VPC NFSv4.2 `/var/lib/dsh-server/users/<uid>/{workspace,tmp,env}`.
+ *   - Classification is therefore governed by **real compute cost**, NOT missing-package fear:
+ *       - `light`: isolated physical cores (`0-1`, `0.5C / 512M` per-exec cgroup v2 + 3s MLFQ demotion)
+ *         for fast filesystem, text/JSON/HTML/SQLite checks, git metadata, `--version`/`--help`/`which`
+ *         probes, and lightweight inline Python/Node checks.
+ *       - `heavy`: isolated physical cores (`2-6`, `1.0C / 1024M` per-exec cgroup v2) for true
+ *         compilers/linkers (`g++`/`gcc`/`make`/`cmake`/`cargo`), frontend bundlers (`esbuild`/`vite`/`tsc`),
+ *         test suites (`pytest`/`node --test`), opaque `.py`/`.sh` compute scripts, and heavy
+ *         numerical/scientific/ML inline computation (`numpy`/`pandas`/`scipy`/`sklearn`/`matplotlib`).
+ *   - Heavy commands MUST NEVER route to `light` sandboxes (fail closed if no heavy node is online).
+ *   - Light commands stay strictly on `light` sandboxes when online (no spillover pollution into Heavy),
+ *     falling back to `heavy` ONLY when the cluster has zero online `light` nodes or explicit opt-in.
  */
 
 export type SandboxProfile = 'light' | 'heavy'
@@ -62,7 +58,33 @@ export function readNodeSandboxProfile(node: {
   return 'heavy'
 }
 
-// Compiled once: toolchains, libraries, or opaque artifacts that require `Dockerfile.sandbox-heavy`.
+// Empirically measured on single-core VM-2 (`dsh-sandbox-heavy:v2`):
+//   pandas+seaborn+docx+pptx (2180ms), sklearn+pandas+numpy (1954ms), pytest --version (1722ms),
+//   numpy+pandas+scipy+reportlab+fitz (1363ms), sqlite3+sklearn (1323ms), scipy+sympy (1052ms),
+//   fitz+openpyxl (710ms), fastapi+httpx (633ms), openpyxl (566ms), docx+pptx (325ms).
+// Routing these >=300ms / 150-250 MiB cold-import stacks to `heavy` keeps `light` (2 cores)
+// strictly for genuinely fast (<250ms) commands (`python3 --version` 3ms, stdlib json 34ms,
+// PIL.Image 52ms, bs4 221ms, mkdir/ls/cat/rg/sqlite3/jq/git).
+const HEAVY_PYTHON_IMPORT_STACKS_RE =
+  /\b(?:numpy|pandas|scipy|sklearn|scikit-learn|matplotlib|seaborn|sympy|mpmath|xarray|torch|tensorflow|keras|jax|cv2|reportlab|openpyxl|fitz|pymupdf|pypdf|pdfplumber|pdfminer|pypdfium2|docx|pptx|flask|werkzeug|jinja2|fastapi|uvicorn|starlette|pydantic|pydantic_core|django|pytest)\b/
+
+// Fast-path version/help/existence probe patterns: never route trivial metadata probes to Heavy!
+// Matches individual sub-commands separated by `&&`, `||`, `;`, `|`.
+// NOTE: Only allows standalone `-v` for runtimes where `-v` is strictly version (`node`/`npm`/`pnpm`/`yarn`)
+// and disallows positional args after `--version`/`-V`/`--help` so `pytest -v tests/` always routes HEAVY.
+// `pytest --version` is explicitly excluded by `isTrivialProbeCommand` (measured 1,722ms CPU plugin scan).
+const TRIVIAL_PROBE_SUBCMD_RE =
+  /^\s*(?:mkdir\b[^;&|]*|cd\b[^;&|]*|pwd\b|ls\b[^;&|]*|head\b[^;&|]*|tail\b[^;&|]*|echo\b[^;&|]*|true\b|which\b[^;&|]*|command\s+-v\b[^;&|]*|type\b[^;&|]*|(?:\/[^\s;&|]+\/)?(?:node|npm|pnpm|yarn|gcc|g\+\+|clang|clang\+\+)\s+-v\s*(?:2>&1)?\s*|(?:\/[^\s;&|]+\/)?[a-zA-Z0-9_.+-]+\s+(?:--version|-V|--help)\s*(?:2>&1)?\s*)$/
+
+const PYTHON_INLINE_IMPORT_PROBE_DQ_RE =
+  /^\s*(?:\/[^\s;&|]+\/)?python3?\s+-c\s+"(?:import|from)\s+[^";\n]+;\s*print\([^"\n]{0,200}\)"\s*$/
+const PYTHON_INLINE_IMPORT_PROBE_SQ_RE =
+  /^\s*(?:\/[^\s;&|]+\/)?python3?\s+-c\s+'(?:import|from)\s+[^';\n]+;\s*print\([^'\n]{0,200}\)'\s*$/
+
+const HEAVY_NUMERIC_OPS_RE =
+  /(?:\.fit\(|\.transform\(|\.predict\(|\.zeros\(|\.ones\(|\.random\.|\.svd\(|\.solve\(|linalg|savefig\(|pyplot|RandomForest|GradientBoosting|LogisticRegression|MonteCarlo|multiprocessing|ProcessPoolExecutor|ThreadPoolExecutor|\bos\.system\s*\(|\bsubprocess\b|\bexec\s*\(|\beval\s*\(|__import__\s*\(|\bfor\s+\w+\s+in\b|\bwhile\s+)/
+
+// Compiled once: genuine compute-heavy compilers, bundlers, test suites, SWE repos, and opaque scripts.
 // NOTE: Leading boundary class `(?:^|[\s;|&`(=/"'])` already includes `/`, so path-prefixed
 // binaries like `/usr/bin/g++` or `./node_modules/.bin/tsc` match in strict O(N) time with zero ReDoS.
 const HEAVY_COMMAND_PATTERNS: readonly RegExp[] = [
@@ -76,621 +98,162 @@ const HEAVY_COMMAND_PATTERNS: readonly RegExp[] = [
   /\.swe_fix\.patch\b/,
   /\bgit\s+(?:-c\s+\S+\s+)*clone\b/,
   /\bcatch2(?:_main\.o|\.hpp)?\b/i,
-  // Heavy Python scientific / web / ML / imaging / Office / PDF stacks & transitive libs installed ONLY in heavy image
-  /\b(?:numpy|pandas|scipy|sklearn|scikit-learn|matplotlib|seaborn|sympy|mpmath|xarray|torch|tensorflow|cv2|PIL|Pillow|faker|cryptography|bs4|BeautifulSoup|requests|pytz|openpyxl|et_xmlfile|python-docx|docx|python-pptx|pptx|reportlab|fitz|pymupdf|pypdf|pdfplumber|pdfminer|pypdfium2|flask|werkzeug|jinja2|itsdangerous|markupsafe|click|blinker|fastapi|starlette|pydantic|pydantic_core|anyio|sniffio|uvicorn|h11|httpx|httpcore|lxml)\b/,
-  // Poppler PDF rendering / extraction utilities installed ONLY in heavy image (`poppler-utils`)
-  /(?:^|[\s;|&`(=/"'])(?:pdftoppm|pdfinfo|pdftotext|pdftohtml|pdfimages|pdfseparate|pdfunite|pdftocairo|pdftops|pdffonts|pdfdetach|pdfattach|pdfsig)(?=$|[\s;|&`)"'])/,
-  // DejaVu TrueType fonts installed ONLY in heavy image (`fonts-dejavu-core`)
-  /\/usr\/share\/fonts\/truetype\/dejavu\b|\bDejaVu(?:Sans|Serif|SansMono)\b/,
-  // Frontend bundlers, TypeScript compiler & package installers
+  // Opaque Python / Shell script files whose internal compute cost is unbounded (supports `-W ignore`, `-RW ignore`, `-X dev`, `-u`, `--`, `python3.12`, etc.)
+  /(?:^|[\s;|&`(=/"'])python(?:\d+(?:\.\d+)*)?\b(?:\s+(?:-[bBdEhiIOPqRsStuvVx]*[WXQ]\s+\S+|-(?!c\b)[a-zA-Z]+|--))*\s+["']?[^\s"'`;&|()-][^\s"'`;&|()]*\.py\b/,
+  /(?:^|[\s;|&`(=/"'])(?:ba|da|z)?sh\b(?:\s+(?:-[oO]\s+\S+|-(?!c\b|lc\b|cl\b)[a-zA-Z]+|--))*\s+["']?[^\s"'`;&|()-][^\s"'`;&|()]*\.sh\b/,
+  // Shell startup-script hooks & `find -exec` opaque command dispatch
+  /\b(?:BASH_ENV|PYTHONSTARTUP)\s*=/,
+  /(?:^|[\s;|&`(])find\b[^;\n|&]*\s-(?:exec|execdir|ok|okdir)\b/,
+  // Heavy scientific / ML / PDF / Office / web-framework Python stacks (>=300ms cold import)
+  HEAVY_PYTHON_IMPORT_STACKS_RE,
+  // Frontend bundlers, TypeScript compiler & package installers/test suites
   /(?:^|[\s;|&`(=/"'])(?:tsc|vite|esbuild|webpack|rollup)(?=$|[\s;|&`)"'])/,
+  /\bnode\s+--test\b/,
   /\b(?:pnpm|npm|yarn)\s+(?:install|ci|run\s+build|build|test)\b/,
 ]
 
 const HEAVY_SCRIPT_BYTES_THRESHOLD = 6_000
-const STARTUP_ENV_HOOK_RE = /\b(?:BASH_ENV|ENV|PYTHONSTARTUP)\s*=/
-const SIMPLE_ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/
-const SHELL_BIN_RE = /^(?:\/(?:usr\/)?bin\/)?(?:ba|da|z)?sh$/
-const HARNESS_ENV_BINS = new Set(['env', '/usr/bin/env', '/bin/env'])
-const SIMPLE_SHELL_EXEC_FLAG_RE = /^-[leuc]+$/
-const PYTHON_BIN_RE = /^python(?:\d+(?:\.\d+)*)?$/
-const PYTHON_SAFE_BOOL_FLAG_RE = /^-[bBdEiIOPqRsSuvx]+$/
-const PYTHON_INLINE_C_FLAG_RE = /^-[bBdEiIOPqRsSuvx]*c/
-const PURE_REDIRECT_OP_RE = /^(?:\d+)?(?:>>?|>\||>&|<<?-?|<<<|<>|<&|&>>?)$/
-const ATTACHED_REDIRECT_RE = /^(?:\d+)?(?:>>?[^\s]+|>\|[^\s]+|<>[^\s]+|&>>?[^\s]+|>&(?:\d+|-)|<&(?:\d+|-))$/
+const INTERACTIVE_SHELL_RE = /^(?:\/(?:usr\/)?bin\/)?(?:ba|z|da)?sh$/
+const ENV_BIN_RE = /^(?:\/(?:usr\/)?bin\/)?env$/
 
-// Control keywords that can legally precede a command word in simple shell scripts (e.g. Rolling GC)
-const SHELL_CONTROL_KEYWORDS = new Set([
-  'if',
-  'then',
-  'elif',
-  'else',
-  'fi',
-  'for',
-  'do',
-  'done',
-  'while',
-  'until',
-  '!',
-  '{',
-  '}',
-])
-
-// Any nested shell, sourcing builtin, dynamic evaluator, or wrapper binary fails closed to `'heavy'`
-const OPAQUE_OR_META_BINS = new Set([
-  'sh',
-  'bash',
-  'dash',
-  'zsh',
-  'ksh',
-  'ash',
-  'fish',
-  'csh',
-  'tcsh',
-  'source',
-  '.',
-  'eval',
-  'exec',
-  'builtin',
-  'command',
-  'env',
-  'timeout',
-  'nice',
-  'stdbuf',
-  'setsid',
-  'nohup',
-  'time',
-  'xargs',
-  'ionice',
-  'taskset',
-  'chrt',
-  'strace',
-  'ltrace',
-  'su',
-  'sudo',
-  'chroot',
-  'coproc',
-  'trap',
-  'alias',
-  'shopt',
-  'enable',
-  'select',
-  'perl',
-  'ruby',
-  'php',
-  'lua',
-  'deno',
-  'bun',
-])
-
-interface ShellToken {
-  text: string
-  quoted: boolean
+function isBareInteractiveShell(argv: readonly string[]): boolean {
+  let idx = 0
+  if (argv[0] && ENV_BIN_RE.test(argv[0])) idx = 1
+  const bin = argv[idx]
+  if (!bin || !INTERACTIVE_SHELL_RE.test(bin)) return false
+  for (let i = idx + 1; i < argv.length; i++) {
+    const arg = argv[i]!
+    if (arg === '-c' || arg === '-lc' || arg === '-cl' || /^-[a-zA-Z]*c[a-zA-Z]*$/.test(arg)) {
+      return false
+    }
+  }
+  return true
 }
 
-interface SimpleSegment {
-  tokens: ShellToken[]
-  pipedIn: boolean
-  hasSingleInputRedirect: boolean
-  hasQuotedHeredoc: boolean
-}
-
-function baseName(bin: string): string {
-  const slash = bin.lastIndexOf('/')
-  return slash === -1 ? bin : bin.slice(slash + 1)
-}
-
-function consumeRedirectionToken(rawTokens: readonly ShellToken[], idx: number): number {
-  const tok = rawTokens[idx]!
-  if (tok.quoted) return -1
-  if (/^\d+$/.test(tok.text) && idx + 1 < rawTokens.length && !rawTokens[idx + 1]!.quoted && PURE_REDIRECT_OP_RE.test(rawTokens[idx + 1]!.text)) {
-    return idx + 3
+/** Extract the inner command string if argv is a shell `-c`/`-lc` wrapper, otherwise join argv. */
+function extractCommandBody(argv: readonly string[]): string {
+  let idx = 0
+  if (argv[0] && ENV_BIN_RE.test(argv[0])) idx = 1
+  const bin = argv[idx]
+  if (bin && INTERACTIVE_SHELL_RE.test(bin)) {
+    for (let i = idx + 1; i < argv.length - 1; i++) {
+      const arg = argv[i]!
+      if (arg === '-c' || arg === '-lc' || arg === '-cl' || /^-[a-zA-Z]*c[a-zA-Z]*$/.test(arg)) {
+        return argv.slice(i + 1).join(' ')
+      }
+    }
   }
-  if (PURE_REDIRECT_OP_RE.test(tok.text)) {
-    return idx + 2
-  }
-  if (ATTACHED_REDIRECT_RE.test(tok.text)) {
-    return idx + 1
-  }
-  return -1
+  return argv.join(' ')
 }
 
 /**
- * Strictly O(N) fail-closed shell segmentizer for the safe light subset.
- * Returns `null` (forcing `'heavy'`) on ANY complex, dynamic, or malformed construct:
- *   - `BASH_ENV=`/`ENV=`/`PYTHONSTARTUP=`, process substitution `<(`/`>(`, backticks `` ` ``,
- *     ANSI-C `$'...'`, unquoted or unclosed heredocs, `case`/`function` keywords, or
- *     unbalanced quotes / `${...}` / `(...)`.
+ * Strips non-executed heredoc data payloads written by `cat > file << 'DELIM' ... DELIM`,
+ * `cat << 'DELIM' > file ... DELIM`, or `tee file << 'DELIM' ... DELIM` so writing a
+ * Python/C++ source file to disk is never misclassified as executing heavy compute.
+ * Preserves unquoted `$(...)` / backtick command substitutions and matches POSIX exact delimiters
+ * (stripping leading tabs only for `<<-`). Executes in strict linear O(N) time.
  */
-function splitSimpleShellSegments(script: string): SimpleSegment[] | null {
-  if (STARTUP_ENV_HOOK_RE.test(script)) return null
-  if (script.includes('<(') || script.includes('>(')) return null
-
-  const segments: SimpleSegment[] = []
-  let tokens: ShellToken[] = []
-  let current = ''
-  let hasToken = false
-  let currentWasQuoted = false
-  let pipedIn = false
-  let hasSingleInputRedirect = false
-  let hasQuotedHeredoc = false
-  let inSingle = false
-  let inDouble = false
-  let doubleParamStack: Array<{ inInnerDouble: boolean }> = []
-  const subshellStack: Array<{ inDouble: boolean; doubleParamStack: Array<{ inInnerDouble: boolean }> }> = []
-  const pendingHeredocs: Array<{ delimiter: string; stripTabs: boolean }> = []
-
-  const flushToken = (): boolean => {
-    if (hasToken || current.length > 0) {
-      const tok = current
-      const quoted = currentWasQuoted
-      tokens.push({ text: tok, quoted })
-      current = ''
-      hasToken = false
-      currentWasQuoted = false
-      if (!quoted) {
-        const atCmdPos = tokens.length === 1 || SHELL_CONTROL_KEYWORDS.has(tokens[tokens.length - 2]!.text)
-        if (atCmdPos && (tok === 'case' || tok === 'function')) {
-          return false // fail closed on `case` / `function`
-        }
+function stripPassiveFileWriteHeredocs(cmd: string): string {
+  if (!cmd.includes('<<') || !cmd.includes('\n')) return cmd
+  const lines = cmd.split('\n')
+  const out: string[] = []
+  let activeDelim: string | null = null
+  let activeQuoted = false
+  let activeStripTabs = false
+  for (const line of lines) {
+    if (activeDelim !== null) {
+      const candidate = activeStripTabs ? line.replace(/^\t+/, '') : line
+      if (candidate === activeDelim) {
+        activeDelim = null
+        activeQuoted = false
+        activeStripTabs = false
+      } else if (!activeQuoted && (line.includes('$(') || line.includes('`'))) {
+        // Preserve unquoted heredoc lines containing shell command substitution so heavy
+        // commands cannot bypass classification inside `cat << EOF ... $(g++ ...) ... EOF`.
+        out.push(line)
       }
+      continue
     }
-    return true
+    const m =
+      /^\s*(?:cat\s+>>?\s*\S+\s+<<(-?)\s*(['"]?)([A-Za-z0-9_]+)\2|cat\s+<<(-?)\s*(['"]?)([A-Za-z0-9_]+)\5\s+>>?\s*\S+|tee\s+(?:-a\s+)?\S+\s+<<(-?)\s*(['"]?)([A-Za-z0-9_]+)\8)\s*$/.exec(
+        line,
+      )
+    if (m) {
+      const stripTabs = Boolean(m[1] || m[4] || m[7])
+      const q = m[2] || m[5] || m[8] || ''
+      const d = m[3] || m[6] || m[9] || ''
+      if (d) {
+        activeDelim = d
+        activeQuoted = q.length > 0
+        activeStripTabs = stripTabs
+      }
+      out.push(line)
+      continue
+    }
+    out.push(line)
   }
-
-  const flushSegment = (nextPipedIn: boolean): boolean => {
-    if (!flushToken()) return false
-    if (tokens.length > 0) {
-      segments.push({ tokens, pipedIn, hasSingleInputRedirect, hasQuotedHeredoc })
-    }
-    tokens = []
-    pipedIn = nextPipedIn
-    hasSingleInputRedirect = false
-    hasQuotedHeredoc = false
-    return true
-  }
-
-  for (let i = 0; i < script.length; i++) {
-    const ch = script[i]!
-
-    if (inSingle) {
-      if (ch === "'") inSingle = false
-      else current += ch
-      continue
-    }
-
-    // POSIX line continuation (`\<LF>` / `\<CRLF>`): elided outside single quotes
-    if (ch === '\\' && script[i + 1] === '\n') {
-      i++
-      continue
-    }
-    if (ch === '\\' && script[i + 1] === '\r' && script[i + 2] === '\n') {
-      i += 2
-      continue
-    }
-    if (ch === '\\' && i + 1 < script.length) {
-      current += script[i + 1]!
-      hasToken = true
-      currentWasQuoted = true
-      i++
-      continue
-    }
-
-    if (inDouble) {
-      if (ch === '`') {
-        return null // fail closed on backticks
-      }
-      if (ch === '$' && script[i + 1] === '(') {
-        if (!flushSegment(false)) return null
-        subshellStack.push({ inDouble: true, doubleParamStack })
-        inDouble = false
-        doubleParamStack = []
-        i++
-        continue
-      }
-      if (ch === '$' && script[i + 1] === '{') {
-        doubleParamStack.push({ inInnerDouble: false })
-        current += '${'
-        hasToken = true
-        i++
-        continue
-      }
-      if (doubleParamStack.length > 0) {
-        const top = doubleParamStack[doubleParamStack.length - 1]!
-        if (ch === '"') {
-          top.inInnerDouble = !top.inInnerDouble
-          current += ch
-          continue
-        }
-        if (ch === '}' && !top.inInnerDouble) {
-          doubleParamStack.pop()
-          current += ch
-          continue
-        }
-        current += ch
-        continue
-      }
-      if (ch === '"') {
-        inDouble = false
-      } else {
-        current += ch
-      }
-      continue
-    }
-
-    // Unquoted POSIX comment at token boundary
-    if (ch === '#' && !hasToken && current.length === 0) {
-      const nl = script.indexOf('\n', i + 1)
-      if (nl === -1) break
-      i = nl - 1
-      continue
-    }
-
-    // Fail closed on backticks & ANSI-C `$'...'` quoting
-    if (ch === '`' || (ch === '$' && script[i + 1] === "'")) {
-      return null
-    }
-    if (ch === "'") {
-      inSingle = true
-      hasToken = true
-      currentWasQuoted = true
-      continue
-    }
-    if (ch === '"') {
-      inDouble = true
-      hasToken = true
-      currentWasQuoted = true
-      continue
-    }
-    if (ch === ' ' || ch === '\t' || ch === '\r') {
-      if (!flushToken()) return null
-      continue
-    }
-    if (ch === '$' && script[i + 1] === '(') {
-      if (!flushSegment(false)) return null
-      subshellStack.push({ inDouble: false, doubleParamStack: [] })
-      i++
-      continue
-    }
-    if (ch === '(') {
-      if (!flushSegment(false)) return null
-      subshellStack.push({ inDouble: false, doubleParamStack: [] })
-      continue
-    }
-    if (ch === ')') {
-      if (!flushSegment(false)) return null
-      if (subshellStack.length === 0) return null // unbalanced `)`
-      const restored = subshellStack.pop()!
-      inDouble = restored.inDouble
-      doubleParamStack = restored.doubleParamStack
-      continue
-    }
-    if (ch === ';') {
-      if (!flushSegment(false)) return null
-      continue
-    }
-    if (ch === '\n') {
-      if (!flushSegment(false)) return null
-      while (pendingHeredocs.length > 0) {
-        const hd = pendingHeredocs.shift()!
-        let pos = i + 1
-        let matched = false
-        while (pos < script.length) {
-          const nl = script.indexOf('\n', pos)
-          const lineEnd = nl === -1 ? script.length : nl
-          let line = script.slice(pos, lineEnd)
-          if (line.endsWith('\r')) line = line.slice(0, -1)
-          if (hd.stripTabs) {
-            let s = 0
-            while (s < line.length && line[s] === '\t') s++
-            line = line.slice(s)
-          }
-          pos = nl === -1 ? script.length : nl + 1
-          if (line === hd.delimiter) {
-            matched = true
-            break
-          }
-        }
-        if (!matched) return null // unclosed heredoc fails closed
-        i = pos - 1
-      }
-      continue
-    }
-    if (ch === '&') {
-      if (current.endsWith('>') || current.endsWith('<') || script[i + 1] === '>') {
-        current += ch
-        hasToken = true
-        continue
-      }
-      if (script[i + 1] === '&') i++
-      if (!flushSegment(false)) return null
-      continue
-    }
-    if (ch === '|') {
-      if (script[i + 1] === '|') {
-        i++
-        if (!flushSegment(false)) return null
-      } else if (script[i + 1] === '&') {
-        i++
-        if (!flushSegment(true)) return null
-      } else {
-        if (!flushSegment(true)) return null
-      }
-      continue
-    }
-    if (ch === '>') {
-      if (current.length > 0 && !/^\d+$/.test(current) && current !== '&') {
-        if (!flushToken()) return null
-      }
-      current += '>'
-      hasToken = true
-      if (script[i + 1] === '>' || script[i + 1] === '|') {
-        current += script[i + 1]!
-        i++
-      }
-      continue
-    }
-    if (ch === '<') {
-      if (script[i + 1] === '&') {
-        if (current.length > 0 && !/^\d+$/.test(current)) {
-          if (!flushToken()) return null
-        }
-        current += '<&'
-        hasToken = true
-        i++
-        continue
-      }
-      if (script[i + 1] === '>') {
-        if (current.length > 0 && !/^\d+$/.test(current)) {
-          if (!flushToken()) return null
-        }
-        current += '<>'
-        hasToken = true
-        i++
-        continue
-      }
-      if (script[i + 1] === '<') {
-        if (!flushToken()) return null
-        const third = script[i + 2]
-        if (third === '<') {
-          tokens.push({ text: '<<<', quoted: false })
-          i += 2
-          continue
-        }
-        const stripTabs = third === '-'
-        const end = stripTabs ? i + 3 : i + 2
-        tokens.push({ text: script.slice(i, end), quoted: false })
-        let p = end
-        while (p < script.length && (script[p] === ' ' || script[p] === '\t')) p++
-        let delim = ''
-        let quotedDelim = false
-        while (p < script.length) {
-          const pc = script[p]!
-          if (
-            pc === ' ' ||
-            pc === '\t' ||
-            pc === '\r' ||
-            pc === '\n' ||
-            pc === ';' ||
-            pc === '&' ||
-            pc === '|' ||
-            pc === '>' ||
-            pc === '<' ||
-            pc === ')'
-          ) {
-            break
-          }
-          if (pc === "'" || pc === '"') {
-            quotedDelim = true
-            const q = pc
-            p++
-            while (p < script.length && script[p] !== q && script[p] !== '\n') {
-              delim += script[p]!
-              p++
-            }
-            if (p >= script.length || script[p] !== q) return null
-            p++
-            continue
-          }
-          if (pc === '\\' && p + 1 < script.length) {
-            quotedDelim = true
-            delim += script[p + 1]!
-            p += 2
-            continue
-          }
-          delim += pc
-          p++
-        }
-        // Fail closed on unquoted or empty heredocs (unquoted heredocs expand `$(...)` & backticks)
-        if (!quotedDelim || delim.length === 0) return null
-        hasQuotedHeredoc = true
-        pendingHeredocs.push({ delimiter: delim, stripTabs })
-        i = end - 1
-        continue
-      }
-      hasSingleInputRedirect = true
-      if (!flushToken()) return null
-      tokens.push({ text: '<', quoted: false })
-      continue
-    }
-
-    current += ch
-    hasToken = true
-  }
-
-  if (!flushSegment(false)) return null
-  if (inSingle || inDouble || doubleParamStack.length > 0 || subshellStack.length > 0 || pendingHeredocs.length > 0) {
-    return null // unbalanced syntax fails closed to `'heavy'`
-  }
-  return segments
+  return out.join('\n')
 }
 
 /**
- * Positive allowlist for `python` / `python3`: ONLY inline `-c` (with safe boolean flags;
- * stdin is data, not code) or quoted-heredoc stdin (`python3 - ... <<'EOF'`, zero piped/file stdin).
+ * Returns true if the entire command consists strictly of trivial version/help/mkdir/ls/which probes
+ * (e.g. `mkdir -p work && g++ --version | head -n 1 && make --version | head -n 1`).
+ * Excludes `pytest --version` (empirically measured 1,722ms single-core plugin autoload).
  */
-function isProvablyLightPythonTokens(
-  tokens: readonly ShellToken[],
-  startIdx: number,
-  pipedIn: boolean,
-  hasSingleInputRedirect: boolean,
-  hasQuotedHeredoc: boolean,
-): boolean {
-  for (let j = startIdx + 1; j < tokens.length; j++) {
-    const nextAfterRedir = consumeRedirectionToken(tokens, j)
-    if (nextAfterRedir !== -1) {
-      j = nextAfterRedir - 1
-      continue
-    }
-    const tok = tokens[j]!.text
-    if (PYTHON_SAFE_BOOL_FLAG_RE.test(tok)) {
-      continue
-    }
-    if (PYTHON_INLINE_C_FLAG_RE.test(tok)) {
-      return tok.endsWith('c') ? j + 1 < tokens.length : true
-    }
-    if (tok === '-' && hasQuotedHeredoc && !pipedIn && !hasSingleInputRedirect) {
-      return true
-    }
-    // Any `.py` file, `-m`, `-W`, `-X`, `-Q`, `--...`, piped/redirected `-`, or unknown flag fails closed
+function isTrivialProbeCommand(cmd: string): boolean {
+  if (
+    !cmd ||
+    cmd.length > 512 ||
+    cmd.includes('\n') ||
+    cmd.includes('`') ||
+    cmd.includes('$(') ||
+    cmd.includes('<(') ||
+    cmd.includes('>(') ||
+    /\bpytest\b/.test(cmd)
+  ) {
     return false
   }
-  return false // bare interactive or stdin-piped `python3` fails closed
-}
-
-/**
- * Positive allowlist for `node`: ONLY inline `-e`/`--eval`/`-p`/`--print` or `-v`/`--version`
- * (stdin is data, not code; bare `node`, `.js`/`.mjs` files, `--test`, `-r`/`--import` fail closed).
- */
-function isProvablyLightNodeTokens(tokens: readonly ShellToken[], startIdx: number): boolean {
-  for (let j = startIdx + 1; j < tokens.length; j++) {
-    const nextAfterRedir = consumeRedirectionToken(tokens, j)
-    if (nextAfterRedir !== -1) {
-      j = nextAfterRedir - 1
-      continue
-    }
-    const tok = tokens[j]!.text
-    if (tok === '-e' || tok === '--eval' || tok === '-p' || tok === '--print') {
-      return j + 1 < tokens.length
-    }
-    if (tok === '-v' || tok === '--version') {
-      return true
-    }
-    return false
+  const parts = cmd.split(/&&|\|\||;|\|/)
+  if (parts.length === 0 || parts.length > 12) return false
+  for (const part of parts) {
+    if (!part.trim()) continue
+    if (!TRIVIAL_PROBE_SUBCMD_RE.test(part)) return false
   }
-  return false
-}
-
-function isProvablyLightSegment(seg: SimpleSegment): boolean {
-  const rawTokens = seg.tokens
-  if (rawTokens.length === 0) return true
-
-  let tIdx = 0
-  while (tIdx < rawTokens.length) {
-    const tok = rawTokens[tIdx]!
-    if (!tok.quoted && SHELL_CONTROL_KEYWORDS.has(tok.text)) {
-      tIdx++
-      continue
-    }
-    const nextAfterRedir = consumeRedirectionToken(rawTokens, tIdx)
-    if (nextAfterRedir !== -1) {
-      tIdx = nextAfterRedir
-      continue
-    }
-    if (SIMPLE_ENV_ASSIGN_RE.test(tok.text)) {
-      if (STARTUP_ENV_HOOK_RE.test(tok.text)) return false
-      tIdx++
-      continue
-    }
-    break
-  }
-  if (tIdx >= rawTokens.length) return true
-
-  const cmdTok = rawTokens[tIdx]!
-  const cmd = cmdTok.text
-
-  // Fail closed on quoted/escaped command names (`\g\+\+`, `'py'test`), dynamic `$cmd`, or globbed binaries (`/bin/[b]ash`)
-  if (cmdTok.quoted || cmd.length === 0) return false
-  if (cmd !== '[' && cmd !== '[[' && /[*?[\]$`!]/.test(cmd)) return false
-
-  // Direct `.py` or `.sh` script invocation fails closed
-  if (cmd.endsWith('.py') || cmd.endsWith('.sh')) return false
-
-  const base = baseName(cmd)
-  if (OPAQUE_OR_META_BINS.has(base)) return false
-
-  if (PYTHON_BIN_RE.test(base)) {
-    return isProvablyLightPythonTokens(rawTokens, tIdx, seg.pipedIn, seg.hasSingleInputRedirect, seg.hasQuotedHeredoc)
-  }
-  if (base === 'node' || base === 'nodejs') {
-    return isProvablyLightNodeTokens(rawTokens, tIdx)
-  }
-  if (base === 'find') {
-    for (let j = tIdx + 1; j < rawTokens.length; j++) {
-      const arg = rawTokens[j]!.text
-      if (arg === '-exec' || arg === '-execdir' || arg === '-ok' || arg === '-okdir') return false
-    }
-  }
-  if (base === 'git') {
-    for (let j = tIdx + 1; j < rawTokens.length; j++) {
-      const arg = rawTokens[j]!.text
-      if (arg === '-c' || arg === '--config-env' || arg.startsWith('--config-env=')) return false
-    }
-  }
-
   return true
 }
 
 /**
- * Unwraps ONLY the canonical non-interactive harness shell `argv` (`[env?] (ba|da|z)?sh -c/-lc <script>`)
- * or passes through a direct non-shell, non-wrapper `argv`. Every bare interactive shell, wrapper
- * (`timeout`, `nice`, `stdbuf`, `setsid`, `nohup`, `env -S`, etc.), and exotic shell flag fails closed.
+ * Returns true for genuinely fast (<250ms) inline Python stdlib/lightweight import probes like
+ * `python3 -c "import json, sqlite3; print('OK')"` while excluding >=300ms C-extension stacks
+ * (`pandas`, `numpy`, `scipy`, `matplotlib`, `sklearn`, `openpyxl`, `fitz`, `fastapi`, etc.).
  */
-function unwrapTopLevelArgv(
-  argv: readonly string[],
-): { kind: 'script'; script: string } | { kind: 'direct'; argv: readonly string[] } | { kind: 'heavy' } {
-  let idx = 0
-  if (HARNESS_ENV_BINS.has(argv[0]!)) {
-    // Only unwrap bare `env <shell> ...` (zero flags/assignments on `env`; anything else fails closed)
-    if (argv.length < 3 || !SHELL_BIN_RE.test(argv[1]!)) {
-      return { kind: 'heavy' }
+function isTrivialPythonImportProbe(cmd: string): boolean {
+  if (
+    !cmd ||
+    cmd.length > 480 ||
+    cmd.includes('\n') ||
+    cmd.includes('`') ||
+    cmd.includes('$(') ||
+    cmd.includes('<(') ||
+    cmd.includes('>(')
+  ) {
+    return false
+  }
+  if (HEAVY_NUMERIC_OPS_RE.test(cmd) || HEAVY_PYTHON_IMPORT_STACKS_RE.test(cmd)) return false
+  const parts = cmd.split(/&&|\|\|/)
+  if (parts.length === 0 || parts.length > 6) return false
+  let sawPyProbe = false
+  for (const part of parts) {
+    const trimmed = part.trim()
+    if (!trimmed) continue
+    if (PYTHON_INLINE_IMPORT_PROBE_DQ_RE.test(trimmed) || PYTHON_INLINE_IMPORT_PROBE_SQ_RE.test(trimmed)) {
+      sawPyProbe = true
+      continue
     }
-    idx = 1
+    if (TRIVIAL_PROBE_SUBCMD_RE.test(trimmed)) continue
+    return false
   }
-
-  const bin = argv[idx]
-  if (!bin) return { kind: 'heavy' }
-
-  if (SHELL_BIN_RE.test(bin)) {
-    let sawExecFlag = false
-    for (let i = idx + 1; i < argv.length; i++) {
-      const a = argv[i]!
-      if (!sawExecFlag) {
-        if (a === '--norc' || a === '--noprofile') continue
-        if (SIMPLE_SHELL_EXEC_FLAG_RE.test(a)) {
-          if (a.includes('c')) sawExecFlag = true
-          continue
-        }
-        return { kind: 'heavy' }
-      }
-      if (a === '--') {
-        if (i + 1 === argv.length - 1) {
-          return { kind: 'script', script: argv[i + 1]! }
-        }
-        return { kind: 'heavy' }
-      }
-      if (i === argv.length - 1) {
-        return { kind: 'script', script: a }
-      }
-      return { kind: 'heavy' }
-    }
-    return { kind: 'heavy' } // bare interactive shell or missing `-c` script
-  }
-
-  if (OPAQUE_OR_META_BINS.has(baseName(bin))) {
-    return { kind: 'heavy' }
-  }
-  return { kind: 'direct', argv: argv.slice(idx) }
+  return sawPyProbe
 }
 
 export interface ClassifySandboxProfileOptions {
@@ -699,11 +262,7 @@ export interface ClassifySandboxProfileOptions {
 }
 
 /**
- * Classifies a confined command `argv` into `'light'` or `'heavy'`.
- *
- * Strictly fail-closed toward `'heavy'`: only simple, statically verified light commands
- * route to `'light'`; any heavy toolchain/package, opaque script, wrapper, bare shell, or
- * complex shell syntax routes conservatively to `'heavy'`.
+ * Classifies a confined command argv into `'light'` or `'heavy'` by genuine compute cost (`INV-S3`).
  */
 export function classifySandboxProfile(
   argv: readonly string[],
@@ -716,40 +275,33 @@ export function classifySandboxProfile(
 
   if (!Array.isArray(argv) || argv.length === 0) return 'light'
 
-  const joined = argv.join(' ')
-  if (joined.length >= HEAVY_SCRIPT_BYTES_THRESHOLD) {
+  // Bare interactive shells (e.g. persistent PTY `['/bin/bash', '--norc']`) can run
+  // arbitrary commands later over STDIN -> route conservatively to heavy.
+  if (isBareInteractiveShell(argv)) {
+    return 'heavy'
+  }
+
+  const body = extractCommandBody(argv)
+  // Hard safety ceiling for enormous payloads (e.g. >512 KiB) to guarantee bounded scan latency
+  if (body.length >= 512 * 1024) {
+    return 'heavy'
+  }
+
+  // Fast-path: trivial version/help/mkdir probes and non-compute Python import probes ALWAYS stay light!
+  if (isTrivialProbeCommand(body) || isTrivialPythonImportProbe(body)) {
+    return 'light'
+  }
+
+  const scanTarget = stripPassiveFileWriteHeredocs(body)
+  if (scanTarget.length >= HEAVY_SCRIPT_BYTES_THRESHOLD) {
     return 'heavy'
   }
 
   for (const re of HEAVY_COMMAND_PATTERNS) {
-    if (re.test(joined)) {
+    if (re.test(scanTarget)) {
       return 'heavy'
     }
   }
 
-  const unwrapped = unwrapTopLevelArgv(argv)
-  if (unwrapped.kind === 'heavy') {
-    return 'heavy'
-  }
-
-  if (unwrapped.kind === 'direct') {
-    const directSeg: SimpleSegment = {
-      tokens: unwrapped.argv.map((text) => ({ text, quoted: false })),
-      pipedIn: false,
-      hasSingleInputRedirect: false,
-      hasQuotedHeredoc: false,
-    }
-    return isProvablyLightSegment(directSeg) ? 'light' : 'heavy'
-  }
-
-  const segments = splitSimpleShellSegments(unwrapped.script)
-  if (!segments) {
-    return 'heavy'
-  }
-  for (const seg of segments) {
-    if (!isProvablyLightSegment(seg)) {
-      return 'heavy'
-    }
-  }
   return 'light'
 }

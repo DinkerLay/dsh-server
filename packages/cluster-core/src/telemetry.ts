@@ -131,9 +131,13 @@ async function resolveContainerCgroupV2Dir(): Promise<string | null> {
     /(?:^|\/)(?:docker[-/]|containerd|kubepods|libpod|crio|dsh-protected\.slice|dsh-elastic\.slice)/.test(rel)
   if (!looksLikeContainerCgroup) return null
 
-  // Under Docker `cgroupns=private`, rel is `/` and `/sys/fs/cgroup` IS the container's own cgroup root.
+  // Under Docker `cgroupns=private`, rel is `/` (or `/daemon` after `CgroupV2ExecManager` moves
+  // the daemon PID into a leaf sub-cgroup so `exec/*` children can enable `subtree_control`).
+  // In both cases `/sys/fs/cgroup` IS the container's own cgroup root summing daemon + exec/*.
   // Under Docker `cgroupns=host`, rel is e.g. `/dsh-protected.slice/docker-<id>.scope` -> `/sys/fs/cgroup${rel}`.
-  const targetDir = rel === '/' ? '/sys/fs/cgroup' : `/sys/fs/cgroup${rel}`
+  const isPrivateSubtreeDaemon =
+    (hasDockerEnv || hasContainerEnv) && (rel === '/' || rel === '/daemon' || rel.startsWith('/daemon/'))
+  const targetDir = isPrivateSubtreeDaemon ? '/sys/fs/cgroup' : `/sys/fs/cgroup${rel}`
   try {
     await fs.access(`${targetDir}/cpu.stat`)
     return targetDir
@@ -348,6 +352,7 @@ export class ClusterNodeReporter {
   private prevContainerWallNs: bigint | null = null
   private lastContainerCpuPct = 0
   private lastContainerCpuCores = 0
+  private lastContainerCpuLimitCores: number | undefined = undefined
   private hbTimer: NodeJS.Timeout | null = null
   private metricsTimer: NodeJS.Timeout | null = null
   private latestSample: NodeMetricsSampleInput | null = null
@@ -363,7 +368,7 @@ export class ClusterNodeReporter {
 
   private resolvedCgroupDir: string | null | undefined = undefined
 
-  private async sampleContainerCpu(fallbackCores: number): Promise<{ pct: number; cores: number }> {
+  private async sampleContainerCpu(fallbackCores: number): Promise<{ pct: number; cores: number; limitCores?: number }> {
     const nowNs = process.hrtime.bigint()
     if (this.resolvedCgroupDir === undefined) {
       this.resolvedCgroupDir = await resolveContainerCgroupV2Dir()
@@ -372,6 +377,9 @@ export class ClusterNodeReporter {
       readCgroupV2CpuUsageUsec(this.resolvedCgroupDir),
       readCgroupV2EffectiveCpus(this.resolvedCgroupDir, fallbackCores),
     ])
+    if (this.resolvedCgroupDir) {
+      this.lastContainerCpuLimitCores = effectiveCpus
+    }
 
     if (cgUsec !== null) {
       if (this.prevContainerUsageUsec !== null && this.prevContainerWallNs !== null) {
@@ -389,7 +397,7 @@ export class ClusterNodeReporter {
         this.prevContainerUsageUsec = cgUsec
         this.prevContainerWallNs = nowNs
       }
-      return { pct: this.lastContainerCpuPct, cores: this.lastContainerCpuCores }
+      return { pct: this.lastContainerCpuPct, cores: this.lastContainerCpuCores, limitCores: this.lastContainerCpuLimitCores }
     }
 
     // Fallback for non-cgroup2 hosts (macOS / dev): use process.cpuUsage()
@@ -412,7 +420,7 @@ export class ClusterNodeReporter {
       this.prevProcCpuUsage = procNow
       this.prevContainerWallNs = nowNs
     }
-    return { pct: this.lastContainerCpuPct, cores: this.lastContainerCpuCores }
+    return { pct: this.lastContainerCpuPct, cores: this.lastContainerCpuCores, limitCores: this.lastContainerCpuLimitCores }
   }
 
   async start(): Promise<void> {
@@ -544,6 +552,7 @@ export class ClusterNodeReporter {
       cpuPct: sample.hostCpuPct,
       containerCpuPct: containerCpu.pct,
       containerCpuCores: containerCpu.cores,
+      ...(containerCpu.limitCores !== undefined ? { containerCpuLimitCores: containerCpu.limitCores } : {}),
       load1m: sample.load1m,
       memTotalMb: sample.memTotalMb,
       memUsedMb: sample.memUsedMb,

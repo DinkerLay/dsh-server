@@ -353,7 +353,32 @@ run_bwrap() {
     --new-session \
     "$@"
 
-  # Optional Linux cgroup v2 hard memory & tasks ceiling via systemd-run --user --scope
+  # Native per-execution Linux cgroup v2 enrollment (INV-S2):
+  # Writing `$$` before `exec bwrap` places bwrap and its entire descendant tree inside the
+  # pre-configured `/sys/fs/cgroup/exec/<execId>` cgroup (cpu.max, memory.max, pids.max, oom.group=1)
+  # with ZERO spawn race window; `--clearenv` ensures tenant code never sees DSH_EXEC_CGROUP_DIR.
+  if [ -n "${DSH_EXEC_CGROUP_DIR:-}" ]; then
+    _cg_canon="$(realpath -m -- "$DSH_EXEC_CGROUP_DIR")"
+    case "$_cg_canon" in
+      /sys/fs/cgroup/exec/*)
+        if [ -L "$_cg_canon" ] || [ -L "$_cg_canon/cgroup.procs" ] || [ ! -d "$_cg_canon" ] || [ ! -w "$_cg_canon/cgroup.procs" ]; then
+          printf 'dsh-sandbox: invalid or unwritable exec cgroup directory (%s)\n' "$_cg_canon" >&2
+          exit 126
+        fi
+        if ! printf '%s\n' "$$" > "$_cg_canon/cgroup.procs"; then
+          printf 'dsh-sandbox: failed to enroll pid into exec cgroup (%s)\n' "$_cg_canon" >&2
+          exit 126
+        fi
+        ;;
+      *)
+        printf 'dsh-sandbox: refusing exec cgroup outside /sys/fs/cgroup/exec (%s)\n' "$_cg_canon" >&2
+        exit 126
+        ;;
+    esac
+    exec bwrap "$@"
+  fi
+
+  # Optional Linux cgroup v2 hard memory & tasks ceiling via systemd-run --user --scope (bare-metal fallback)
   MAX_MEM_MB="${DSH_SANDBOX_MAX_MEMORY_MB:-1024}"
   if [ "${DSH_SANDBOX_CGROUP_MEMORY:-auto}" != "false" ] && [ -x /usr/bin/systemd-run ] && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
     exec /usr/bin/systemd-run --user --scope --quiet \

@@ -597,6 +597,8 @@ async function runRealisticMultiTurnSession(opts: {
     let wsFatalError: string | null = null
     let resolveReady: ((err?: string) => void) | null = null
 
+    const TOOL_INFRA_FAILURE_MARKER = '[MOCK_LLM_TOOL_INFRA_FAILURE]'
+
     interface ActiveTurnState {
       turnIdx: number
       turnNumber: number
@@ -615,6 +617,8 @@ async function runRealisticMultiTurnSession(opts: {
       observedTail: TailWindowBuffer
       currentStepStreamText: string
       lastAssistantMessageText: string
+      sandboxInfraError?: string
+      streamTail: string
       settled: boolean
       resolve: (outcome: { passed: boolean; error?: string; integrityOk: boolean }) => void
       touchActivity: () => void
@@ -622,11 +626,30 @@ async function runRealisticMultiTurnSession(opts: {
     let activeTurn: ActiveTurnState | null = null
     const stateGuard = createStateStreamGuard()
 
+    const inspectTextForInfraFailure = (t: ActiveTurnState, snippet: string) => {
+      if (!snippet) return
+      const idx = snippet.indexOf(TOOL_INFRA_FAILURE_MARKER)
+      if (idx === -1) return
+      const rawLine = snippet
+        .slice(idx, idx + 240)
+        .replace(/\\n/g, ' ')
+        .replace(/[\r\n]+/g, ' ')
+        .trim()
+      const candidate = `sandbox_infra_error: ${rawLine}`
+      // Allow upgrading an early truncated streaming chunk with the full diagnostic from `assistant/message` (P1-6)
+      if (!t.sandboxInfraError || candidate.length > t.sandboxInfraError.length) {
+        t.sandboxInfraError = candidate
+      }
+    }
+
     const evaluateTurnState = (
       t: ActiveTurnState,
     ): { ready: boolean; passed: boolean; integrityOk: boolean; error?: string } => {
       if (t.turnEndError) {
         return { ready: true, passed: false, integrityOk: false, error: t.turnEndError }
+      }
+      if (t.sandboxInfraError) {
+        return { ready: true, passed: false, integrityOk: false, error: t.sandboxInfraError }
       }
       if (t.turnEndKind && t.turnEndKind !== 'completed' && t.turnEndKind !== 'max-tokens') {
         return { ready: true, passed: false, integrityOk: false, error: `turn/end:${t.turnEndKind}` }
@@ -699,7 +722,12 @@ async function runRealisticMultiTurnSession(opts: {
           return
         }
         // Fallback: if turn cleanly completed with real assistant output and no error
-        if (!turnRef.expectedMarker && !turnRef.turnEndError && turnRef.assistantFrames > 0) {
+        if (
+          !turnRef.expectedMarker &&
+          !turnRef.turnEndError &&
+          !turnRef.sandboxInfraError &&
+          turnRef.assistantFrames > 0
+        ) {
           if (opts.verifySseIntegrity) {
             const check = verifyTurnSseIntegrity(
               turnRef.lastAssistantMessageText,
@@ -725,6 +753,7 @@ async function runRealisticMultiTurnSession(opts: {
             integrityOk: false,
             error:
               turnRef.turnEndError ??
+              turnRef.sandboxInfraError ??
               finalEv.error ??
               `Turn finished without assistant output (turnEnd=${turnRef.turnEndKind ?? 'none'}, frames=${turnRef.assistantFrames})`,
           },
@@ -888,6 +917,7 @@ async function runRealisticMultiTurnSession(opts: {
           if (frameObj && String(frameObj.type ?? '').toLowerCase() === 'start') {
             // Reset partial streamed text on retry attempts so Attempt 1 cannot contaminate Attempt 2 integrity (R4-P2-1)
             activeTurn.currentStepStreamText = ''
+            activeTurn.streamTail = ''
           }
           const isContentFrame = isAssistantStreamContentFrame(val.frame)
           if (isContentFrame) {
@@ -900,6 +930,8 @@ async function runRealisticMultiTurnSession(opts: {
             const deltaText = extractAssistantStreamTextDelta(val.frame)
             if (deltaText) {
               activeTurn.currentStepStreamText += deltaText
+              activeTurn.streamTail = (activeTurn.streamTail + deltaText).slice(-1024)
+              inspectTextForInfraFailure(activeTurn, activeTurn.streamTail)
             }
           }
           if (activeTurn.expectedMarker && val.frame) {
@@ -931,6 +963,9 @@ async function runRealisticMultiTurnSession(opts: {
           const msgText = extractAssistantMessageText(evObj)
           if (msgText) {
             activeTurn.lastAssistantMessageText = msgText
+            inspectTextForInfraFailure(activeTurn, msgText)
+          } else {
+            inspectTextForInfraFailure(activeTurn, JSON.stringify(evObj))
           }
           if (graceTimer) {
             const evRes = evaluateTurnState(activeTurn)
@@ -947,11 +982,13 @@ async function runRealisticMultiTurnSession(opts: {
           // Reset per-step text accumulators so intermediate tool-step prose cannot contaminate final stop integrity
           activeTurn.currentStepStreamText = ''
           activeTurn.lastAssistantMessageText = ''
+          activeTurn.streamTail = ''
         } else if (evType === 'tool/result' || (evType.includes('tool') && evType.includes('result'))) {
           const surfaceOp = evObj.surfaceOp as { op?: string } | undefined
           if (surfaceOp?.op !== 'replace') {
             activeTurn.currentStepStreamText = ''
             activeTurn.lastAssistantMessageText = ''
+            activeTurn.streamTail = ''
             if (isToolResultError(evObj)) {
               toolErrorsObserved++
               activeTurn.turnToolErrors++
@@ -1093,6 +1130,7 @@ async function runRealisticMultiTurnSession(opts: {
           observedTail: createTailWindowBuffer(32_768),
           currentStepStreamText: '',
           lastAssistantMessageText: '',
+          streamTail: '',
           settled: false,
           resolve,
           touchActivity: armStallTimer,

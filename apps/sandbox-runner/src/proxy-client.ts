@@ -106,7 +106,9 @@ async function resolveSandboxEndpoints(
   if (redisUrl) {
     const bus = new RedisClusterBus(redisUrl)
     try {
-      const nodes = await bus.pickSandboxCandidates({ profile, allowLightFallbackToHeavy: true })
+      const allowLightFallbackToHeavy =
+        (process.env.DSH_SANDBOX_LIGHT_SPILLOVER_HEAVY ?? 'false').trim().toLowerCase() === 'true'
+      const nodes = await bus.pickSandboxCandidates({ profile, allowLightFallbackToHeavy })
       if (nodes.length > 0) return nodes.map((n) => n.endpointUrl)
       if (profile === 'heavy') {
         throw new Error('No online heavy sandbox nodes available in Redis cluster bus')
@@ -120,12 +122,34 @@ async function resolveSandboxEndpoints(
 
 type AttemptOutcome =
   | { kind: 'done'; code: number }
-  | { kind: 'retryable'; status?: number; reason: string }
+  | { kind: 'retryable'; status?: number; retryAfterMs?: number; reason: string }
   | { kind: 'fatal'; code: number; reason: string }
 
 function getHandshakeTimeoutMs(): number {
   const raw = Number(process.env.DSH_SANDBOX_HANDSHAKE_TIMEOUT_MS ?? 2_500)
   return Number.isFinite(raw) && raw >= 200 && raw <= 15_000 ? Math.floor(raw) : 2_500
+}
+
+function getRetryBudgetMs(): number {
+  const raw = process.env.DSH_SANDBOX_RETRY_BUDGET_MS
+  if (raw === undefined || raw.trim() === '') return 25_000
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n < 0) return 25_000
+  return Math.min(120_000, Math.floor(n))
+}
+
+function parseRetryAfterHeaderMs(headers: http.IncomingHttpHeaders): number | undefined {
+  const rawMs = headers['x-dsh-retry-after-ms']
+  if (typeof rawMs === 'string' && rawMs.trim()) {
+    const n = Number(rawMs.trim())
+    if (Number.isFinite(n) && n >= 50) return Math.min(5_000, Math.round(n))
+  }
+  const rawSec = headers['retry-after']
+  if (typeof rawSec === 'string' && rawSec.trim()) {
+    const s = Number(rawSec.trim())
+    if (Number.isFinite(s) && s > 0) return Math.min(5_000, Math.round(s * 1_000))
+  }
+  return undefined
 }
 
 function parseEndpointUrl(raw: string): URL | null {
@@ -159,7 +183,7 @@ async function tryEndpointOnce(params: {
 }): Promise<AttemptOutcome> {
   const target = parseEndpointUrl(params.endpoint)
   if (!target) {
-    return { kind: 'retryable', reason: `invalid endpoint URL (${params.endpoint})` }
+    return { kind: 'fatal', code: 126, reason: `invalid endpoint URL (${params.endpoint})` }
   }
   const authHeaders = buildServiceAuthHeaders()
   const handshakeTimeoutMs = getHandshakeTimeoutMs()
@@ -218,12 +242,14 @@ async function tryEndpointOnce(params: {
       const status = res.statusCode ?? 0
       const retryableHdr = String(res.headers['x-dsh-retryable'] ?? '').trim() === '1'
       const reasonHdr = String(res.headers['x-dsh-queue-reason'] ?? '')
+      const retryAfterMs = parseRetryAfterHeaderMs(res.headers)
       res.resume()
       req.destroy()
       if (retryableHdr || status === 503 || status === 429 || status === 409) {
         finish({
           kind: 'retryable',
           status,
+          retryAfterMs,
           reason: `HTTP ${status}${reasonHdr ? ` (${reasonHdr})` : ''}`,
         })
       } else {
@@ -369,30 +395,81 @@ export async function runSandboxProxy(rawArgv: string[]): Promise<number> {
   const specHeader = Buffer.from(JSON.stringify(spec), 'utf8').toString('base64')
   const cwdB64 = Buffer.from(cwd, 'utf8').toString('base64')
 
+  const retryBudgetMs = getRetryBudgetMs()
+  const retryDeadlineMs = Date.now() + retryBudgetMs
   let lastErr = 'no sandbox candidates available'
+  let abortedBySignal = 0
 
-  // Pass 1 (Fast Work-Stealing Probe): when multiple candidates exist, probe for an immediately free slot first.
-  if (endpoints.length > 1) {
+  const sleepInterruptible = (ms: number): Promise<boolean> =>
+    new Promise((resolve) => {
+      if (abortedBySignal > 0) {
+        resolve(false)
+        return
+      }
+      const onSig = (sig: NodeJS.Signals) => {
+        abortedBySignal = sig === 'SIGINT' ? 2 : 15
+        cleanup()
+        resolve(false)
+      }
+      const timer = setTimeout(() => {
+        cleanup()
+        resolve(true)
+      }, Math.max(0, ms))
+      const cleanup = () => {
+        clearTimeout(timer)
+        process.off('SIGINT', onSig)
+        process.off('SIGTERM', onSig)
+      }
+      process.once('SIGINT', onSig)
+      process.once('SIGTERM', onSig)
+    })
+
+  for (let round = 0; round < 100; round++) {
+    let sawTransientBackpressure = false
+    let minRetryAfterMs = 0
+
+    // Pass 1 (Fast Work-Stealing Probe): when multiple candidates exist, probe for an immediately free slot first.
+    if (endpoints.length > 1) {
+      for (const ep of endpoints) {
+        const res = await tryEndpointOnce({ endpoint: ep, specHeader, cwdB64, probeOnly: true })
+        if (res.kind === 'done') return res.code
+        if (res.kind === 'fatal') {
+          process.stderr.write(`dsh-sandbox-proxy: remote sandbox (${ep}) rejected stream: ${res.reason}\n`)
+          return res.code
+        }
+        lastErr = `${ep}: ${res.reason}`
+      }
+    }
+
+    // Pass 2 (Fair Queue Admission): enter the least-loaded non-full candidate's per-user RR queue.
     for (const ep of endpoints) {
-      const res = await tryEndpointOnce({ endpoint: ep, specHeader, cwdB64, probeOnly: true })
+      const res = await tryEndpointOnce({ endpoint: ep, specHeader, cwdB64, probeOnly: false })
       if (res.kind === 'done') return res.code
       if (res.kind === 'fatal') {
         process.stderr.write(`dsh-sandbox-proxy: remote sandbox (${ep}) rejected stream: ${res.reason}\n`)
         return res.code
       }
       lastErr = `${ep}: ${res.reason}`
+      if (res.status !== 409) {
+        sawTransientBackpressure = true
+        if (res.retryAfterMs && (minRetryAfterMs === 0 || res.retryAfterMs < minRetryAfterMs)) {
+          minRetryAfterMs = res.retryAfterMs
+        }
+      }
     }
-  }
 
-  // Pass 2 (Fair Queue Admission): enter the least-loaded non-full candidate's per-user RR queue.
-  for (const ep of endpoints) {
-    const res = await tryEndpointOnce({ endpoint: ep, specHeader, cwdB64, probeOnly: false })
-    if (res.kind === 'done') return res.code
-    if (res.kind === 'fatal') {
-      process.stderr.write(`dsh-sandbox-proxy: remote sandbox (${ep}) rejected stream: ${res.reason}\n`)
-      return res.code
+    const remMs = retryDeadlineMs - Date.now()
+    if (!sawTransientBackpressure || retryBudgetMs <= 0 || remMs <= 50) {
+      break
     }
-    lastErr = `${ep}: ${res.reason}`
+    const expMs = Math.min(3_500, 300 * 2 ** Math.min(round, 4))
+    const baseMs = Math.max(expMs, minRetryAfterMs)
+    const jitterMs = Math.floor(Math.random() * Math.max(50, Math.floor(baseMs * 0.3)))
+    const delayMs = Math.min(remMs, baseMs + jitterMs)
+    const ok = await sleepInterruptible(delayMs)
+    if (!ok) {
+      return 128 + (abortedBySignal || 15)
+    }
   }
 
   process.stderr.write(`dsh-sandbox-proxy: all sandbox candidates (${endpoints.length}) busy/unavailable (${lastErr})\n`)

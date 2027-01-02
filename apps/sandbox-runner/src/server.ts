@@ -22,6 +22,7 @@ import { SandboxExecutionQueue } from '@dsh-server/quota'
 import { assertPathInsideRoot, isBwrapAvailable } from '@dsh-server/sandbox'
 import { createPgPool, type ClusterNodeStatus } from '@dsh-server/storage-pg'
 import { encodeFrame, FrameDecoder, FrameType, type SandboxStreamSpec } from './protocol.js'
+import { CgroupV2ExecManager, type ExecCgroupHandle } from './cgroup-exec.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const DEFAULT_BWRAP_SCRIPT = path.resolve(__dirname, '../../../packages/sandbox/scripts/bwrap-runner.sh')
@@ -30,6 +31,7 @@ const SAFE_USER_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/
 interface ActiveExecution {
   record: LiveSandboxExecRecord
   child: ChildProcess | null
+  cgroup: ExecCgroupHandle | null
   socket: Duplex
   killed: boolean
 }
@@ -45,11 +47,18 @@ export interface SandboxRunnerServerOptions {
   redisUrl?: string
   databaseUrl?: string
   bwrapScript?: string
+  cgroupRootDir?: string
   maxConcurrentGlobal?: number
   maxConcurrentPerUser?: number
   maxQueued?: number
   queueTimeoutMs?: number
   queueWaitWindowMs?: number
+  execCpuQuotaPct?: number
+  execMemoryMaxMb?: number
+  execPidsMax?: number
+  lightDemoteAfterMs?: number
+  lightDemoteCpuQuotaPct?: number
+  lightDemoteCpuWeight?: number
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -90,15 +99,42 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
     : parseSandboxProfile(process.env.DSH_SANDBOX_PROFILE ?? 'heavy')
   const bwrapScript = opts.bwrapScript ?? DEFAULT_BWRAP_SCRIPT
   const bwrapOk = isBwrapAvailable()
-  const defaultGlobal = sandboxProfile === 'light' ? 24 : 8
-  const defaultPerUser = sandboxProfile === 'light' ? 10 : 4
-  const defaultQueued = sandboxProfile === 'light' ? 128 : 64
+  const defaultGlobal = sandboxProfile === 'light' ? 16 : 6
+  const defaultPerUser = sandboxProfile === 'light' ? 4 : 1
+  const defaultQueued = sandboxProfile === 'light' ? 64 : 48
+  const defaultQueueTimeout = sandboxProfile === 'light' ? 30_000 : 60_000
   const initialGlobal = opts.maxConcurrentGlobal ?? Number(process.env.DSH_SANDBOX_MAX_CONCURRENT_EXEC ?? defaultGlobal)
   const initialPerUser = opts.maxConcurrentPerUser ?? Number(process.env.DSH_SANDBOX_MAX_CONCURRENT_PER_USER ?? defaultPerUser)
   const initialQueued = opts.maxQueued ?? Number(process.env.DSH_SANDBOX_MAX_QUEUED ?? defaultQueued)
-  const initialQueueTimeout = opts.queueTimeoutMs ?? Number(process.env.DSH_SANDBOX_QUEUE_TIMEOUT_MS ?? 60_000)
+  const initialQueueTimeout = opts.queueTimeoutMs ?? Number(process.env.DSH_SANDBOX_QUEUE_TIMEOUT_MS ?? defaultQueueTimeout)
   const rawWaitWindow = opts.queueWaitWindowMs ?? Number(process.env.DSH_SANDBOX_QUEUE_WAIT_WINDOW_MS ?? 60_000)
   const queueWaitWindowMs = Number.isFinite(rawWaitWindow) && rawWaitWindow >= 50 ? rawWaitWindow : 60_000
+
+  const rawExecCpuPct =
+    opts.execCpuQuotaPct ?? Number(process.env.DSH_SANDBOX_EXEC_CPU_QUOTA_PCT ?? (sandboxProfile === 'light' ? 50 : 100))
+  const execCpuQuotaPct = Number.isFinite(rawExecCpuPct) && rawExecCpuPct >= 10 ? Math.round(rawExecCpuPct) : sandboxProfile === 'light' ? 50 : 100
+  const rawExecMemMb =
+    opts.execMemoryMaxMb ?? Number(process.env.DSH_SANDBOX_MAX_MEMORY_MB ?? (sandboxProfile === 'light' ? 512 : 1024))
+  const execMemoryMaxMb = Number.isFinite(rawExecMemMb) && rawExecMemMb >= 64 ? Math.round(rawExecMemMb) : sandboxProfile === 'light' ? 512 : 1024
+  const rawExecPids =
+    opts.execPidsMax ?? Number(process.env.DSH_SANDBOX_MAX_PROCS ?? (sandboxProfile === 'light' ? 32 : 64))
+  const execPidsMax = Number.isFinite(rawExecPids) && rawExecPids >= 8 ? Math.round(rawExecPids) : sandboxProfile === 'light' ? 32 : 64
+
+  const rawLightDemoteMs =
+    opts.lightDemoteAfterMs ?? Number(process.env.DSH_SANDBOX_LIGHT_DEMOTE_MS ?? (sandboxProfile === 'light' ? 2_000 : 0))
+  const lightDemoteAfterMs = Number.isFinite(rawLightDemoteMs) && rawLightDemoteMs > 0 ? Math.round(rawLightDemoteMs) : 0
+  const rawLightDemoteCpuPct =
+    opts.lightDemoteCpuQuotaPct ?? Number(process.env.DSH_SANDBOX_LIGHT_DEMOTE_CPU_QUOTA_PCT ?? 25)
+  const lightDemoteCpuQuotaPct = Number.isFinite(rawLightDemoteCpuPct) && rawLightDemoteCpuPct >= 10 ? Math.round(rawLightDemoteCpuPct) : 25
+  const rawLightDemoteWeight =
+    opts.lightDemoteCpuWeight ?? Number(process.env.DSH_SANDBOX_LIGHT_DEMOTE_CPU_WEIGHT ?? 15)
+  const lightDemoteCpuWeight = Number.isFinite(rawLightDemoteWeight) && rawLightDemoteWeight >= 1 ? Math.round(rawLightDemoteWeight) : 15
+
+  const cgroupMgr = new CgroupV2ExecManager({ rootDir: opts.cgroupRootDir })
+  const cgroupEnabled = await cgroupMgr.init()
+  console.log(
+    `[sandbox-runner] ${opts.nodeId} cgroup v2 per-exec isolation: enabled=${cgroupEnabled} controllers=[${cgroupMgr.controllers.join(',')}] limits(cpu=${execCpuQuotaPct}% mem=${execMemoryMaxMb}M pids=${execPidsMax}${lightDemoteAfterMs > 0 ? ` lightDemote=${lightDemoteAfterMs}ms->${lightDemoteCpuQuotaPct}%/w${lightDemoteCpuWeight}` : ''})`,
+  )
 
   const pool = opts.databaseUrl ? createPgPool({ connectionString: opts.databaseUrl, max: 6 }) : null
   const bus = opts.redisUrl ? new RedisClusterBus(opts.redisUrl) : null
@@ -106,7 +142,8 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
   let nodeStatus: ClusterNodeStatus = 'online'
   let totalCompleted = 0
   let totalExitedNonZero = 0
-  let totalInfraFailed = 0
+  /** Genuine execution/container/bwrap/OOM failures strictly excluding queue timeouts & 429 rejections (INV-S4). */
+  let totalExecInfraFailed = 0
   const active = new Map<string, ActiveExecution>()
   const recent: LiveSandboxExecRecord[] = []
   const queueWaitSamples: Array<{ ts: number; waitMs: number }> = []
@@ -114,7 +151,7 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
     maxConcurrentGlobal: initialGlobal,
     maxConcurrentPerUser: initialPerUser,
     maxQueuedGlobal: initialQueued,
-    queueTimeoutMs: Number.isFinite(initialQueueTimeout) && initialQueueTimeout >= 100 ? initialQueueTimeout : 60_000,
+    queueTimeoutMs: Number.isFinite(initialQueueTimeout) && initialQueueTimeout >= 100 ? initialQueueTimeout : defaultQueueTimeout,
   })
 
   const pruneQueueWaitSamples = (now = Date.now()): void => {
@@ -137,6 +174,14 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
     const sorted = queueWaitSamples.map((s) => s.waitMs).sort((a, b) => a - b)
     const idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))
     return sorted[idx] ?? 0
+  }
+
+  const computeRetryAfterMs = (): number => {
+    const w95 = getQueueWaitP95Ms()
+    if (w95 >= 10_000) return 2_000
+    if (w95 >= 2_500) return 1_200
+    if (w95 >= 500) return 700
+    return 400
   }
 
   const applyDynamicLimits = (patch: {
@@ -200,6 +245,9 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
     safeWrite(entry.socket, encodeFrame(FrameType.ERROR, 'Terminated by cluster administrator'))
     safeWrite(entry.socket, encodeFrame(FrameType.EXIT, JSON.stringify({ code: 137, signal: 'SIGKILL' })))
     safeEnd(entry.socket)
+    if (entry.cgroup) {
+      void entry.cgroup.killAll()
+    }
     if (entry.child && entry.child.pid) {
       try {
         process.kill(-entry.child.pid, 'SIGKILL')
@@ -230,6 +278,8 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
             sandboxProfile,
             status: nodeStatus,
             bwrapAvailable: bwrapOk,
+            cgroupV2: cgroupMgr.stats,
+            execLimits: { cpuQuotaPct: execCpuQuotaPct, memoryMaxMb: execMemoryMaxMb, pidsMax: execPidsMax },
             running: qSnap.running,
             queued: qSnap.queued,
             queuedUsers: qSnap.queuedUsers,
@@ -239,7 +289,8 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
             totalRejectedFull: qSnap.totalRejectedFull,
             totalCompleted,
             totalExitedNonZero,
-            totalInfraFailed,
+            totalExecInfraFailed,
+            totalInfraFailed: totalExecInfraFailed + qSnap.totalTimedOut,
             queueWaitP95Ms: getQueueWaitP95Ms(),
             limits: qSnap.limits,
             uptimeSec: Math.round(process.uptime()),
@@ -258,6 +309,7 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
             nodeId: opts.nodeId,
             sandboxProfile,
             status: nodeStatus,
+            cgroupV2: cgroupMgr.stats,
             running: [...active.values()].map((a) => a.record),
             recent: recent.slice(0, 40),
             queued: qSnap.queued,
@@ -266,7 +318,8 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
             totalRejectedFull: qSnap.totalRejectedFull,
             totalCompleted,
             totalExitedNonZero,
-            totalInfraFailed,
+            totalExecInfraFailed,
+            totalInfraFailed: totalExecInfraFailed + qSnap.totalTimedOut,
             queueWaitP95Ms: getQueueWaitP95Ms(),
             limits: qSnap.limits,
           })
@@ -412,8 +465,10 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
     }
     if (!execQueue.canStart(spec.userId, false) && !execQueue.canEnqueue()) {
       execQueue.recordRejectedFull()
+      const retryAfterMs = computeRetryAfterMs()
+      const retryAfterSec = Math.max(1, Math.ceil(retryAfterMs / 1000))
       socket.end(
-        'HTTP/1.1 429 Too Many Requests\r\nX-Dsh-Retryable: 1\r\nX-Dsh-Queue-Reason: full\r\nConnection: close\r\n\r\n',
+        `HTTP/1.1 429 Too Many Requests\r\nX-Dsh-Retryable: 1\r\nX-Dsh-Queue-Reason: full\r\nRetry-After: ${retryAfterSec}\r\nX-Dsh-Retry-After-Ms: ${retryAfterMs}\r\nConnection: close\r\n\r\n`,
       )
       return
     }
@@ -452,6 +507,7 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
     const abortCtrl = new AbortController()
     let clientClosed = socket.destroyed || socket.readableEnded
     let spawnedChild: ChildProcess | null = null
+    let execCgroup: ExecCgroupHandle | null = null
     let frameDispatcher: ((chunk: Buffer) => void) | null = null
     const earlyChunks: Buffer[] = head.length > 0 ? [Buffer.from(head)] : []
     let earlyBytes = head.length
@@ -476,10 +532,13 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
             // already exited
           }
         }
-        // Escalate to SIGKILL after 3s if child traps/ignores SIGTERM so sandbox slots never leak (P1-5)
+        // Escalate to SIGKILL + atomic cgroup.kill after 3s if child traps/ignores SIGTERM (P1-5 + INV-S2)
         if (!killEscalationTimer) {
           killEscalationTimer = setTimeout(() => {
             killEscalationTimer = null
+            if (execCgroup) {
+              void execCgroup.killAll()
+            }
             if (spawnedChild && spawnedChild.exitCode === null && spawnedChild.signalCode === null) {
               try {
                 process.kill(-pid, 'SIGKILL')
@@ -494,6 +553,8 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
           }, 3_000)
           killEscalationTimer.unref()
         }
+      } else if (execCgroup) {
+        void execCgroup.killAll()
       }
     }
     const onSocketClosed = () => {
@@ -528,11 +589,13 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
         recordQueueWait(Date.now() - enqueuedAt)
       } catch (err) {
         recordQueueWait(Date.now() - enqueuedAt)
-        const isClientAbort = clientClosed || abortCtrl.signal.aborted
+        const errCode = (err as { code?: string } | null)?.code
+        const isClientAbort = clientClosed || abortCtrl.signal.aborted || errCode === 'SANDBOX_QUEUE_ABORTED'
+        const isQueueBackpressure = errCode === 'SANDBOX_QUEUE_TIMEOUT' || errCode === 'SANDBOX_QUEUE_FULL'
         record.status = isClientAbort ? 'killed' : 'failed'
         record.exitCode = isClientAbort ? 130 : 126
         record.errorMessage = err instanceof Error ? err.message : String(err)
-        if (!isClientAbort) totalInfraFailed++
+        if (!isClientAbort && !isQueueBackpressure) totalExecInfraFailed++
         record.updatedAt = new Date().toISOString()
         syncExecToRedis(record, 60)
         recordRecent(record)
@@ -540,6 +603,14 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
         safeWrite(socket, encodeFrame(FrameType.EXIT, JSON.stringify({ code: record.exitCode, signal: null })))
         safeEnd(socket)
         return
+      }
+
+      let lightDemoteTimer: NodeJS.Timeout | null = null
+      const clearLightDemote = () => {
+        if (lightDemoteTimer) {
+          clearTimeout(lightDemoteTimer)
+          lightDemoteTimer = null
+        }
       }
 
       try {
@@ -558,6 +629,30 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
         await fs.mkdir(expectedUserWs, { recursive: true, mode: 0o750 })
 
         if (clientClosed || socket.destroyed || socket.readableEnded) {
+          releaseSlot()
+          releaseSlot = null
+          record.status = 'killed'
+          record.exitCode = 130
+          record.updatedAt = new Date().toISOString()
+          syncExecToRedis(record, 60)
+          recordRecent(record)
+          return
+        }
+
+        // Allocate ephemeral per-execution Linux cgroup v2 leaf (INV-S2)
+        execCgroup = await cgroupMgr.allocate(execId, {
+          cpuQuotaPct: execCpuQuotaPct,
+          cpuWeight: 100,
+          memoryMaxMb: execMemoryMaxMb,
+          pidsMax: execPidsMax,
+        })
+
+        // P1-7: Client may have disconnected while awaiting cgroup creation -> cleanup cleanly without spawning bwrap
+        if (clientClosed || socket.destroyed || socket.readableEnded) {
+          if (execCgroup) {
+            await execCgroup.cleanup()
+            execCgroup = null
+          }
           releaseSlot()
           releaseSlot = null
           record.status = 'killed'
@@ -605,12 +700,13 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
             DSH_HOME: path.resolve(opts.dshHome),
             DSH_USERS_ROOT: usersRootCanon,
             DSH_SANDBOX_ALLOW_NETWORK: spec.allowNetwork ? 'true' : 'false',
-            DSH_SANDBOX_MAX_MEMORY_MB:
-              process.env.DSH_SANDBOX_MAX_MEMORY_MB ?? (sandboxProfile === 'light' ? '512' : '1024'),
-            DSH_SANDBOX_MAX_CPU_SEC: process.env.DSH_SANDBOX_MAX_CPU_SEC ?? '120',
-            DSH_SANDBOX_MAX_PROCS: process.env.DSH_SANDBOX_MAX_PROCS ?? '64',
+            DSH_SANDBOX_MAX_MEMORY_MB: String(execMemoryMaxMb),
+            DSH_SANDBOX_MAX_CPU_SEC: process.env.DSH_SANDBOX_MAX_CPU_SEC ?? (sandboxProfile === 'light' ? '30' : '120'),
+            DSH_SANDBOX_MAX_PROCS: String(execPidsMax),
             DSH_SANDBOX_MAX_FILE_BYTES: process.env.DSH_SANDBOX_MAX_FILE_BYTES ?? '268435456',
-            DSH_SANDBOX_NODE_MAX_OLD_SPACE_MB: process.env.DSH_SANDBOX_NODE_MAX_OLD_SPACE_MB ?? '512',
+            DSH_SANDBOX_NODE_MAX_OLD_SPACE_MB:
+              process.env.DSH_SANDBOX_NODE_MAX_OLD_SPACE_MB ?? (sandboxProfile === 'light' ? '256' : '512'),
+            ...(execCgroup ? { DSH_EXEC_CGROUP_DIR: execCgroup.dir } : {}),
           },
         })
         spawnedChild = child
@@ -619,9 +715,23 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
         record.status = 'running'
         record.updatedAt = new Date().toISOString()
 
-        const entry: ActiveExecution = { record, child, socket, killed: false }
+        const entry: ActiveExecution = { record, child, cgroup: execCgroup, socket, killed: false }
         active.set(execId, entry)
         syncExecToRedis(record, 300)
+
+        // MLFQ runtime demotion for Light pool (INV-S2): if a command routed to `light`
+        // runs longer than `lightDemoteAfterMs` (default 2s), dynamically lower its cgroup
+        // cpu.weight & cpu.max so disguised compute jobs cannot head-of-line block 50ms commands.
+        if (sandboxProfile === 'light' && lightDemoteAfterMs > 0 && execCgroup) {
+          const cgRef = execCgroup
+          lightDemoteTimer = setTimeout(() => {
+            lightDemoteTimer = null
+            if (active.has(execId) && !entry.killed) {
+              void cgRef.demote(lightDemoteCpuQuotaPct, lightDemoteCpuWeight)
+            }
+          }, lightDemoteAfterMs)
+          lightDemoteTimer.unref()
+        }
 
         if (clientClosed || socket.destroyed) {
           entry.killed = true
@@ -647,6 +757,9 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
             child.stdin.end()
           } else if (type === FrameType.SIGNAL && child.pid) {
             const sig = (payload.toString('utf8') || 'SIGTERM') as NodeJS.Signals
+            if (sig === 'SIGKILL' && execCgroup) {
+              void execCgroup.killAll()
+            }
             try {
               process.kill(-child.pid, sig)
             } catch {
@@ -681,55 +794,76 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
         const finish = (code: number | null, signal: NodeJS.Signals | null, errMsg?: string) => {
           clearInterval(keepAlive)
           clearKillEscalation()
+          clearLightDemote()
           if (!active.delete(execId)) return
-          releaseSlot?.()
-          releaseSlot = null
 
-          const wasCancelled = entry.killed || clientClosed
-          record.exitCode = wasCancelled ? (clientClosed ? 130 : 137) : code
-          record.durationMs = Date.now() - new Date(record.startedAt).getTime()
-          record.updatedAt = new Date().toISOString()
-          if (wasCancelled) {
-            record.status = 'killed'
-          } else if (errMsg || code === 126 || code === 137 || signal === 'SIGKILL' || signal === 'SIGXCPU') {
-            // Genuine sandbox infra/resource failure: spawn error, wrapper refusal (126), OOM (SIGKILL/137), or CPU cap (SIGXCPU) (P1-5)
-            record.status = 'failed'
-            record.errorMessage =
-              errMsg ??
-              (signal
-                ? `sandbox terminated by ${signal} (OOM/CPU limit)`
-                : code === 137
-                  ? 'sandbox killed (exit 137 / OOM)'
-                  : 'bwrap sandbox setup failure (exit 126)')
-            totalInfraFailed++
-          } else if (code === 0 || (code === null && !signal)) {
-            record.status = 'completed'
-            totalCompleted++
-          } else {
-            // Sandbox executed cleanly; user command itself returned a non-zero exit code (e.g. exit 1 / 127)
-            record.status = 'exited_nonzero'
-            totalExitedNonZero++
-          }
-          syncExecToRedis(record, 60)
-          recordRecent(record)
+          const cgToClean = execCgroup
+          execCgroup = null
 
-          if (!wasCancelled) {
-            if (errMsg) safeWrite(socket, encodeFrame(FrameType.ERROR, errMsg))
-            safeWrite(socket, encodeFrame(FrameType.EXIT, JSON.stringify({ code: code ?? 1, signal })))
-            safeEnd(socket)
-          }
+          void (async () => {
+            const oomKilled = cgToClean ? await cgToClean.wasOomKilled() : false
+            if (cgToClean) {
+              await cgToClean.cleanup()
+            }
+            releaseSlot?.()
+            releaseSlot = null
+
+            const wasCancelled = entry.killed || clientClosed
+            record.exitCode = wasCancelled ? (clientClosed ? 130 : 137) : (code ?? (oomKilled ? 137 : null))
+            record.durationMs = Date.now() - new Date(record.startedAt).getTime()
+            record.updatedAt = new Date().toISOString()
+            if (wasCancelled) {
+              record.status = 'killed'
+            } else if (errMsg || oomKilled || code === 126 || code === 137 || signal === 'SIGKILL' || signal === 'SIGXCPU') {
+              // Genuine sandbox infra/resource failure: spawn error, wrapper refusal (126), OOM (SIGKILL/137), or CPU cap (SIGXCPU) (P1-5 + INV-S2)
+              record.status = 'failed'
+              record.errorMessage =
+                errMsg ??
+                (oomKilled
+                  ? `sandbox killed: exceeded per-command memory limit (${execMemoryMaxMb} MB)`
+                  : signal
+                    ? `sandbox terminated by ${signal} (OOM/CPU limit)`
+                    : code === 137
+                      ? 'sandbox killed (exit 137 / OOM)'
+                      : 'bwrap sandbox setup failure (exit 126)')
+              totalExecInfraFailed++
+            } else if (code === 0 || (code === null && !signal)) {
+              record.status = 'completed'
+              totalCompleted++
+            } else {
+              // Sandbox executed cleanly; user command itself returned a non-zero exit code (e.g. exit 1 / 127)
+              record.status = 'exited_nonzero'
+              totalExitedNonZero++
+            }
+            syncExecToRedis(record, 60)
+            recordRecent(record)
+
+            if (!wasCancelled) {
+              if (errMsg || oomKilled) {
+                safeWrite(socket, encodeFrame(FrameType.ERROR, record.errorMessage ?? errMsg ?? 'sandbox error'))
+              }
+              safeWrite(socket, encodeFrame(FrameType.EXIT, JSON.stringify({ code: code ?? (oomKilled ? 137 : 1), signal })))
+              safeEnd(socket)
+            }
+          })()
         }
 
         child.on('error', (err) => finish(126, null, err.message))
         child.on('close', (code, signal) => finish(code, signal))
       } catch (err) {
+        clearLightDemote()
         active.delete(execId)
+        if (execCgroup) {
+          const cg = execCgroup
+          execCgroup = null
+          await cg.cleanup().catch(() => {})
+        }
         releaseSlot?.()
         releaseSlot = null
         record.status = 'failed'
         record.exitCode = 126
         record.errorMessage = err instanceof Error ? err.message : String(err)
-        totalInfraFailed++
+        totalExecInfraFailed++
         record.updatedAt = new Date().toISOString()
         syncExecToRedis(record, 60)
         recordRecent(record)
@@ -760,6 +894,8 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
         metadata: {
           sandboxProfile,
           bwrapAvailable: bwrapOk,
+          cgroupV2: cgroupMgr.stats,
+          execLimits: { cpuQuotaPct: execCpuQuotaPct, memoryMaxMb: execMemoryMaxMb, pidsMax: execPidsMax },
           limits: qSnap.limits,
           maxConcurrentGlobal: qSnap.limits.maxConcurrentGlobal,
           maxConcurrentPerUser: qSnap.limits.maxConcurrentPerUser,
@@ -772,7 +908,8 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
           totalRejectedFull: qSnap.totalRejectedFull,
           totalCompleted,
           totalExitedNonZero,
-          totalInfraFailed,
+          totalExecInfraFailed,
+          totalInfraFailed: totalExecInfraFailed + qSnap.totalTimedOut,
           queueWaitP95Ms: getQueueWaitP95Ms(),
         },
       }
@@ -803,6 +940,14 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
     })
   }
 
+  // P2-2: Periodic stale exec cgroup directory sweep (handles tasks briefly stuck in NFS D-state past cleanup retries)
+  const staleCgroupSweepTimer = cgroupMgr.isEnabled
+    ? setInterval(() => {
+        void cgroupMgr.sweepStaleExecDirs(new Set(active.keys()))
+      }, 60_000)
+    : null
+  staleCgroupSweepTimer?.unref()
+
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)
     server.listen(opts.port, opts.host, () => resolve())
@@ -811,6 +956,7 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
 
   const close = async () => {
     nodeStatus = 'draining'
+    if (staleCgroupSweepTimer) clearInterval(staleCgroupSweepTimer)
     for (const id of [...active.keys()]) killExecution(id)
     await reporter.stop()
     await new Promise<void>((resolve) => {

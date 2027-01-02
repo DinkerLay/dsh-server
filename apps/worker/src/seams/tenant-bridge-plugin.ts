@@ -55,13 +55,27 @@ const isBlockedPresetPlugin = (row: Record<string, unknown>): boolean =>
   (typeof row.id === 'string' && BLOCKED_PRESET_PLUGIN_IDS.has(row.id)) ||
   (typeof row.name === 'string' && BLOCKED_PRESET_PLUGIN_NAMES.has(row.name))
 
-const stripBlockedPresetRows = (rows: unknown): unknown => {
+const isSkillFilesystemPlugin = (row: Record<string, unknown>): boolean =>
+  row.id === 'skill-filesystem' || row.name === '@deepseek-ai/dsh-skill-filesystem'
+
+const disableSkillFilesystemWatch = (row: Record<string, unknown>): Record<string, unknown> => {
+  const prevCfg =
+    row.config && typeof row.config === 'object' && !Array.isArray(row.config)
+      ? (row.config as Record<string, unknown>)
+      : {}
+  return { ...row, config: { ...prevCfg, watch: false } }
+}
+
+export const stripBlockedPresetRows = (rows: unknown): unknown => {
   if (!Array.isArray(rows)) return rows
   return rows.map((item) => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) return item
     const rec = item as Record<string, unknown>
     if (isBlockedPresetPlugin(rec)) {
       return { ...rec, disabled: true }
+    }
+    if (isSkillFilesystemPlugin(rec)) {
+      return disableSkillFilesystemWatch(rec)
     }
     if (rec.group === true && Array.isArray(rec.config)) {
       return { ...rec, config: stripBlockedPresetRows(rec.config) }
@@ -115,8 +129,9 @@ export function mountTenantBridge(
     })
   })
 
-  // 2. Disable `tool-plugin-manager` inside all agent presets (`standard`, `ptc`, `cordis`)
-  //    so `session.create` never stalls waiting for disabled host `pluginManager`.
+  // 2. Disable `tool-plugin-manager` AND `skill-filesystem` 100ms fs.watchFile pollers inside all
+  //    nested agent presets (`standard`, `ptc`, `cordis`) so `session.create` never stalls and
+  //    multi-tenant Workers emit ZERO StatWatcher MaxListenersExceededWarning / NFS stat storms (P1-2).
   ctx.inject(['agentPresets'], (presetCtx) => {
     const registry = getAgentPresetsService(presetCtx)
     if (!registry) return
@@ -144,6 +159,14 @@ export function mountTenantBridge(
             if (!entry.disabled && entry.options && isBlockedPresetPlugin(entry.options)) {
               if (typeof entry.update === 'function') {
                 await entry.update({ ...entry.options, disabled: true }, true, true)
+              }
+            } else if (!entry.disabled && entry.options && isSkillFilesystemPlugin(entry.options)) {
+              const curCfg =
+                entry.options.config && typeof entry.options.config === 'object' && !Array.isArray(entry.options.config)
+                  ? (entry.options.config as Record<string, unknown>)
+                  : {}
+              if (curCfg.watch !== false && typeof entry.update === 'function') {
+                await entry.update(disableSkillFilesystemWatch(entry.options), true, true)
               }
             }
           }

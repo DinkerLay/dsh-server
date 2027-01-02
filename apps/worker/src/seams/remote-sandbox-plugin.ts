@@ -89,9 +89,11 @@ export class TenantRemoteSandboxProvider extends SandboxProvider {
 
     if (this.opts.bus) {
       try {
+        const allowLightFallbackToHeavy =
+          (process.env.DSH_SANDBOX_LIGHT_SPILLOVER_HEAVY ?? 'false').trim().toLowerCase() === 'true'
         const picked = await this.opts.bus.pickSandboxCandidates({
           profile,
-          allowLightFallbackToHeavy: true,
+          allowLightFallbackToHeavy,
           maxCandidates: 6,
         })
         if (picked.length > 0) return picked.map((n) => n.endpointUrl)
