@@ -242,14 +242,253 @@ function extractUrlsFromToolArgs(args: unknown): string[] {
   return out
 }
 
+export class WebFetchBusyError extends Error {
+  readonly code = 'WEB_FETCH_RATE_LIMITED'
+  constructor(message: string) {
+    super(message)
+    this.name = 'WebFetchBusyError'
+  }
+}
+
+export interface WebFetchConcurrencyLimiterOptions {
+  /** Max concurrent outbound `web_fetch` calls across the entire Worker process (default 32). */
+  maxGlobal?: number
+  /** Max concurrent outbound `web_fetch` calls per tenant user (default 4). */
+  maxPerUser?: number
+  /** Max queued waiters before fast-failing with `WebFetchBusyError` (default 64). */
+  maxQueued?: number
+  /** Max queued waiters per tenant user so one tenant cannot starve the global queue (default `max(maxPerUser * 2, 8)`). */
+  maxQueuedPerUser?: number
+  /** Max time a queued `web_fetch` may wait before failing with `WebFetchBusyError` (default 10_000ms). */
+  queueTimeoutMs?: number
+}
+
+interface WebFetchWaiter {
+  userId: string
+  resolve: (release: () => void) => void
+  reject: (err: Error) => void
+  timer: NodeJS.Timeout
+  signal?: AbortSignal
+  onAbort?: () => void
+  settled: boolean
+}
+
+function readPositiveIntEnv(name: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[name]?.trim()
+  if (!raw) return fallback
+  const n = Number(raw)
+  if (!Number.isInteger(n) || n < min || n > max) return fallback
+  return n
+}
+
 /**
- * Install dual-layer SSRF protection into DSH 0.4.0:
- * 1. `tools/pre-execute` waterfall denying any `web_fetch` call targeting private/loopback/metadata hosts.
- * 2. Direct wrapper on `ctx.web.fetch` (when mounted) so non-tool internal callers also respect the policy.
+ * Worker-wide + per-User concurrency limiter for `ctx.web.fetch` (`INV-U7`).
+ * Protects high-density Workers (250+ concurrent research/finance sessions) from outbound
+ * socket/buffer OOM storms while preserving per-user fairness and AbortSignal cancellation.
  */
-export function installSsrfGuard(ctx: Context): void {
-  const allowPrivate = process.env.DSH_SERVER_ALLOW_PRIVATE_WEB_FETCH === 'true'
-  if (allowPrivate) return
+export class WebFetchConcurrencyLimiter {
+  private readonly maxGlobal: number
+  private readonly maxPerUser: number
+  private readonly maxQueued: number
+  private readonly maxQueuedPerUser: number
+  private readonly queueTimeoutMs: number
+  private activeGlobal = 0
+  private readonly activeByUser = new Map<string, number>()
+  private readonly queuedByUser = new Map<string, number>()
+  private readonly waiters: WebFetchWaiter[] = []
+  private totalRejected = 0
+
+  constructor(opts: WebFetchConcurrencyLimiterOptions = {}) {
+    this.maxGlobal = Math.max(
+      1,
+      Math.floor(opts.maxGlobal ?? readPositiveIntEnv('DSH_WEB_FETCH_MAX_CONCURRENCY', 32, 1, 256)),
+    )
+    this.maxPerUser = Math.max(
+      1,
+      Math.min(
+        this.maxGlobal,
+        Math.floor(opts.maxPerUser ?? readPositiveIntEnv('DSH_WEB_FETCH_MAX_PER_USER', 4, 1, 64)),
+      ),
+    )
+    this.maxQueued = Math.max(
+      0,
+      Math.floor(opts.maxQueued ?? readPositiveIntEnv('DSH_WEB_FETCH_MAX_QUEUED', 64, 0, 512)),
+    )
+    const defaultPerUserQueue = Math.min(this.maxQueued, Math.max(this.maxPerUser * 2, 8))
+    this.maxQueuedPerUser = Math.max(
+      0,
+      Math.min(
+        this.maxQueued,
+        Math.floor(
+          opts.maxQueuedPerUser ??
+            readPositiveIntEnv('DSH_WEB_FETCH_MAX_QUEUED_PER_USER', defaultPerUserQueue, 0, 256),
+        ),
+      ),
+    )
+    this.queueTimeoutMs = Math.max(
+      50,
+      Math.floor(opts.queueTimeoutMs ?? readPositiveIntEnv('DSH_WEB_FETCH_QUEUE_TIMEOUT_MS', 10_000, 50, 120_000)),
+    )
+  }
+
+  private decrementQueued(userId: string): void {
+    const prev = this.queuedByUser.get(userId) ?? 0
+    if (prev <= 1) this.queuedByUser.delete(userId)
+    else this.queuedByUser.set(userId, prev - 1)
+  }
+
+  private canAdmit(userId: string): boolean {
+    return this.activeGlobal < this.maxGlobal && (this.activeByUser.get(userId) ?? 0) < this.maxPerUser
+  }
+
+  private makeRelease(userId: string): () => void {
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.activeGlobal = Math.max(0, this.activeGlobal - 1)
+      const prev = this.activeByUser.get(userId) ?? 0
+      if (prev <= 1) this.activeByUser.delete(userId)
+      else this.activeByUser.set(userId, prev - 1)
+      this.pumpWaiters()
+    }
+  }
+
+  private pumpWaiters(): void {
+    if (this.waiters.length === 0 || this.activeGlobal >= this.maxGlobal) return
+    for (let i = 0; i < this.waiters.length && this.activeGlobal < this.maxGlobal; ) {
+      const w = this.waiters[i]!
+      if (w.settled) {
+        this.waiters.splice(i, 1)
+        continue
+      }
+      if (!this.canAdmit(w.userId)) {
+        i++
+        continue
+      }
+      this.waiters.splice(i, 1)
+      w.settled = true
+      this.decrementQueued(w.userId)
+      clearTimeout(w.timer)
+      if (w.signal && w.onAbort) {
+        w.signal.removeEventListener('abort', w.onAbort)
+      }
+      this.activeGlobal += 1
+      this.activeByUser.set(w.userId, (this.activeByUser.get(w.userId) ?? 0) + 1)
+      w.resolve(this.makeRelease(w.userId))
+    }
+  }
+
+  async acquire(userId: string, signal?: AbortSignal): Promise<() => void> {
+    if (signal?.aborted) {
+      const err = new Error('web_fetch aborted before acquiring concurrency slot')
+      err.name = 'AbortError'
+      throw err
+    }
+    if (this.canAdmit(userId)) {
+      this.activeGlobal += 1
+      this.activeByUser.set(userId, (this.activeByUser.get(userId) ?? 0) + 1)
+      return this.makeRelease(userId)
+    }
+    const userQueued = this.queuedByUser.get(userId) ?? 0
+    if (this.waiters.length >= this.maxQueued || userQueued >= this.maxQueuedPerUser) {
+      this.totalRejected += 1
+      throw new WebFetchBusyError(
+        `web_fetch queue full (user=${userId}, active=${this.activeGlobal}/${this.maxGlobal}, queued=${this.waiters.length}/${this.maxQueued}, userQueued=${userQueued}/${this.maxQueuedPerUser}); retry shortly`,
+      )
+    }
+
+    return new Promise<() => void>((resolve, reject) => {
+      const waiter: WebFetchWaiter = {
+        userId,
+        resolve,
+        reject,
+        signal,
+        settled: false,
+        timer: setTimeout(() => {
+          if (waiter.settled) return
+          waiter.settled = true
+          this.decrementQueued(userId)
+          const idx = this.waiters.indexOf(waiter)
+          if (idx !== -1) this.waiters.splice(idx, 1)
+          if (waiter.signal && waiter.onAbort) {
+            waiter.signal.removeEventListener('abort', waiter.onAbort)
+          }
+          this.totalRejected += 1
+          reject(
+            new WebFetchBusyError(
+              `web_fetch concurrency limit reached (user=${userId}, active=${this.activeGlobal}/${this.maxGlobal}); retry shortly`,
+            ),
+          )
+        }, this.queueTimeoutMs),
+      }
+      waiter.timer.unref()
+      if (signal) {
+        waiter.onAbort = () => {
+          if (waiter.settled) return
+          waiter.settled = true
+          this.decrementQueued(userId)
+          clearTimeout(waiter.timer)
+          const idx = this.waiters.indexOf(waiter)
+          if (idx !== -1) this.waiters.splice(idx, 1)
+          const err = new Error('web_fetch aborted while waiting for concurrency slot')
+          err.name = 'AbortError'
+          reject(err)
+        }
+        signal.addEventListener('abort', waiter.onAbort, { once: true })
+      }
+      this.queuedByUser.set(userId, userQueued + 1)
+      this.waiters.push(waiter)
+    })
+  }
+
+  getStats(): {
+    activeGlobal: number
+    maxGlobal: number
+    maxPerUser: number
+    queued: number
+    totalRejected: number
+  } {
+    return {
+      activeGlobal: this.activeGlobal,
+      maxGlobal: this.maxGlobal,
+      maxPerUser: this.maxPerUser,
+      queued: this.waiters.length,
+      totalRejected: this.totalRejected,
+    }
+  }
+}
+
+let defaultWebFetchLimiter: WebFetchConcurrencyLimiter | null = null
+
+export function getDefaultWebFetchLimiter(): WebFetchConcurrencyLimiter {
+  if (!defaultWebFetchLimiter) {
+    defaultWebFetchLimiter = new WebFetchConcurrencyLimiter()
+  }
+  return defaultWebFetchLimiter
+}
+
+export interface InstallSsrfGuardOptions {
+  /** Tenant user ID used for per-user outbound `web_fetch` concurrency fairness. */
+  userId?: string
+  /** Optional custom concurrency limiter (defaults to Worker-wide singleton). */
+  concurrencyLimiter?: WebFetchConcurrencyLimiter
+  /** Override `DSH_SERVER_ALLOW_PRIVATE_WEB_FETCH` for deterministic tests. */
+  allowPrivate?: boolean
+  /** Custom DNS resolver override for deterministic unit tests. */
+  lookupAll?: SsrfCheckOptions['lookupAll']
+}
+
+/**
+ * Install dual-layer SSRF protection + bounded outbound concurrency guard into DSH 0.4.0:
+ * 1. `tools/pre-execute` waterfall denying any `web_fetch` call targeting private/loopback/metadata hosts.
+ * 2. Direct wrapper on `ctx.web.fetch` (when mounted) enforcing both SSRF policy and Worker/per-user concurrency limits (`INV-U7`).
+ */
+export function installSsrfGuard(ctx: Context, opts: InstallSsrfGuardOptions = {}): void {
+  const allowPrivate =
+    opts.allowPrivate ?? process.env.DSH_SERVER_ALLOW_PRIVATE_WEB_FETCH === 'true'
+  const userId = opts.userId ?? 'anonymous'
+  const limiter = opts.concurrencyLimiter ?? getDefaultWebFetchLimiter()
 
   const on = (
     ctx as unknown as {
@@ -257,7 +496,7 @@ export function installSsrfGuard(ctx: Context): void {
     }
   ).on
 
-  if (typeof on === 'function') {
+  if (!allowPrivate && typeof on === 'function') {
     on.call(
       ctx,
       'tools/pre-execute',
@@ -269,7 +508,7 @@ export function installSsrfGuard(ctx: Context): void {
           const urls = extractUrlsFromToolArgs(exec.args)
           for (const rawUrl of urls) {
             try {
-              await assertPublicFetchUrl(rawUrl)
+              await assertPublicFetchUrl(rawUrl, { lookupAll: opts.lookupAll })
             } catch (err) {
               return {
                 kind: 'deny',
@@ -294,16 +533,24 @@ export function installSsrfGuard(ctx: Context): void {
       if (!webSvc || typeof webSvc.fetch !== 'function') return
       const origFetch = webSvc.fetch.bind(webSvc)
       webSvc.fetch = async (req: unknown, ...rest: unknown[]) => {
-        const url =
-          typeof req === 'string'
-            ? req
-            : req && typeof req === 'object' && typeof (req as { url?: unknown }).url === 'string'
-              ? String((req as { url: string }).url)
-              : undefined
-        if (url) {
-          await assertPublicFetchUrl(url)
+        if (!allowPrivate) {
+          const url =
+            typeof req === 'string'
+              ? req
+              : req && typeof req === 'object' && typeof (req as { url?: unknown }).url === 'string'
+                ? String((req as { url: string }).url)
+                : undefined
+          if (url) {
+            await assertPublicFetchUrl(url, { lookupAll: opts.lookupAll })
+          }
         }
-        return origFetch(req, ...rest)
+        const signal = rest[0] instanceof AbortSignal ? rest[0] : undefined
+        const release = await limiter.acquire(userId, signal)
+        try {
+          return await origFetch(req, ...rest)
+        } finally {
+          release()
+        }
       }
       webCtx.effect(() => () => {
         webSvc.fetch = origFetch

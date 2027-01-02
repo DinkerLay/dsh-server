@@ -468,14 +468,14 @@ static int parse_retry_after_ms(const unsigned char *buf, size_t header_end) {
       size_t v = line_start + 21;
       while (v < line_end && (buf[v] == ' ' || buf[v] == '\t')) v++;
       int parsed_ms = 0;
-      if (parse_bounded_uint(buf + v, buf + line_end, 5000, &parsed_ms) && parsed_ms >= 50) {
+      if (parse_bounded_uint(buf + v, buf + line_end, 10000, &parsed_ms) && parsed_ms >= 50) {
         from_ms = parsed_ms;
       }
     } else if (line_len >= 12 && strncasecmp((const char *)(buf + line_start), "retry-after:", 12) == 0) {
       size_t v = line_start + 12;
       while (v < line_end && (buf[v] == ' ' || buf[v] == '\t')) v++;
       int parsed_sec = 0;
-      if (parse_bounded_uint(buf + v, buf + line_end, 5, &parsed_sec) && parsed_sec > 0) {
+      if (parse_bounded_uint(buf + v, buf + line_end, 10, &parsed_sec) && parsed_sec > 0) {
         from_sec = parsed_sec * 1000;
       }
     }
@@ -789,8 +789,11 @@ int main(int argc, char **argv) {
   char last_err[512];
   last_err[0] = '\0';
 
+  int last_round_all_busy = 0;
   for (int round = 0; round < 100 && sock < 0; round++) {
     int saw_transient = 0;
+    int round_saw_busy = 0;
+    int round_saw_non_busy = 0;
     int min_retry_after_ms = 0;
 
     /* Pass 1 (Fast Work-Stealing Probe): when multiple candidates exist, grab any immediately free slot first. */
@@ -832,6 +835,11 @@ int main(int argc, char **argv) {
           free(cwd_b64);
           return 126;
         }
+        if (st_code == 429 || st_code == 503) {
+          round_saw_busy = 1;
+        } else {
+          round_saw_non_busy = 1;
+        }
         if (st_code != 409) {
           saw_transient = 1;
           if (ra_ms > 0 && (min_retry_after_ms == 0 || ra_ms < min_retry_after_ms)) {
@@ -842,14 +850,15 @@ int main(int argc, char **argv) {
     }
 
     if (sock >= 0) break;
+    last_round_all_busy = (round_saw_busy && !round_saw_non_busy) ? 1 : 0;
     int64_t rem_ms = retry_deadline_ms - monotonic_ms();
     if (!saw_transient || retry_budget_ms <= 0 || rem_ms <= 50) {
       break;
     }
 
     int shift = round < 4 ? round : 4;
-    int exp_ms = 300 << shift;
-    if (exp_ms > 3500) exp_ms = 3500;
+    int exp_ms = 500 << shift;
+    if (exp_ms > 6000) exp_ms = 6000;
     int base_ms = (min_retry_after_ms > exp_ms) ? min_retry_after_ms : exp_ms;
     jitter_state = jitter_state * 1664525u + 1013904223u;
     int jitter_cap = (base_ms * 3) / 10;
@@ -865,6 +874,16 @@ int main(int argc, char **argv) {
   free(cwd_b64);
 
   if (sock < 0) {
+    if (last_round_all_busy) {
+      /* Transient 429/503 overload: emit non-fatal prefix so DSH does NOT misreport "Install bubblewrap",
+       * while preserving "Sandbox runner queue full" for honest backpressure observability. */
+      fprintf(
+          stderr,
+          "dsh-sandbox-busy: Sandbox runner queue full / overloaded (%d candidate(s) busy; %s)\n",
+          num_endpoints,
+          last_err);
+      return 75;
+    }
     fprintf(stderr, "dsh-sandbox-proxy: all %d sandbox candidates unavailable (%s)\n", num_endpoints, last_err);
     return 126;
   }

@@ -17,17 +17,27 @@
  *     falling back to `heavy` ONLY when the cluster has zero online `light` nodes or explicit opt-in.
  */
 
-export type SandboxProfile = 'light' | 'heavy'
+export type SandboxProfile = 'light' | 'heavy' | 'unified'
 
-export const ALL_SANDBOX_PROFILES: readonly SandboxProfile[] = ['light', 'heavy'] as const
+export const ALL_SANDBOX_PROFILES: readonly SandboxProfile[] = ['light', 'heavy', 'unified'] as const
+
+/**
+ * Execution class inside a `unified` 7-core sandbox-runner (3-slice Linux cgroup v2 hierarchy):
+ *   - `fast`: interactive low-latency lane (`/exec/fast`, group `cpu.weight=1000`); default for unknown commands.
+ *   - `batch`: high-confidence CPU-bound compute (`/exec/batch`, group `cpu.weight=150`, `cpu.max=600%`).
+ *   - `background`: explicit background jobs, bare interactive shells & pure wait commands (`/exec/background`, `cpu.weight=25`).
+ */
+export type SandboxExecClass = 'fast' | 'batch' | 'background'
+
+export const ALL_SANDBOX_EXEC_CLASSES: readonly SandboxExecClass[] = ['fast', 'batch', 'background'] as const
 
 export function parseSandboxProfile(raw: unknown): SandboxProfile {
   if (typeof raw !== 'string') {
-    throw new Error(`Invalid SandboxProfile: expected "light" or "heavy", got ${String(raw)}`)
+    throw new Error(`Invalid SandboxProfile: expected "light", "heavy", or "unified", got ${String(raw)}`)
   }
   const norm = raw.trim().toLowerCase()
-  if (norm === 'light' || norm === 'heavy') return norm
-  throw new Error(`Invalid SandboxProfile "${raw}": expected "light" or "heavy"`)
+  if (norm === 'light' || norm === 'heavy' || norm === 'unified') return norm
+  throw new Error(`Invalid SandboxProfile "${raw}": expected "light", "heavy", or "unified"`)
 }
 
 /**
@@ -37,7 +47,17 @@ export function parseSandboxProfile(raw: unknown): SandboxProfile {
 export function normalizeSandboxProfile(raw: unknown, fallback: SandboxProfile = 'heavy'): SandboxProfile {
   if (raw === undefined || raw === null || raw === '') return fallback
   const norm = String(raw).trim().toLowerCase()
-  if (norm === 'light' || norm === 'heavy') return norm
+  if (norm === 'light' || norm === 'heavy' || norm === 'unified') return norm
+  return fallback
+}
+
+export function parseSandboxExecClass(
+  raw: unknown,
+  fallback: SandboxExecClass = 'fast',
+): SandboxExecClass {
+  if (typeof raw !== 'string') return fallback
+  const norm = raw.trim().toLowerCase()
+  if (norm === 'fast' || norm === 'batch' || norm === 'background') return norm
   return fallback
 }
 
@@ -269,7 +289,7 @@ export function classifySandboxProfile(
   opts?: ClassifySandboxProfileOptions,
 ): SandboxProfile {
   const forced = opts?.forceProfile?.trim().toLowerCase()
-  if (forced === 'light' || forced === 'heavy') {
+  if (forced === 'light' || forced === 'heavy' || forced === 'unified') {
     return forced
   }
 
@@ -304,4 +324,92 @@ export function classifySandboxProfile(
   }
 
   return 'light'
+}
+
+export interface ClassifySandboxExecClassOptions {
+  mode?: 'read-only' | 'workspace-write' | string
+  isBackgroundJob?: boolean
+  forceClass?: string
+}
+
+// Slim high-confidence direct-to-batch hints ONLY (NOT a security boundary — runtime 500ms CPU MLFQ
+// automatically demotes any opaque script that actually burns CPU in-place: `cpu.weight 1000->10`, `cpu.max 200%->100%`).
+const HIGH_CONFIDENCE_BATCH_HINT_PATTERNS: readonly RegExp[] = [
+  /(?:^|[\s;|&`(=/"'])(?:g\+\+|gcc|cc|c\+\+|clang\+\+|clang|cmake|make|ninja|gdb|cargo|rustc|javac|mvn|gradle)(?=$|[\s;|&`)"'=])/,
+  /(?:^|[\s;|&`(=/"'])go\s+(?:build|test)\b/,
+  /(?:^|[\s;|&`(=/"'])(?:pytest|pip3?)(?=$|[\s;|&`)"'])/,
+  /(?:^|[\s;|&`(=/"'])-[bBdEhiIOPqRsStuvVx]*m\s*(?:pytest|pip)\b/,
+  /(?:^|[\s;|&`(=/"'])(?:tsc|vite|esbuild|webpack|rollup)(?=$|[\s;|&`)"'])/,
+  /\bnode\s+--test\b/,
+  /\b(?:pnpm|npm|yarn)\s+(?:install|ci|run\s+build|build|test)\b/,
+  HEAVY_PYTHON_IMPORT_STACKS_RE,
+]
+
+// Pure wait / tail / watch / standalone local static HTTP server commands that idle at ~0% CPU
+// and belong in `/exec/background`. Strictly linear O(N) (no overlapping whitespace quantifiers)
+// and single-command anchored (rejects `;`, `&&`, `||`, `|`, `&`, `\n`, `$(...)`, backticks so
+// compound verification scripts like `python3 -m http.server & sleep 1 && curl ... && kill $!` stay `fast`).
+const PURE_BACKGROUND_WAIT_RE =
+  /^(?:sleep[ \t]+\d+(?:\.\d+)?[smhd]?|tail[ \t]+-[a-zA-Z]*[fF]\b[^;&|\n]*|watch[ \t]+[^\s;&|\n][^;&|\n]*|(?:\/[^\s;&|\n]+\/)?python(?:\d+(?:\.\d+)*)?(?:[ \t]+-[a-zA-Z]+){0,4}[ \t]+-m[ \t]+http\.server(?:[ \t]+[^\s;&|\n][^;&|\n]*)?|(?:\/[^\s;&|\n]+\/)?npx[ \t]+(?:(?:-y|--yes)[ \t]+)?(?:http-server|serve)(?:[ \t]+[^\s;&|\n][^;&|\n]*)?)$/
+const WATCH_HELP_OR_VERSION_RE = /^watch[ \t]+(?:--help|--version|-h|-v)(?=[ \t]|$)/
+const HELP_OR_VERSION_FLAG_RE = /(?:^|[ \t])(?:--help|--version|-h|-V)(?=[ \t]|$)/
+
+function isPureBackgroundWaitCommand(body: string): boolean {
+  const trimmed = body.trim()
+  if (
+    !trimmed ||
+    trimmed.includes('$(') ||
+    trimmed.includes('`') ||
+    trimmed.includes('<(') ||
+    trimmed.includes('>(')
+  ) {
+    return false
+  }
+  if (!PURE_BACKGROUND_WAIT_RE.test(trimmed)) return false
+  if (trimmed.startsWith('watch')) {
+    return !WATCH_HELP_OR_VERSION_RE.test(trimmed)
+  }
+  return !HELP_OR_VERSION_FLAG_RE.test(trimmed)
+}
+
+/**
+ * Slim 3-class execution hint classifier for the `unified` 7-core MLFQ sandbox runner (`INV-U4`).
+ * Unlike legacy dual-container routing, opaque scripts (`python3 my_script.py`, `bash run.sh`)
+ * default to `'fast'` and rely on runtime `cgroup v2 cpu.stat` (`>500ms` real CPU) pure in-place
+ * kernel-weight MLFQ demotion (`cpu.weight 1000->10`, `cpu.max 200%->100%`).
+ */
+export function classifySandboxExecClass(
+  argv: readonly string[],
+  opts?: ClassifySandboxExecClassOptions,
+): SandboxExecClass {
+  const forced = opts?.forceClass?.trim().toLowerCase()
+  if (forced === 'fast' || forced === 'batch' || forced === 'background') {
+    return forced
+  }
+  if (opts?.isBackgroundJob) {
+    return 'background'
+  }
+  if (!Array.isArray(argv) || argv.length === 0) return 'fast'
+  if (isBareInteractiveShell(argv)) {
+    return 'background'
+  }
+
+  const body = extractCommandBody(argv)
+  if (body.length >= 512 * 1024) {
+    return 'batch'
+  }
+  if (isPureBackgroundWaitCommand(body)) {
+    return 'background'
+  }
+  if (isTrivialProbeCommand(body) || isTrivialPythonImportProbe(body)) {
+    return 'fast'
+  }
+
+  const scanTarget = stripPassiveFileWriteHeredocs(body)
+  for (const re of HIGH_CONFIDENCE_BATCH_HINT_PATTERNS) {
+    if (re.test(scanTarget)) {
+      return 'batch'
+    }
+  }
+  return 'fast'
 }

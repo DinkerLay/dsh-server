@@ -670,7 +670,7 @@ describe('INV-S1..S5: Kernel cgroup v2 Per-Exec Isolation, Cost Classifier, Prox
       const resMalformed = await runNativeProxy({
         endpoints: [`127.0.0.1:${rawPort}`],
         cwd: wsA,
-        env: { DSH_SANDBOX_RETRY_BUDGET_MS: '600' },
+        env: { DSH_SANDBOX_RETRY_BUDGET_MS: '2200' },
         spec: {
           userId: 'alice',
           username: 'alice',
@@ -684,8 +684,8 @@ describe('INV-S1..S5: Kernel cgroup v2 Per-Exec Isolation, Cost Classifier, Prox
       })
       expect(resMalformed.code).toBe(126)
       expect(resMalformed.signal).toBeNull()
-      expect(resMalformed.elapsedMs).toBeLessThan(2_500)
-      expect(reqCount).toBeGreaterThanOrEqual(2)
+      expect(resMalformed.elapsedMs).toBeLessThan(3_000)
+      expect(reqCount).toBe(3)
     } finally {
       await new Promise<void>((r) => rawSrv.close(() => r()))
     }

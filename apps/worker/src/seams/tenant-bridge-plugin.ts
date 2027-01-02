@@ -17,12 +17,15 @@ import {
 } from '@dsh-server/server-plugin'
 import {
   getAgentPresetsService,
+  getAgentsService,
   getConnectionService,
   getDirectoryPickerService,
   getSessionControllerService,
+  getSessionsService,
   getTypertGatewayService,
   getWorkspaceControllerService,
   subscribeCordisEvent,
+  type CordisAgentHandleLike,
 } from '../dsh-internal-types.js'
 
 export interface TenantBridgeOptions {
@@ -92,8 +95,9 @@ export const stripBlockedPresetRows = (rows: unknown): unknown => {
  *  - `connection.authentication` binds every admitted request to this user's dedicated PeerScope
  *  - `ctx.llm` resolves ONLY this user's BYOK keys + platform allowedModels (zero host leakage)
  *  - `ctx.directoryPicker` & `ctx.workspaceController` are confined strictly inside `users/<userId>/workspace`
- *  - `ctx.web.fetch` & `web_fetch` tool are guarded against SSRF
+ *  - `ctx.web.fetch` & `web_fetch` tool are guarded against SSRF + bounded concurrency
  *  - `agentPresets` strips disabled `tool-plugin-manager` so `session.create` works cleanly
+ *  - Idle unfollowed sessions beyond LRU cap are safely evicted back to PG while preserving sidebar history
  *  - Single-source Default-Deny RBAC + `QuotaConcurrencyManager` enforce all RPC boundaries!
  */
 export interface CancelExpiredTurnsOptions {
@@ -104,6 +108,65 @@ export interface CancelExpiredTurnsOptions {
   cancelFallbackDelayMs?: number
 }
 
+export interface ReapIdleSessionsOptions {
+  nowMs?: number
+  maxLiveSessions: number
+  idleMs: number
+  maxEvictPerSweep?: number
+}
+
+function extractRpcFields(raw: unknown): Record<string, unknown> {
+  const rec = (raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}) as Record<string, unknown>
+  const argsObj = rec.args && typeof rec.args === 'object' ? (rec.args as Record<string, unknown>) : rec
+  return argsObj.request && typeof argsObj.request === 'object'
+    ? (argsObj.request as Record<string, unknown>)
+    : argsObj
+}
+
+function extractSessionIdsFromRpc(raw: unknown): string[] {
+  const rec = (raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}) as Record<string, unknown>
+  const argsObj = rec.args && typeof rec.args === 'object' ? (rec.args as Record<string, unknown>) : rec
+  const reqObj =
+    argsObj.request && typeof argsObj.request === 'object' ? (argsObj.request as Record<string, unknown>) : null
+  const ids = new Set<string>()
+  const add = (val: unknown) => {
+    if (typeof val === 'string' && val.trim()) ids.add(val.trim())
+  }
+  const collectFrom = (obj: Record<string, unknown> | null) => {
+    if (!obj) return
+    add(obj.sessionId)
+    add(obj.session)
+    add(obj.agentId)
+    add(obj.agent)
+    add(obj.parentSessionId)
+    add(obj.rootSessionId)
+    add(obj.childSessionId)
+    if (obj.address && typeof obj.address === 'object') {
+      const addr = obj.address as Record<string, unknown>
+      if (addr.kind === 'session') {
+        add(addr.sessionId)
+      } else if (addr.kind === 'subagent') {
+        add(addr.parentSessionId)
+        add(addr.childSessionId)
+      } else {
+        add(addr.sessionId)
+        add(addr.parentSessionId)
+        add(addr.childSessionId)
+      }
+    }
+  }
+  collectFrom(argsObj)
+  collectFrom(reqObj)
+  return [...ids]
+}
+
+const SESSION_FOLLOW_STREAMS = new Set([
+  'session.follow',
+  'session.observeEvent',
+  'session.observeState',
+  'session.observeProjections',
+])
+
 export function mountTenantBridge(
   ctx: Context,
   opts: TenantBridgeOptions,
@@ -113,6 +176,7 @@ export function mountTenantBridge(
   getActiveTurnCount: () => number
   releaseAllActiveTurns: () => void
   cancelExpiredTurns: (params: CancelExpiredTurnsOptions) => number
+  reapIdleSessions: (params: ReapIdleSessionsOptions) => Promise<number>
 } {
   let cachedPeer: PeerScope | null = null
   const staticUserCtx: { readonly user: UserRecord; quota: UserQuota } = {
@@ -425,6 +489,200 @@ export function mountTenantBridge(
     return cancelled
   }
 
+  // 5c. Safe Session-level Idle LRU tracker (INV-U6):
+  // Captures AgentHandle.dispose() on root sessions without modifying upstream DSH source code.
+  // Evicts ONLY idle, non-followed, non-running sessions with no active subagent children,
+  // re-emitting a cold `api-session/added` summary (`agentAvailable: false`) so browser sidebars
+  // never lose history while freeing in-memory `events[]` + SurfaceManager + PG owner_fence handles.
+  const trackedAgentHandles = new Map<string, { dispose: () => Promise<void>; lastTouchedAt: number }>()
+  const followedSessions = new Map<string, number>()
+  const evictingSessions = new Map<string, Promise<void>>()
+
+  const touchTrackedSession = (sid: string | null | undefined, nowMs = Date.now()): void => {
+    if (!sid) return
+    const entry = trackedAgentHandles.get(sid)
+    if (entry) entry.lastTouchedAt = nowMs
+  }
+
+  const waitForSessionEviction = async (sid: string | null | undefined): Promise<void> => {
+    if (!sid) return
+    while (evictingSessions.has(sid)) {
+      await evictingSessions.get(sid)
+    }
+  }
+
+  ctx.inject(['agents'], (agentsCtx) => {
+    const agents = getAgentsService(agentsCtx)
+    if (!agents) return
+    const wrapHandleFactory = (
+      method: 'create' | 'resume' | 'createFromData',
+    ): (() => void) | null => {
+      const orig = agents[method]
+      if (typeof orig !== 'function') return null
+      // P1-2: Must use regular function + `orig.apply(this, args)` so Cordis traceable
+      // caller-fiber `this.ctx` (`ownerCtx`, e.g. from dsh-subagent) is preserved verbatim!
+      agents[method] = async function (this: unknown, ...args: unknown[]): Promise<CordisAgentHandleLike> {
+        const handle = await orig.apply(this, args)
+        const sid = handle?.agent?.id
+        const origin = handle?.agent?.session?.header?.origin
+        if (typeof sid === 'string' && sid && typeof handle.dispose === 'function' && origin !== 'subagent') {
+          trackedAgentHandles.set(sid, {
+            dispose: handle.dispose,
+            lastTouchedAt: Date.now(),
+          })
+        }
+        return handle
+      }
+      return () => {
+        agents[method] = orig
+      }
+    }
+    const restores = [
+      wrapHandleFactory('create'),
+      wrapHandleFactory('resume'),
+      wrapHandleFactory('createFromData'),
+    ].filter((fn): fn is () => void => fn !== null)
+    if (restores.length > 0) {
+      agentsCtx.effect(() => () => {
+        for (const restore of restores) restore()
+      }, 'tenant-bridge: unwrap agents handle tracker')
+    }
+  })
+
+  const collectProtectedAncestorIds = (sessions: ReturnType<typeof getSessionsService>): Set<string> => {
+    const protectedParents = new Set<string>()
+    if (!sessions || typeof sessions.list !== 'function') return protectedParents
+    const walkAncestors = (startId: string) => {
+      let curId: string | null = startId
+      const visited = new Set<string>()
+      while (curId && !visited.has(curId)) {
+        visited.add(curId)
+        protectedParents.add(curId)
+        const lookupId: string = curId
+        const rec = sessions.get?.(lookupId)
+        const h = rec?.header
+        curId = h?.parentSession ?? h?.parentSessionId ?? h?.rootSessionId ?? null
+      }
+    }
+    for (const s of sessions.list()) {
+      const h = s?.header
+      if (h?.origin === 'subagent') {
+        const parentRef = h.parentSession ?? h.parentSessionId ?? h.rootSessionId
+        if (parentRef) walkAncestors(parentRef)
+        if (h.rootSessionId) walkAncestors(h.rootSessionId)
+      }
+    }
+    return protectedParents
+  }
+
+  const reapIdleSessions = async (params: ReapIdleSessionsOptions): Promise<number> => {
+    const maxLive = Math.floor(params.maxLiveSessions)
+    if (!Number.isFinite(maxLive) || maxLive <= 0) return 0
+    if (trackedAgentHandles.size <= maxLive) return 0
+
+    const nowMs = params.nowMs ?? Date.now()
+    const idleMs = Math.max(0, Math.floor(params.idleMs))
+    const maxEvictPerSweep = Math.max(1, Math.floor(params.maxEvictPerSweep ?? 4))
+    const agents = getAgentsService(ctx)
+    const sessions = getSessionsService(ctx)
+    const sessionController = getSessionControllerService(ctx)
+
+    const isAgentBusyForEviction = (sid: string): boolean => {
+      const liveAgent = agents?.get?.(sid)
+      return (
+        liveAgent?.status === 'running' ||
+        liveAgent?.inbox?.hasPending === true ||
+        (liveAgent?.phase?.kind !== undefined && liveAgent.phase.kind !== 'idle')
+      )
+    }
+
+    // Protect any root/ancestor session that currently owns a live subagent child (P1-1: upstream `header.parentSession`)
+    const initialProtectedParents = collectProtectedAncestorIds(sessions)
+
+    const candidates: Array<{ sid: string; lastTouchedAt: number }> = []
+    for (const [sid, info] of trackedAgentHandles.entries()) {
+      if (activeTurnSessions.has(sid)) continue
+      if ((followedSessions.get(sid) ?? 0) > 0) continue
+      if (evictingSessions.has(sid)) continue
+      if (initialProtectedParents.has(sid)) continue
+      if (isAgentBusyForEviction(sid)) continue
+      if (nowMs - info.lastTouchedAt < idleMs) continue
+      candidates.push({ sid, lastTouchedAt: info.lastTouchedAt })
+    }
+    if (candidates.length === 0) return 0
+    candidates.sort((a, b) => a.lastTouchedAt - b.lastTouchedAt)
+
+    const targetEvictions = Math.min(trackedAgentHandles.size - maxLive, maxEvictPerSweep, candidates.length)
+    let evicted = 0
+
+    for (const cand of candidates) {
+      if (evicted >= targetEvictions) break
+      if (trackedAgentHandles.size <= maxLive) break
+      const sid = cand.sid
+      const info = trackedAgentHandles.get(sid)
+      if (!info) continue
+      // Re-check all safety guards (including freshly spawned subagents, inbox/maintenance, and mid-sweep touches)
+      const liveProtectedParents = collectProtectedAncestorIds(sessions)
+      if (
+        activeTurnSessions.has(sid) ||
+        (followedSessions.get(sid) ?? 0) > 0 ||
+        evictingSessions.has(sid) ||
+        liveProtectedParents.has(sid) ||
+        isAgentBusyForEviction(sid) ||
+        info.lastTouchedAt > cand.lastTouchedAt ||
+        nowMs - info.lastTouchedAt < idleMs
+      ) {
+        continue
+      }
+
+      let coldSummary: Record<string, unknown> | null = null
+      const liveSession = sessions?.get?.(sid)
+      if (liveSession && liveSession.header?.cwd !== undefined && typeof sessionController?.listState?.summaryFor === 'function') {
+        try {
+          const baseSummary = sessionController.listState.summaryFor(liveSession)
+          if (baseSummary && typeof baseSummary === 'object') {
+            coldSummary = { ...baseSummary, agentAvailable: false, running: false }
+          }
+        } catch {
+          coldSummary = null
+        }
+      }
+
+      const emitColdSummary = () => {
+        if (!coldSummary) return
+        const emitFn = (ctx as { emit?: (ev: string, ...args: unknown[]) => void }).emit
+        if (typeof emitFn === 'function') {
+          emitFn.call(ctx, 'api-session/added', coldSummary)
+        }
+      }
+
+      let resolveBarrier!: () => void
+      const barrier = new Promise<void>((r) => {
+        resolveBarrier = r
+      })
+      evictingSessions.set(sid, barrier)
+      try {
+        await info.dispose()
+        trackedAgentHandles.delete(sid)
+        evicted++
+        emitColdSummary()
+      } catch (err) {
+        logWarn('tenant-bridge', `Idle session LRU dispose failed for user=${opts.user.id} session=${sid}`, err)
+        // P2-6: Upstream `dispose()` calls `detachSession()` (`api-session/removed`) even if teardown throws;
+        // if the session is now detached, clean tracker and restore its cold sidebar summary.
+        if (sessions && typeof sessions.get === 'function' && !sessions.get(sid)) {
+          trackedAgentHandles.delete(sid)
+          emitColdSummary()
+        }
+      } finally {
+        evictingSessions.delete(sid)
+        resolveBarrier()
+      }
+    }
+
+    return evicted
+  }
+
   const releaseAllActiveTurns = (): void => {
     for (const sid of [...activeTurnSessions.keys()]) {
       markTurnEnded(sid)
@@ -433,6 +691,8 @@ export function mountTenantBridge(
     pendingStartTimers.clear()
     pendingStartGen.clear()
     admittedRootSessions.clear()
+    trackedAgentHandles.clear()
+    followedSessions.clear()
     for (const entry of cancelFallbackTimers.values()) clearTimeout(entry.timer)
     cancelFallbackTimers.clear()
     opts.quotaManager.releaseAllUserSessions(opts.user.id)
@@ -507,17 +767,8 @@ export function mountTenantBridge(
           }
         }
 
-        const extractRpcFields = (raw: unknown): Record<string, unknown> => {
-          const rec = (raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}) as Record<
-            string,
-            unknown
-          >
-          const argsObj =
-            rec.args && typeof rec.args === 'object' ? (rec.args as Record<string, unknown>) : rec
-          return argsObj.request && typeof argsObj.request === 'object'
-            ? (argsObj.request as Record<string, unknown>)
-            : argsObj
-        }
+        const targetSessionIds = extractSessionIdsFromRpc(input)
+        for (const sid of targetSessionIds) touchTrackedSession(sid)
 
         if (normalized === 'session.prompt') {
           const fields = extractRpcFields(input)
@@ -526,6 +777,8 @@ export function mountTenantBridge(
               ? fields.sessionId.trim()
               : `pending_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
           return (async () => {
+            await waitForSessionEviction(sessionId)
+            touchTrackedSession(sessionId)
             const admission = await opts.quotaManager.admitRootSession(opts.user, staticUserCtx.quota, sessionId)
             if (!admission.allowed) {
               return {
@@ -539,6 +792,10 @@ export function mountTenantBridge(
             }
             const wasAlreadyRunning = activeTurnSessions.has(sessionId)
             const myPendingGen = wasAlreadyRunning ? 0 : markTurnActive(sessionId, 'pending')
+            // P1-3: Now that `activeTurnSessions.has(sessionId)` blocks any new eviction,
+            // drain any eviction that may have started while `admitRootSession` awaited PG.
+            await waitForSessionEviction(sessionId)
+            touchTrackedSession(sessionId)
             void opts.store
               .recordUsage({ userId: opts.user.id, sessionId, action: 'prompt' })
               .catch((err) => logWarn('tenant-bridge', `recordUsage failed for user=${opts.user.id}`, err))
@@ -593,6 +850,18 @@ export function mountTenantBridge(
               },
             })
           }
+          if (targetSessionIds.some((id) => evictingSessions.has(id))) {
+            return (async () => {
+              try {
+                while (targetSessionIds.some((id) => evictingSessions.has(id))) {
+                  await Promise.all(targetSessionIds.map((id) => waitForSessionEviction(id)))
+                }
+                return await runWithUserContext(staticUserCtx, () => origDispatch(endpoint, input, ...rest))
+              } finally {
+                opts.quotaManager.releaseSubagent(opts.user.id, rootId, childId)
+              }
+            })()
+          }
           try {
             const out = origDispatch(endpoint, input, ...rest)
             if (out && typeof (out as Promise<unknown>).finally === 'function') {
@@ -613,6 +882,16 @@ export function mountTenantBridge(
           if (typeof fields.sessionId === 'string' && fields.sessionId.trim()) {
             armTurnCleanupFallback(fields.sessionId.trim(), 5_000)
           }
+        }
+
+        // Wait for any in-flight LRU eviction of targeted session(s) before dispatching to DSH (INV-U6 / P0-2)
+        if (targetSessionIds.some((id) => evictingSessions.has(id))) {
+          return (async () => {
+            while (targetSessionIds.some((id) => evictingSessions.has(id))) {
+              await Promise.all(targetSessionIds.map((id) => waitForSessionEviction(id)))
+            }
+            return await runWithUserContext(staticUserCtx, () => origDispatch(endpoint, input, ...rest))
+          })()
         }
 
         return origDispatch(endpoint, input, ...rest)
@@ -661,7 +940,67 @@ export function mountTenantBridge(
             }
           }
 
-          return await origOpenWireStream(endpoint, payload, ...rest)
+          const followedIds = SESSION_FOLLOW_STREAMS.has(normalized)
+            ? extractSessionIdsFromRpc(payload)
+            : []
+          if (followedIds.length === 0) {
+            return await origOpenWireStream(endpoint, payload, ...rest)
+          }
+
+          while (followedIds.some((id) => evictingSessions.has(id))) {
+            await Promise.all(followedIds.map((id) => waitForSessionEviction(id)))
+          }
+          for (const sid of followedIds) {
+            touchTrackedSession(sid)
+            followedSessions.set(sid, (followedSessions.get(sid) ?? 0) + 1)
+          }
+          let released = false
+          const streamSignal = rest.find((a): a is AbortSignal => a instanceof AbortSignal)
+          const releaseFollow = () => {
+            if (released) return
+            released = true
+            for (const sid of followedIds) {
+              const prev = followedSessions.get(sid) ?? 0
+              if (prev <= 1) followedSessions.delete(sid)
+              else followedSessions.set(sid, prev - 1)
+              touchTrackedSession(sid)
+            }
+            if (streamSignal) streamSignal.removeEventListener('abort', releaseFollow)
+          }
+          if (streamSignal) {
+            if (streamSignal.aborted) {
+              releaseFollow()
+            } else {
+              streamSignal.addEventListener('abort', releaseFollow, { once: true })
+            }
+          }
+
+          let rawStream: unknown
+          try {
+            rawStream = await origOpenWireStream(endpoint, payload, ...rest)
+          } catch (err) {
+            releaseFollow()
+            throw err
+          }
+          if (
+            !rawStream ||
+            typeof rawStream !== 'object' ||
+            typeof (rawStream as AsyncIterable<unknown>)[Symbol.asyncIterator] !== 'function'
+          ) {
+            releaseFollow()
+            return rawStream
+          }
+
+          const iterable = rawStream as AsyncIterable<unknown>
+          return (async function* trackedFollowStream() {
+            try {
+              for await (const frame of iterable) {
+                yield frame
+              }
+            } finally {
+              releaseFollow()
+            }
+          })()
         })
       }
     }
@@ -674,6 +1013,7 @@ export function mountTenantBridge(
         ? String((sessionArg as { id?: unknown }).id ?? '')
         : ''
     if (!sid) return
+    touchTrackedSession(sid)
     const evType =
       eventArg && typeof eventArg === 'object' && 'type' in eventArg
         ? String((eventArg as { type?: unknown }).type ?? '')
@@ -705,6 +1045,7 @@ export function mountTenantBridge(
     if (sid) {
       markTurnEnded(sid)
       admittedRootSessions.delete(sid)
+      trackedAgentHandles.delete(sid)
     }
   })
 
@@ -741,8 +1082,8 @@ export function mountTenantBridge(
     defaultUserContext: staticUserCtx,
   })
 
-  // 9. Mount dual-layer SSRF guard for `web_fetch` tool inside this UserHost
-  installSsrfGuard(ctx)
+  // 9. Mount dual-layer SSRF guard + Worker/per-user concurrency limiter for `web_fetch` (INV-U7)
+  installSsrfGuard(ctx, { userId: opts.user.id })
 
   // 10. Ensure user's default workspace & persistent per-user env directories exist on disk
   void fs
@@ -754,6 +1095,7 @@ export function mountTenantBridge(
     getActiveTurnCount: () => activeTurnSessions.size,
     releaseAllActiveTurns,
     cancelExpiredTurns,
+    reapIdleSessions,
     updateQuota: (nextQuota: UserQuota) => {
       staticUserCtx.quota = nextQuota
     },

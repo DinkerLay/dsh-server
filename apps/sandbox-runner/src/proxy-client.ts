@@ -4,8 +4,11 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   buildServiceAuthHeaders,
+  classifySandboxExecClass,
   classifySandboxProfile,
+  parseSandboxExecClass,
   RedisClusterBus,
+  type SandboxExecClass,
   type SandboxProfile,
 } from '@dsh-server/cluster-core'
 import { encodeFrame, FrameDecoder, FrameType, type SandboxStreamSpec } from './protocol.js'
@@ -31,6 +34,7 @@ function parseArgs(argv: string[]) {
   let sandboxUrl = process.env.DSH_SANDBOX_POOL_URL ?? ''
   let sandboxUrls: string[] = []
   let profile: SandboxProfile | undefined
+  let execClass: SandboxExecClass | undefined
   let cmdIndex = -1
 
   for (let i = 0; i < argv.length; i++) {
@@ -60,7 +64,10 @@ function parseArgs(argv: string[]) {
       i += 1
     } else if (a === '--profile' && i + 1 < argv.length) {
       const p = argv[i + 1]!.trim().toLowerCase()
-      if (p === 'light' || p === 'heavy') profile = p
+      if (p === 'light' || p === 'heavy' || p === 'unified') profile = p
+      i += 1
+    } else if (a === '--exec-class' && i + 1 < argv.length) {
+      execClass = parseSandboxExecClass(argv[i + 1]!)
       i += 1
     } else if (a === '--sandbox-url' && i + 1 < argv.length) {
       sandboxUrl = argv[i + 1]!
@@ -77,7 +84,7 @@ function parseArgs(argv: string[]) {
   }
 
   const cmd = cmdIndex >= 0 ? argv.slice(cmdIndex) : []
-  return { mode, userId, username, sessionId, workspaceRoot, allowNetwork, sandboxUrl, sandboxUrls, profile, cmd }
+  return { mode, userId, username, sessionId, workspaceRoot, allowNetwork, sandboxUrl, sandboxUrls, profile, execClass, cmd }
 }
 
 function inferUserIdFromPath(targetPath: string, usersRoot: string): { userId: string; ws: string } | null {
@@ -94,6 +101,7 @@ async function resolveSandboxEndpoints(
   explicitUrls: readonly string[],
   staticUrl: string,
   profile: SandboxProfile,
+  execClass?: SandboxExecClass,
 ): Promise<string[]> {
   if (explicitUrls.length > 0) return [...explicitUrls]
   if (staticUrl) {
@@ -108,10 +116,13 @@ async function resolveSandboxEndpoints(
     try {
       const allowLightFallbackToHeavy =
         (process.env.DSH_SANDBOX_LIGHT_SPILLOVER_HEAVY ?? 'false').trim().toLowerCase() === 'true'
-      const nodes = await bus.pickSandboxCandidates({ profile, allowLightFallbackToHeavy })
+      const nodes = await bus.pickSandboxCandidates({ profile, execClass, allowLightFallbackToHeavy })
       if (nodes.length > 0) return nodes.map((n) => n.endpointUrl)
       if (profile === 'heavy') {
         throw new Error('No online heavy sandbox nodes available in Redis cluster bus')
+      }
+      if (profile === 'unified') {
+        throw new Error('No online sandbox nodes available in Redis cluster bus (profile=unified)')
       }
     } finally {
       await bus.close()
@@ -142,12 +153,12 @@ function parseRetryAfterHeaderMs(headers: http.IncomingHttpHeaders): number | un
   const rawMs = headers['x-dsh-retry-after-ms']
   if (typeof rawMs === 'string' && rawMs.trim()) {
     const n = Number(rawMs.trim())
-    if (Number.isFinite(n) && n >= 50) return Math.min(5_000, Math.round(n))
+    if (Number.isFinite(n) && n >= 50) return Math.min(10_000, Math.round(n))
   }
   const rawSec = headers['retry-after']
   if (typeof rawSec === 'string' && rawSec.trim()) {
     const s = Number(rawSec.trim())
-    if (Number.isFinite(s) && s > 0) return Math.min(5_000, Math.round(s * 1_000))
+    if (Number.isFinite(s) && s > 0) return Math.min(10_000, Math.round(s * 1_000))
   }
   return undefined
 }
@@ -373,9 +384,16 @@ export async function runSandboxProxy(rawArgv: string[]): Promise<number> {
       forceProfile: process.env.DSH_SANDBOX_FORCE_PROFILE,
     })
 
+  const effectiveExecClass =
+    parsed.execClass ??
+    classifySandboxExecClass(parsed.cmd, {
+      mode: parsed.mode,
+      forceClass: process.env.DSH_SANDBOX_FORCE_EXEC_CLASS,
+    })
+
   let endpoints: string[]
   try {
-    endpoints = await resolveSandboxEndpoints(parsed.sandboxUrls, parsed.sandboxUrl, effectiveProfile)
+    endpoints = await resolveSandboxEndpoints(parsed.sandboxUrls, parsed.sandboxUrl, effectiveProfile, effectiveExecClass)
   } catch (err) {
     process.stderr.write(`dsh-sandbox-proxy: ${err instanceof Error ? err.message : String(err)}\n`)
     return 126
@@ -386,6 +404,7 @@ export async function runSandboxProxy(rawArgv: string[]): Promise<number> {
     username: parsed.username || undefined,
     sessionId: parsed.sessionId || undefined,
     profile: effectiveProfile,
+    execClass: effectiveExecClass,
     mode: parsed.mode,
     workspaceRoot: parsed.workspaceRoot || path.join(path.resolve(usersRoot), parsed.userId, 'workspace'),
     cwd,
@@ -424,8 +443,11 @@ export async function runSandboxProxy(rawArgv: string[]): Promise<number> {
       process.once('SIGTERM', onSig)
     })
 
+  let lastRoundAllBusy = false
   for (let round = 0; round < 100; round++) {
     let sawTransientBackpressure = false
+    let roundSawBusy = false
+    let roundSawNonBusy = false
     let minRetryAfterMs = 0
 
     // Pass 1 (Fast Work-Stealing Probe): when multiple candidates exist, probe for an immediately free slot first.
@@ -450,6 +472,11 @@ export async function runSandboxProxy(rawArgv: string[]): Promise<number> {
         return res.code
       }
       lastErr = `${ep}: ${res.reason}`
+      if (res.status === 429 || res.status === 503) {
+        roundSawBusy = true
+      } else {
+        roundSawNonBusy = true
+      }
       if (res.status !== 409) {
         sawTransientBackpressure = true
         if (res.retryAfterMs && (minRetryAfterMs === 0 || res.retryAfterMs < minRetryAfterMs)) {
@@ -458,11 +485,12 @@ export async function runSandboxProxy(rawArgv: string[]): Promise<number> {
       }
     }
 
+    lastRoundAllBusy = roundSawBusy && !roundSawNonBusy
     const remMs = retryDeadlineMs - Date.now()
     if (!sawTransientBackpressure || retryBudgetMs <= 0 || remMs <= 50) {
       break
     }
-    const expMs = Math.min(3_500, 300 * 2 ** Math.min(round, 4))
+    const expMs = Math.min(6_000, 500 * 2 ** Math.min(round, 4))
     const baseMs = Math.max(expMs, minRetryAfterMs)
     const jitterMs = Math.floor(Math.random() * Math.max(50, Math.floor(baseMs * 0.3)))
     const delayMs = Math.min(remMs, baseMs + jitterMs)
@@ -472,7 +500,13 @@ export async function runSandboxProxy(rawArgv: string[]): Promise<number> {
     }
   }
 
-  process.stderr.write(`dsh-sandbox-proxy: all sandbox candidates (${endpoints.length}) busy/unavailable (${lastErr})\n`)
+  if (lastRoundAllBusy) {
+    process.stderr.write(
+      `dsh-sandbox-busy: Sandbox runner queue full / overloaded (${endpoints.length} candidate(s) busy; ${lastErr})\n`,
+    )
+    return 75
+  }
+  process.stderr.write(`dsh-sandbox-proxy: all sandbox candidates (${endpoints.length}) unavailable (${lastErr})\n`)
   return 126
 }
 

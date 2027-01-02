@@ -997,7 +997,7 @@ async function loadCockpit() {
   const pools = sbx.pools || s.sandboxPools;
   const sbxNormalTotal = pools ? ((pools.totalCompleted || 0) + (pools.totalExitedNonZero || 0)) : 0;
   const sbxQueueTo = pools ? (pools.totalTimedOut || 0) : 0;
-  const sbxRejFull = pools ? (pools.totalRejectedFull || 0) : 0;
+  const sbxRejFull = pools ? ((pools.totalRejectedFull || 0) + (pools.totalRejectedPressure || 0)) : 0;
   // INV-S4: Separate genuine bwrap/container/OOM infra failures from queue backpressure (429 full & 60s queue T/O)
   const sbxRealInfraErr = pools
     ? (pools.totalExecInfraFailed != null
@@ -1068,7 +1068,12 @@ async function loadCockpit() {
     ? ('App ' + (latest.appMemPct ?? latest.memPct) + '%' + (latest.sandboxMemPct != null ? (' · Sbx ' + latest.sandboxMemPct + '%') : '') + ' · W总 ' + (latest.workerRssTotalMb ?? latest.nodeRssMb) + 'M')
     : '-';
   $('loopChartMeta').textContent = latest ? ('EL p99 ' + latest.eventLoopP99Ms + 'ms · Worker ' + (latest.workerCount ?? s.sharedWorkers) + '台') : '-';
-  $('sbxChartMeta').textContent = latest ? ('Run ' + (latest.sandboxRunning ?? 0) + '/' + (sbxCap || '-') + ' · Q ' + (latest.sandboxQueued ?? 0) + ' · W95 ' + sbxW95 + 'ms') : '-';
+  const hasUnifiedPool = Boolean(pools && pools.unified && pools.unified.onlineNodes > 0 && pools.execClasses);
+  $('sbxChartMeta').textContent = hasUnifiedPool
+    ? ('Fast ' + pools.execClasses.fast.running + '/' + pools.execClasses.fast.capacity + ' (Q' + pools.execClasses.fast.queued + ' ' + pools.execClasses.fast.queueWaitP95Ms + 'ms) · Batch ' + pools.execClasses.batch.running + '/' + pools.execClasses.batch.capacity + ' (Q' + pools.execClasses.batch.queued + ' ' + pools.execClasses.batch.queueWaitP95Ms + 'ms) · BG ' + pools.execClasses.background.running + '/' + pools.execClasses.background.capacity)
+    : (pools && (pools.light.onlineNodes > 0 || pools.heavy.onlineNodes > 0)
+        ? ('Light ' + pools.light.running + '/' + pools.light.capacity + ' (Q' + pools.light.queued + ' ' + pools.light.queueWaitP95Ms + 'ms) · Heavy ' + pools.heavy.running + '/' + pools.heavy.capacity + ' (Q' + pools.heavy.queued + ' ' + pools.heavy.queueWaitP95Ms + 'ms)')
+        : (latest ? ('Run ' + (latest.sandboxRunning ?? 0) + '/' + (sbxCap || '-') + ' · Q ' + (latest.sandboxQueued ?? 0) + ' · W95 ' + sbxW95 + 'ms') : '-'));
   $('llmChartMeta').textContent = latestLlm
     ? (latestLlm.requestsPerMin + ' req/m · ' + latestLlm.kTokensPerMin + ' Ktok/m · PG ' + (latest ? latest.pgActiveConns + '/' + latest.pgTotalConns : '-'))
     : ('PG 连接 ' + (latest ? (latest.pgActiveConns + '/' + latest.pgTotalConns) : '-') + ' · 503:' + gwShed + ' 429:' + gw429);
@@ -1112,7 +1117,7 @@ async function loadCockpit() {
       : ('宿主机 RAM: ' + hostMemPct + '% · 进程 RSS: ' + n.nodeRssMb + 'M');
     const isSkewed = n.nodeRole === 'worker' && onlineWorkers.length >= 2 && avgWorkerUsers >= 4 && Number(n.activeUsers) > avgWorkerUsers * 1.5;
     const roleBadge = n.nodeRole === 'sandbox'
-      ? '<span class="pill '+(n.sandboxProfile==='light'?'ok':'info')+'">'+esc(n.nodeRole)+':'+esc((n.sandboxProfile||'heavy').toUpperCase())+'</span>'
+      ? '<span class="pill '+(n.sandboxProfile==='light' || n.sandboxProfile==='unified'?'ok':'info')+'">'+esc(n.nodeRole)+':'+esc((n.sandboxProfile||'heavy').toUpperCase())+'</span>'
       : '<span class="pill info">'+esc(n.nodeRole)+'</span>';
     return '<tr>' +
       '<td class="mono"><strong>'+esc(n.nodeId)+'</strong><span class="node-sub">'+esc(n.endpointUrl.replace(/^https?:\\/\\//,''))+'</span></td>' +
@@ -1129,11 +1134,14 @@ async function loadCockpit() {
   if (auto) {
     const regCls = auto.regime === 'contention' ? 'crit' : (auto.regime === 'balanced' ? 'ok' : 'warn');
     const lastAct = auto.recentActions && auto.recentActions[0] ? (auto.recentActions[0].action + ': ' + auto.recentActions[0].detail.slice(0, 56)) : '平稳运行';
+    const sbxKnobLabel = hasUnifiedPool
+      ? ('Unified Batch ' + (auto.config.unifiedBatchMinSlots||6) + '~' + (auto.config.unifiedBatchMaxSlots||10) + '槽')
+      : ('Heavy ' + auto.config.sandboxMinSlots + '~' + auto.config.sandboxMaxSlots + ' · Light ' + (auto.config.lightSandboxMinSlots||12) + '~' + (auto.config.lightSandboxMaxSlots||24) + '槽');
     $('vipSlotNote').innerHTML =
       '<span class="row">' +
         '<strong>双向弹性协调器</strong>' +
         '<span class="pill '+regCls+'">'+esc(auto.regime)+'</span>' +
-        '<span class="mono">Worker '+auto.config.minWorkers+'~'+auto.config.maxWorkers+' (弹性+'+auto.autoscaledWorkers.length+') · Heavy '+auto.config.sandboxMinSlots+'~'+auto.config.sandboxMaxSlots+' · Light '+(auto.config.lightSandboxMinSlots||12)+'~'+(auto.config.lightSandboxMaxSlots||24)+'槽</span>' +
+        '<span class="mono">Worker '+auto.config.minWorkers+'~'+auto.config.maxWorkers+' (弹性+'+auto.autoscaledWorkers.length+') · '+sbxKnobLabel+'</span>' +
         '<span class="pill '+(auto.dockerScaler.available?'ok':'warn')+'">Docker '+(auto.dockerScaler.available?'OK':'降级')+'</span>' +
         '<span style="color:var(--muted)">'+esc(lastAct)+'</span>' +
       '</span>' +
@@ -1193,15 +1201,22 @@ async function loadCockpit() {
   $('routeCountMeta').textContent = '在线 ' + uSum.onlineWsUsers + ' / 绑定 ' + lastActiveUsers.length;
   renderActiveUsersTable();
 
-  // Row 4 Left: Sandbox Pool Nodes Strip (Unified Base Image, Kernel Core Isolation & 5-Way Honest Metrics) + Live Executions
+  // Row 4 Left: Sandbox Pool Nodes Strip (Unified 3-Slice MLFQ or Legacy Split-Tier + 5-Way Honest Metrics) + Live Executions
   const lRealErr = pools ? (pools.light.totalExecInfraFailed ?? Math.max(0, (pools.light.totalInfraFailed||0) - (pools.light.totalTimedOut||0))) : 0;
   const hRealErr = pools ? (pools.heavy.totalExecInfraFailed ?? Math.max(0, (pools.heavy.totalInfraFailed||0) - (pools.heavy.totalTimedOut||0))) : 0;
   const tierChips = pools
-    ? [
-        '<span class="probe-chip '+(pools.light.onlineNodes>0?(lRealErr>0?'fail':'ok'):'warn')+'"><span class="pill ok">LIGHT池</span> <span class="mono">'+pools.light.onlineNodes+'节点 · Run '+pools.light.running+'/'+pools.light.capacity+' · Q '+pools.light.queued+'/'+pools.light.maxQueued+' · W95 '+pools.light.queueWaitP95Ms+'ms · 429:'+(pools.light.totalRejectedFull||0)+' · T/O:'+(pools.light.totalTimedOut||0)+' · 真故障:'+lRealErr+'</span></span>',
-        '<span class="probe-chip '+(pools.heavy.onlineNodes>0?(hRealErr>0?'fail':'ok'):'fail')+'"><span class="pill info">HEAVY池</span> <span class="mono">'+pools.heavy.onlineNodes+'节点 · Run '+pools.heavy.running+'/'+pools.heavy.capacity+' · Q '+pools.heavy.queued+'/'+pools.heavy.maxQueued+' · W95 '+pools.heavy.queueWaitP95Ms+'ms · 429:'+(pools.heavy.totalRejectedFull||0)+' · T/O:'+(pools.heavy.totalTimedOut||0)+' · 真故障:'+hRealErr+'</span></span>',
-        '<span class="probe-chip '+(sbxRealInfraErr>0?'fail':'ok')+'"><span class="mono">沙盒健康 '+sbxInfraHealthPct+'% · OK '+(pools.totalCompleted||0)+' · Exit≠0 '+(pools.totalExitedNonZero||0)+' · 429背压 '+sbxRejFull+' · 排队T/O '+sbxQueueTo+' · 真故障 '+sbxRealInfraErr+'</span></span>',
-      ]
+    ? (hasUnifiedPool
+        ? [
+            '<span class="probe-chip ok"><span class="pill ok">FAST车道</span> <span class="mono">Run '+pools.execClasses.fast.running+'/'+pools.execClasses.fast.capacity+' · Q '+pools.execClasses.fast.queued+'/'+pools.execClasses.fast.maxQueued+' · W95 '+pools.execClasses.fast.queueWaitP95Ms+'ms · 429:'+(pools.execClasses.fast.totalRejectedFull||0)+'</span></span>',
+            '<span class="probe-chip '+(pools.execClasses.batch.queued>0?'warn':'ok')+'"><span class="pill info">BATCH池</span> <span class="mono">Run '+pools.execClasses.batch.running+'/'+pools.execClasses.batch.capacity+' · Q '+pools.execClasses.batch.queued+'/'+pools.execClasses.batch.maxQueued+' · W95 '+pools.execClasses.batch.queueWaitP95Ms+'ms · 429:'+(pools.execClasses.batch.totalRejectedFull||0)+' · T/O:'+(pools.execClasses.batch.totalTimedOut||0)+'</span></span>',
+            '<span class="probe-chip ok"><span class="pill">BG后台</span> <span class="mono">Run '+pools.execClasses.background.running+'/'+pools.execClasses.background.capacity+' · Q '+pools.execClasses.background.queued+'/'+pools.execClasses.background.maxQueued+'</span></span>',
+            '<span class="probe-chip '+(sbxRealInfraErr>0?'fail':'ok')+'"><span class="mono">沙盒健康 '+sbxInfraHealthPct+'% · OK '+(pools.totalCompleted||0)+' · Exit≠0 '+(pools.totalExitedNonZero||0)+' · 429背压 '+sbxRejFull+' · 排队T/O '+sbxQueueTo+' · 真故障 '+sbxRealInfraErr+'</span></span>',
+          ]
+        : [
+            '<span class="probe-chip '+(pools.light.onlineNodes>0?(lRealErr>0?'fail':'ok'):'warn')+'"><span class="pill ok">LIGHT池</span> <span class="mono">'+pools.light.onlineNodes+'节点 · Run '+pools.light.running+'/'+pools.light.capacity+' · Q '+pools.light.queued+'/'+pools.light.maxQueued+' · W95 '+pools.light.queueWaitP95Ms+'ms · 429:'+(pools.light.totalRejectedFull||0)+' · T/O:'+(pools.light.totalTimedOut||0)+' · 真故障:'+lRealErr+'</span></span>',
+            '<span class="probe-chip '+(pools.heavy.onlineNodes>0?(hRealErr>0?'fail':'ok'):'fail')+'"><span class="pill info">HEAVY池</span> <span class="mono">'+pools.heavy.onlineNodes+'节点 · Run '+pools.heavy.running+'/'+pools.heavy.capacity+' · Q '+pools.heavy.queued+'/'+pools.heavy.maxQueued+' · W95 '+pools.heavy.queueWaitP95Ms+'ms · 429:'+(pools.heavy.totalRejectedFull||0)+' · T/O:'+(pools.heavy.totalTimedOut||0)+' · 真故障:'+hRealErr+'</span></span>',
+            '<span class="probe-chip '+(sbxRealInfraErr>0?'fail':'ok')+'"><span class="mono">沙盒健康 '+sbxInfraHealthPct+'% · OK '+(pools.totalCompleted||0)+' · Exit≠0 '+(pools.totalExitedNonZero||0)+' · 429背压 '+sbxRejFull+' · 排队T/O '+sbxQueueTo+' · 真故障 '+sbxRealInfraErr+'</span></span>',
+          ])
     : [];
   $('sbxNodeStrip').innerHTML = sbx.nodes.length === 0
     ? '<span class="pill crit">无在线 Sandbox 节点</span>'
@@ -1211,16 +1226,22 @@ async function loadCockpit() {
         const maxQ = (n.metadata && n.metadata.limits && n.metadata.limits.maxQueuedGlobal) ?? (n.metadata && n.metadata.maxQueuedGlobal) ?? '-';
         const w95 = (n.metadata && n.metadata.queueWaitP95Ms != null) ? (' · W95 ' + n.metadata.queueWaitP95Ms + 'ms') : '';
         const cgOn = n.metadata && n.metadata.cgroupV2 && n.metadata.cgroupV2.enabled;
+        const mlfqMeta = n.metadata && n.metadata.mlfq;
+        const pressMeta = n.metadata && n.metadata.poolPressure;
+        const ecMeta = n.metadata && n.metadata.execClasses;
         const coreNum = Number(n.containerCpuLimitCores);
         const coreCap = n.containerCpuLimitCores != null && isFinite(coreNum) && coreNum > 0 ? ((Math.round(coreNum * 10) / 10) + 'c') : '';
         const cCpu = n.containerCpuPct != null && isFinite(Number(n.containerCpuPct)) ? (Math.round(Number(n.containerCpuPct)) + '%' + (coreCap ? '/' + coreCap : '')) : '';
+        const detailTxt = ecMeta
+          ? ('F '+(ecMeta.fast?.running ?? 0)+'/'+(ecMeta.fast?.capacity ?? '-')+' · B '+(ecMeta.batch?.running ?? 0)+'/'+(ecMeta.batch?.capacity ?? '-')+' (Q'+(ecMeta.batch?.queued ?? 0)+') · BG '+(ecMeta.background?.running ?? 0)+'/'+(ecMeta.background?.capacity ?? '-') + (mlfqMeta ? (' · MLFQ:'+(mlfqMeta.demotions ?? mlfqMeta.migrations ?? 0)+'↓') : '') + (pressMeta ? (' · PSI:'+Math.round(pressMeta.cpuPsiSomeAvg10||0)+'% PID:'+(pressMeta.pidsCurrent ?? 0)) : ''))
+          : ('Run '+n.activeSandboxes+'/'+lim+' · Q '+n.sandboxQueued+'/'+maxQ+w95);
         return '<span class="probe-chip '+(n.healthy?'ok':'fail')+'">' +
-          '<span class="pill '+(prof==='light'?'ok':'info')+'">'+esc(String(prof).toUpperCase())+'</span> ' +
+          '<span class="pill '+(prof==='light' || prof==='unified'?'ok':'info')+'">'+esc(String(prof).toUpperCase())+'</span> ' +
           '<strong class="mono">'+esc(n.nodeId)+'</strong> ' +
           statusBadge(n.status, n.healthy) + ' ' +
           (n.metadata && n.metadata.bwrapAvailable ? '<span class="c-ok">bwrap✓</span>' : '<span class="c-warn">bwrap?</span>') +
           (cgOn ? ' <span class="c-ok">cg2✓</span>' : '') +
-          ' <span class="mono">'+(cCpu ? 'CPU '+esc(cCpu)+' · ' : '')+'Run '+n.activeSandboxes+'/'+esc(lim)+' · Q '+n.sandboxQueued+'/'+esc(maxQ)+esc(w95)+'</span>' +
+          ' <span class="mono">'+(cCpu ? 'CPU '+esc(cCpu)+' · ' : '')+esc(detailTxt)+'</span>' +
         '</span>';
       })).join('');
   lastSbxExecs = Array.isArray(sbx.executions) ? sbx.executions : [];
