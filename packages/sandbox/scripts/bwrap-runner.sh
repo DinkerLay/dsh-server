@@ -157,6 +157,48 @@ elif [ -d "$USER_ENV" ]; then
   USER_ENV_READY=1
 fi
 
+# Strictly isolated per-user persistent /tmp ($USERS_ROOT/<uid>/tmp -> /tmp) in workspace-write mode.
+# Matches StrictUserSandboxedFileSystem quota accounting (workspace + tmp + env) so multi-step
+# agent scripts written to /tmp persist seamlessly across sequential bash calls and light/heavy nodes
+# without any cross-user leakage. Read-only mode retains an ephemeral --tmpfs /tmp scratchpad.
+USER_TMP="$USER_ROOT/tmp"
+USER_TMP_READY=0
+assert_safe_tmp_path() {
+  _target="$1"
+  if [ -L "$_target" ]; then
+    printf 'dsh-sandbox: refusing symlink inside user tmp: %s\n' "$_target" >&2
+    exit 126
+  fi
+  _canon="$(realpath -m -- "$_target")"
+  case "$_canon" in
+    "$USER_TMP"|"$USER_TMP"/*)
+      return 0
+      ;;
+    *)
+      printf 'dsh-sandbox: refusing user tmp path outside tenant root: %s\n' "$_target" >&2
+      exit 126
+      ;;
+  esac
+}
+
+if [ -L "$USER_TMP" ]; then
+  printf 'dsh-sandbox: refusing symlink user tmp root: %s\n' "$USER_TMP" >&2
+  exit 126
+fi
+
+if [ "$MODE" = "workspace-write" ]; then
+  assert_safe_tmp_path "$USER_TMP"
+  if [ ! -e "$USER_TMP" ]; then
+    mkdir -m 0750 "$USER_TMP" 2>/dev/null || true
+  fi
+  if [ -L "$USER_TMP" ] || [ ! -d "$USER_TMP" ]; then
+    printf 'dsh-sandbox: refusing invalid user tmp root: %s\n' "$USER_TMP" >&2
+    exit 126
+  fi
+  assert_safe_tmp_path "$USER_TMP"
+  USER_TMP_READY=1
+fi
+
 PWD_CANON="$(realpath -m -- "$CUR_DIR")"
 case "$PWD_CANON" in
   "$USER_WS"|"$USER_WS"/*)
@@ -239,7 +281,7 @@ run_bwrap() {
     "$@"
 
   # Bind ONLY this user's own workspace at both canonical $USER_WS and standard /workspace alias,
-  # plus their isolated persistent /opt/user-env overlay (INV-T4: zero cross-user leakage).
+  # plus their isolated persistent /opt/user-env overlay (zero cross-user leakage).
   if [ "$USER_ENV_READY" -eq 1 ]; then
     set -- --dir /opt "$WS_BIND_FLAG" "$USER_ENV" /opt/user-env "$@"
   fi
@@ -291,10 +333,15 @@ run_bwrap() {
     set -- --unshare-net "$@"
   fi
 
-  # Blank allowlist rootfs (`--tmpfs /`), virtual /dev & /proc, isolated PID, drop ALL caps
+  # Blank allowlist rootfs (`--tmpfs /`), per-user persistent /tmp (workspace-write) or ephemeral /tmp (read-only),
+  # virtual /dev & /proc, isolated PID, drop ALL caps
+  if [ "$USER_TMP_READY" -eq 1 ]; then
+    set -- --bind "$USER_TMP" /tmp "$@"
+  else
+    set -- --tmpfs /tmp "$@"
+  fi
   set -- \
     --tmpfs / \
-    --tmpfs /tmp \
     --tmpfs /run \
     --dir /var \
     --tmpfs /var/tmp \

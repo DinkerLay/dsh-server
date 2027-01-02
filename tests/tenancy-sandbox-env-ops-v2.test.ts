@@ -547,6 +547,95 @@ describe('INV-T3 & INV-T4: Unified Sandbox /workspace + Isolated Persistent /opt
     }
     expect(exitCode).toBe(126)
   })
+
+  it('persists per-user /tmp across sequential bwrap invocations with zero cross-user leakage, symlink rejection, and ephemeral read-only scratchpad', async () => {
+    const bwrapOk = await hasWorkingBwrap()
+    if (!bwrapOk) {
+      return
+    }
+    const baseRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-user-tmp-'))
+    createdRoots.push(baseRoot)
+
+    const usersRoot = path.join(baseRoot, 'users')
+    const aliceWs = path.join(usersRoot, 'alice', 'workspace')
+    const bobWs = path.join(usersRoot, 'bob', 'workspace')
+    await fs.mkdir(aliceWs, { recursive: true })
+    await fs.mkdir(bobWs, { recursive: true })
+    const bwrapEnv = { ...process.env, DSH_USERS_ROOT: usersRoot, DSH_HOME: baseRoot }
+
+    // 1. Step 1: Alice writes a helper script to /tmp/helper.py in workspace-write mode
+    await execFileAsync(
+      'bash',
+      [
+        BWRAP_SCRIPT,
+        '--bind',
+        aliceWs,
+        aliceWs,
+        '--',
+        'bash',
+        '-lc',
+        'cat > /tmp/helper.py << "EOF"\nprint("ALICE_TMP_PERSISTED_OK")\nEOF',
+      ],
+      { timeout: 10_000, env: bwrapEnv, cwd: aliceWs },
+    )
+
+    // 2. Step 2: Separate bwrap invocation for Alice executes /tmp/helper.py seamlessly!
+    const aliceRun2 = await execFileAsync(
+      'bash',
+      [BWRAP_SCRIPT, '--bind', aliceWs, aliceWs, '--', 'python3', '/tmp/helper.py'],
+      { timeout: 10_000, env: bwrapEnv, cwd: aliceWs },
+    )
+    expect(aliceRun2.stdout.trim()).toBe('ALICE_TMP_PERSISTED_OK')
+
+    // 3. Bob MUST NOT see Alice's /tmp/helper.py
+    const bobRun = await execFileAsync(
+      'bash',
+      [
+        BWRAP_SCRIPT,
+        '--bind',
+        bobWs,
+        bobWs,
+        '--',
+        'bash',
+        '-lc',
+        'test -f /tmp/helper.py && echo LEAK_TMP || echo ISOLATED_TMP',
+      ],
+      { timeout: 10_000, env: bwrapEnv, cwd: bobWs },
+    )
+    expect(bobRun.stdout.trim()).toBe('ISOLATED_TMP')
+
+    // 4. Read-only mode MUST use an ephemeral writable /tmp scratchpad without mutating $USER_ROOT/tmp
+    const roRun = await execFileAsync(
+      'bash',
+      [
+        BWRAP_SCRIPT,
+        '--',
+        'bash',
+        '-lc',
+        'echo ro-scratch > /tmp/ro_only.txt && test ! -f /tmp/helper.py && echo RO_TMPFS_OK',
+      ],
+      { timeout: 10_000, env: bwrapEnv, cwd: aliceWs },
+    )
+    expect(roRun.stdout.trim()).toBe('RO_TMPFS_OK')
+    await expect(fs.access(path.join(usersRoot, 'alice', 'tmp', 'ro_only.txt'))).rejects.toThrow()
+
+    // 5. Symlink escape attempt on $USER_ROOT/tmp -> /etc MUST fail closed with exit 126
+    const evilRoot = path.join(usersRoot, 'evil_tmp')
+    const evilWs = path.join(evilRoot, 'workspace')
+    await fs.mkdir(evilWs, { recursive: true })
+    await fs.symlink('/etc', path.join(evilRoot, 'tmp'))
+    let exitCode = 0
+    try {
+      await execFileAsync('bash', [BWRAP_SCRIPT, '--bind', evilWs, evilWs, '--', 'echo', 'nope'], {
+        timeout: 10_000,
+        env: bwrapEnv,
+        cwd: evilWs,
+      })
+    } catch (err) {
+      exitCode = Number((err as { code?: number }).code ?? 1)
+    }
+    expect(exitCode).toBe(126)
+  })
 })
 
 describe('INV-T5: Sandbox Outcome Separation & Ops Control Plane v2 UI', () => {
