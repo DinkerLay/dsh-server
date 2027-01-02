@@ -1,6 +1,10 @@
+import { execFile as execFileCb } from 'node:child_process'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { logWarn } from '@dsh-server/cluster-core'
+import { promisify } from 'node:util'
+import { logWarn, parseProcSelfCgroupV2Path } from '@dsh-server/cluster-core'
+
+const execFile = promisify(execFileCb)
 
 const SAFE_EXEC_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/
 const CPU_PERIOD_US = 100_000
@@ -22,7 +26,7 @@ export interface ExecCgroupHandle {
   readonly demoted: boolean
   /** Dynamically throttle & deprioritize a running execution (e.g. Light MLFQ demotion after 2s). */
   demote(cpuQuotaPct: number, cpuWeight: number): Promise<boolean>
-  /** Read whether the kernel OOM-killed this execution cgroup (`oom_kill > 0` in `memory.events`). */
+  /** Read whether the kernel OOM-killed this execution cgroup (`oom_kill` / `oom_group_kill > 0`). */
   wasOomKilled(): Promise<boolean>
   /** Atomically SIGKILL every process and descendant inside this execution cgroup (`cgroup.kill = 1`). */
   killAll(): Promise<boolean>
@@ -35,6 +39,8 @@ export interface CgroupV2ExecManagerOptions {
   rootDir?: string
   /** Whether to migrate current root PIDs into `<root>/daemon` and enable subtree controllers (default true). */
   manageHierarchy?: boolean
+  /** Soft memory protection (`memory.low` in MiB) for `/daemon` so exec children cannot OOM-kill the runner daemon. */
+  daemonMemoryLowMb?: number
 }
 
 export function formatCgroupCpuMax(cpuQuotaPct: number, periodUs = CPU_PERIOD_US): string {
@@ -49,10 +55,15 @@ export function clampCgroupCpuWeight(weight: number | undefined, fallback = 100)
 }
 
 export function parseMemoryEventsOomKill(raw: string): number {
-  const m = /^oom_kill\s+(\d+)/m.exec(raw)
-  if (!m) return 0
-  const n = Number(m[1])
-  return Number.isFinite(n) && n > 0 ? n : 0
+  let maxKills = 0
+  for (const line of raw.split('\n')) {
+    const m = /^\s*(?:oom_kill|oom_group_kill)\s+(\d+)\s*$/.exec(line)
+    if (m) {
+      const n = Number(m[1])
+      if (Number.isFinite(n) && n > maxKills) maxKills = n
+    }
+  }
+  return maxKills
 }
 
 async function writeFileQuiet(filePath: string, content: string): Promise<boolean> {
@@ -64,11 +75,34 @@ async function writeFileQuiet(filePath: string, content: string): Promise<boolea
   }
 }
 
+async function pathExists(filePath: string): Promise<boolean> {
+  try {
+    await fs.access(filePath)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Verifies we are inside a container with a private cgroup v2 namespace (`cgroup: private`)
+ * before mutating `/sys/fs/cgroup`. Prevents touching the host root cgroup on bare metal or
+ * under `cgroup: host` (P0-1).
+ */
+async function isPrivateContainerCgroupV2Namespace(): Promise<boolean> {
+  const inContainer = (await pathExists('/.dockerenv')) || (await pathExists('/run/.containerenv'))
+  if (!inContainer) return false
+  const selfRaw = await fs.readFile('/proc/self/cgroup', 'utf8').catch(() => '')
+  const rel = parseProcSelfCgroupV2Path(selfRaw)
+  return rel === '/' || rel === '/daemon' || (rel !== null && rel.startsWith('/daemon/'))
+}
+
 /**
  * Native Linux cgroup v2 per-execution isolator (`INV-S2`).
  *
  * Inside a Docker container running on cgroup v2 (`cgroupns=private`), `/sys/fs/cgroup` is the
- * container's own cgroup root. Because Linux cgroup v2 forbids enabling `subtree_control` while
+ * container's own cgroup root (mounted `ro` by default, remounted `rw` inside the private
+ * cgroupns using `SYS_ADMIN`). Because Linux cgroup v2 forbids enabling `subtree_control` while
  * live processes sit in the root cgroup ("no internal processes" rule), `init()` migrates the
  * container's daemon PIDs (`docker-init`, `node`) into `/sys/fs/cgroup/daemon`, enables
  * `+cpu +memory +pids` on both root and `/sys/fs/cgroup/exec`, and then places EVERY `bwrap`
@@ -77,6 +111,7 @@ async function writeFileQuiet(filePath: string, content: string): Promise<boolea
  * Guarantees:
  *   - Hard per-command CPU bandwidth cap (`cpu.max`: Light `0.5C`, Heavy `1.0C`).
  *   - Hard per-command RAM + zero-swap + group-OOM kill (`memory.max`, `memory.swap.max=0`, `memory.oom.group=1`).
+ *   - Soft `/daemon` RAM protection (`memory.low`) so child exec pressure never kills the runner daemon.
  *   - Hard per-command process/thread cap (`pids.max`).
  *   - Live MLFQ demotion (`cpu.weight` + `cpu.max` tighten) for light commands exceeding their fast slice.
  *   - Atomic kernel process-tree destruction (`cgroup.kill=1`) on cancel/timeout/admin kill.
@@ -87,6 +122,7 @@ export class CgroupV2ExecManager {
   private readonly daemonDir: string
   private readonly execRootDir: string
   private readonly manageHierarchy: boolean
+  private readonly daemonMemoryLowMb: number
   private enabled = false
   private availableControllers = new Set<string>()
   private totalDemotions = 0
@@ -97,6 +133,8 @@ export class CgroupV2ExecManager {
     this.daemonDir = path.join(this.rootDir, 'daemon')
     this.execRootDir = path.join(this.rootDir, 'exec')
     this.manageHierarchy = opts.manageHierarchy !== false
+    const rawLow = opts.daemonMemoryLowMb ?? Number(process.env.DSH_SANDBOX_DAEMON_MEMORY_LOW_MB ?? 256)
+    this.daemonMemoryLowMb = Number.isFinite(rawLow) && rawLow >= 32 ? Math.floor(rawLow) : 256
   }
 
   get isEnabled(): boolean {
@@ -116,6 +154,18 @@ export class CgroupV2ExecManager {
     }
   }
 
+  private async drainRootProcsToDaemon(): Promise<void> {
+    const rootProcsRaw = await fs.readFile(path.join(this.rootDir, 'cgroup.procs'), 'utf8').catch(() => '')
+    const rootPids = rootProcsRaw
+      .split(/\s+/)
+      .map((s) => s.trim())
+      .filter((s) => /^\d+$/.test(s))
+    const daemonProcsPath = path.join(this.daemonDir, 'cgroup.procs')
+    for (const pid of rootPids) {
+      await writeFileQuiet(daemonProcsPath, `${pid}\n`)
+    }
+  }
+
   async init(): Promise<boolean> {
     if ((process.env.DSH_SANDBOX_CGROUP_V2 ?? 'auto').trim().toLowerCase() === 'false') {
       this.enabled = false
@@ -123,6 +173,19 @@ export class CgroupV2ExecManager {
     }
 
     try {
+      // P0-1: Refuse mutating `/sys/fs/cgroup` unless verified inside a container-private cgroupns
+      if (this.manageHierarchy && this.rootDir === '/sys/fs/cgroup') {
+        const isPrivate = await isPrivateContainerCgroupV2Namespace()
+        if (!isPrivate) {
+          logWarn(
+            'cgroup-exec',
+            'Skipping /sys/fs/cgroup hierarchy setup: not running inside a container-private cgroup v2 namespace',
+          )
+          this.enabled = false
+          return false
+        }
+      }
+
       const rawCtrls = await fs.readFile(path.join(this.rootDir, 'cgroup.controllers'), 'utf8')
       const ctrls = new Set(rawCtrls.trim().split(/\s+/).filter(Boolean))
       if (!ctrls.has('cpu') && !ctrls.has('memory') && !ctrls.has('pids')) {
@@ -131,29 +194,44 @@ export class CgroupV2ExecManager {
       }
 
       if (this.manageHierarchy) {
-        await fs.mkdir(this.daemonDir, { recursive: true })
+        try {
+          await fs.mkdir(this.daemonDir, { recursive: true })
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | null)?.code
+          // P0-1: Docker `--cgroupns=private` mounts `/sys/fs/cgroup` read-only by default.
+          // Remounting rw inside the container's own private cgroupns (via `cap_add: [SYS_ADMIN]`)
+          // unlocks subtree delegation without touching host cgroups or needing `privileged: true`.
+          if (code === 'EROFS' && this.rootDir === '/sys/fs/cgroup') {
+            await execFile('mount', ['-o', 'remount,rw', '/sys/fs/cgroup'])
+            await fs.mkdir(this.daemonDir, { recursive: true })
+          } else {
+            throw err
+          }
+        }
         await fs.mkdir(this.execRootDir, { recursive: true })
 
         // Move all live root PIDs (docker-init, node runner, etc.) into `<root>/daemon` so the
         // Linux cgroup v2 "no internal processes" rule permits enabling subtree_control on root.
-        const rootProcsRaw = await fs.readFile(path.join(this.rootDir, 'cgroup.procs'), 'utf8').catch(() => '')
-        const rootPids = rootProcsRaw
-          .split(/\s+/)
-          .map((s) => s.trim())
-          .filter((s) => /^\d+$/.test(s))
-        const daemonProcsPath = path.join(this.daemonDir, 'cgroup.procs')
-        for (const pid of rootPids) {
-          await writeFileQuiet(daemonProcsPath, `${pid}\n`)
-        }
+        await this.drainRootProcsToDaemon()
 
-        // Enable controllers one by one so partial availability still works cleanly
+        // Enable controllers one by one; if a transient PID spawned at root, re-drain once and retry.
         for (const ctrl of ['cpu', 'memory', 'pids']) {
           if (!ctrls.has(ctrl)) continue
-          const okRoot = await writeFileQuiet(path.join(this.rootDir, 'cgroup.subtree_control'), `+${ctrl}\n`)
+          let okRoot = await writeFileQuiet(path.join(this.rootDir, 'cgroup.subtree_control'), `+${ctrl}\n`)
+          if (!okRoot) {
+            await this.drainRootProcsToDaemon()
+            okRoot = await writeFileQuiet(path.join(this.rootDir, 'cgroup.subtree_control'), `+${ctrl}\n`)
+          }
           if (okRoot) {
             await writeFileQuiet(path.join(this.execRootDir, 'cgroup.subtree_control'), `+${ctrl}\n`)
             this.availableControllers.add(ctrl)
           }
+        }
+
+        // P2-2: Soft memory protection for `/daemon` so exec/* pressure does not OOM-kill the runner itself
+        if (this.availableControllers.has('memory')) {
+          const lowBytes = this.daemonMemoryLowMb * 1024 * 1024
+          await writeFileQuiet(path.join(this.daemonDir, 'memory.low'), `${lowBytes}\n`)
         }
       } else {
         await fs.mkdir(this.execRootDir, { recursive: true })
@@ -199,19 +277,27 @@ export class CgroupV2ExecManager {
     }
   }
 
-  private async sweepStaleExecDirs(): Promise<void> {
+  async sweepStaleExecDirs(activeExecIds?: ReadonlySet<string>): Promise<number> {
+    let swept = 0
     try {
       const entries = await fs.readdir(this.execRootDir, { withFileTypes: true })
       for (const ent of entries) {
         if (!ent.isDirectory()) continue
         if (!ent.name.startsWith('sbx_') && !ent.name.startsWith('_probe_')) continue
+        if (activeExecIds && activeExecIds.has(ent.name)) continue
         const full = path.join(this.execRootDir, ent.name)
         await writeFileQuiet(path.join(full, 'cgroup.kill'), '1\n')
-        await fs.rmdir(full).catch(() => {})
+        try {
+          await fs.rmdir(full)
+          swept++
+        } catch {
+          // still busy or mock dir with regular files
+        }
       }
     } catch {
       // ignore
     }
+    return swept
   }
 
   async allocate(execId: string, limits: ExecCgroupLimits): Promise<ExecCgroupHandle | null> {

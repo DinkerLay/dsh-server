@@ -71,7 +71,7 @@ const PYTHON_INLINE_IMPORT_PROBE_SQ_RE =
   /^\s*(?:\/[^\s;&|]+\/)?python3?\s+-c\s+'(?:import|from)\s+[^';\n]+;\s*print\([^'\n]{0,200}\)'\s*$/
 
 const HEAVY_NUMERIC_OPS_RE =
-  /(?:\.fit\(|\.transform\(|\.predict\(|\.zeros\(|\.ones\(|\.random\.|\.svd\(|\.solve\(|linalg|savefig\(|pyplot|RandomForest|GradientBoosting|LogisticRegression|MonteCarlo|multiprocessing|ProcessPoolExecutor|ThreadPoolExecutor)/
+  /(?:\.fit\(|\.transform\(|\.predict\(|\.zeros\(|\.ones\(|\.random\.|\.svd\(|\.solve\(|linalg|savefig\(|pyplot|RandomForest|GradientBoosting|LogisticRegression|MonteCarlo|multiprocessing|ProcessPoolExecutor|ThreadPoolExecutor|\bos\.system\s*\(|\bsubprocess\b|\bexec\s*\(|\beval\s*\(|__import__\s*\(|\bfor\s+\w+\s+in\b|\bwhile\s+)/
 
 // Compiled once: genuine compute-heavy compilers, bundlers, test suites, SWE repos, and opaque scripts.
 // NOTE: Leading boundary class `(?:^|[\s;|&`(=/"'])` already includes `/`, so path-prefixed
@@ -87,8 +87,8 @@ const HEAVY_COMMAND_PATTERNS: readonly RegExp[] = [
   /\.swe_fix\.patch\b/,
   /\bgit\s+(?:-c\s+\S+\s+)*clone\b/,
   /\bcatch2(?:_main\.o|\.hpp)?\b/i,
-  // Opaque Python / Shell script files whose internal compute cost is unbounded
-  /(?:^|[\s;|&`(=/"'])python3?\b(?:\s+-(?!c\b)[a-zA-Z]+)*\s+["']?[^\s"'`;&|()-][^\s"'`;&|()]*\.py\b/,
+  // Opaque Python / Shell script files whose internal compute cost is unbounded (supports `-W ignore`, `-X dev`, `-u`, etc.)
+  /(?:^|[\s;|&`(=/"'])python3?\b(?:\s+(?:-[WX]\s+\S+|-(?!c\b)[a-zA-Z]+))*\s+["']?[^\s"'`;&|()-][^\s"'`;&|()]*\.py\b/,
   /(?:^|[\s;|&`(=/"'])(?:ba|da|z)?sh\b(?:\s+-(?!c\b|lc\b|cl\b)[a-zA-Z]+)*\s+["']?[^\s"'`;&|()-][^\s"'`;&|()]*\.sh\b/,
   // Heavy numerical / scientific / ML / plotting Python stacks
   /\b(?:numpy|pandas|scipy|sklearn|scikit-learn|matplotlib|seaborn|sympy|xarray|torch|tensorflow|cv2)\b/,
@@ -132,9 +132,11 @@ function extractCommandBody(argv: readonly string[]): string {
 }
 
 /**
- * Strips non-executed heredoc data payloads written by `cat > file << 'DELIM' ... DELIM` or
- * `tee file << 'DELIM' ... DELIM` so writing a Python/C++ source file to disk is never
- * misclassified as executing heavy compute. Executes in strict linear O(N) time.
+ * Strips non-executed heredoc data payloads written by `cat > file << 'DELIM' ... DELIM`,
+ * `cat << 'DELIM' > file ... DELIM`, or `tee file << 'DELIM' ... DELIM` so writing a
+ * Python/C++ source file to disk is never misclassified as executing heavy compute.
+ * Preserves unquoted `$(...)` / backtick command substitutions and matches POSIX exact delimiters
+ * (stripping leading tabs only for `<<-`). Executes in strict linear O(N) time.
  */
 function stripPassiveFileWriteHeredocs(cmd: string): string {
   if (!cmd.includes('<<') || !cmd.includes('\n')) return cmd
@@ -142,11 +144,14 @@ function stripPassiveFileWriteHeredocs(cmd: string): string {
   const out: string[] = []
   let activeDelim: string | null = null
   let activeQuoted = false
+  let activeStripTabs = false
   for (const line of lines) {
     if (activeDelim !== null) {
-      if (line.trim() === activeDelim) {
+      const candidate = activeStripTabs ? line.replace(/^\t+/, '') : line
+      if (candidate === activeDelim) {
         activeDelim = null
         activeQuoted = false
+        activeStripTabs = false
       } else if (!activeQuoted && (line.includes('$(') || line.includes('`'))) {
         // Preserve unquoted heredoc lines containing shell command substitution so heavy
         // commands cannot bypass classification inside `cat << EOF ... $(g++ ...) ... EOF`.
@@ -155,15 +160,17 @@ function stripPassiveFileWriteHeredocs(cmd: string): string {
       continue
     }
     const m =
-      /^\s*(?:cat\s+>>?\s*\S+\s+<<-?\s*(['"]?)([A-Za-z0-9_]+)\1|cat\s+<<-?\s*(['"]?)([A-Za-z0-9_]+)\3\s+>>?\s*\S+|tee\s+(?:-a\s+)?\S+\s+<<-?\s*(['"]?)([A-Za-z0-9_]+)\5)\s*$/.exec(
+      /^\s*(?:cat\s+>>?\s*\S+\s+<<(-?)\s*(['"]?)([A-Za-z0-9_]+)\2|cat\s+<<(-?)\s*(['"]?)([A-Za-z0-9_]+)\5\s+>>?\s*\S+|tee\s+(?:-a\s+)?\S+\s+<<(-?)\s*(['"]?)([A-Za-z0-9_]+)\8)\s*$/.exec(
         line,
       )
     if (m) {
-      const q = m[1] || m[3] || m[5] || ''
-      const d = m[2] || m[4] || m[6] || ''
+      const stripTabs = Boolean(m[1] || m[4] || m[7])
+      const q = m[2] || m[5] || m[8] || ''
+      const d = m[3] || m[6] || m[9] || ''
       if (d) {
         activeDelim = d
         activeQuoted = q.length > 0
+        activeStripTabs = stripTabs
       }
       out.push(line)
       continue
@@ -178,7 +185,15 @@ function stripPassiveFileWriteHeredocs(cmd: string): string {
  * (e.g. `mkdir -p work && g++ --version | head -n 1 && make --version | head -n 1`).
  */
 function isTrivialProbeCommand(cmd: string): boolean {
-  if (!cmd || cmd.length > 512 || cmd.includes('\n') || cmd.includes('`') || cmd.includes('$(')) {
+  if (
+    !cmd ||
+    cmd.length > 512 ||
+    cmd.includes('\n') ||
+    cmd.includes('`') ||
+    cmd.includes('$(') ||
+    cmd.includes('<(') ||
+    cmd.includes('>(')
+  ) {
     return false
   }
   const parts = cmd.split(/&&|\|\||;|\|/)
@@ -195,7 +210,17 @@ function isTrivialProbeCommand(cmd: string): boolean {
  * `mkdir -p w && python3 -c "import sqlite3, sklearn; print('SEARCH_STACK_OK')"` with zero heavy numeric compute.
  */
 function isTrivialPythonImportProbe(cmd: string): boolean {
-  if (!cmd || cmd.length > 480 || cmd.includes('\n') || cmd.includes('`') || cmd.includes('$(')) return false
+  if (
+    !cmd ||
+    cmd.length > 480 ||
+    cmd.includes('\n') ||
+    cmd.includes('`') ||
+    cmd.includes('$(') ||
+    cmd.includes('<(') ||
+    cmd.includes('>(')
+  ) {
+    return false
+  }
   if (HEAVY_NUMERIC_OPS_RE.test(cmd)) return false
   const parts = cmd.split(/&&|\|\|/)
   if (parts.length === 0 || parts.length > 6) return false

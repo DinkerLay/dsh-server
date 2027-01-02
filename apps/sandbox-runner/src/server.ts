@@ -647,6 +647,22 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
           pidsMax: execPidsMax,
         })
 
+        // P1-7: Client may have disconnected while awaiting cgroup creation -> cleanup cleanly without spawning bwrap
+        if (clientClosed || socket.destroyed || socket.readableEnded) {
+          if (execCgroup) {
+            await execCgroup.cleanup()
+            execCgroup = null
+          }
+          releaseSlot()
+          releaseSlot = null
+          record.status = 'killed'
+          record.exitCode = 130
+          record.updatedAt = new Date().toISOString()
+          syncExecToRedis(record, 60)
+          recordRecent(record)
+          return
+        }
+
         let headerCwd = ''
         const rawCwdB64 = req.headers['x-dsh-sandbox-cwd-b64']
         if (typeof rawCwdB64 === 'string' && rawCwdB64.trim()) {
@@ -793,7 +809,7 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
             releaseSlot = null
 
             const wasCancelled = entry.killed || clientClosed
-            record.exitCode = wasCancelled ? (clientClosed ? 130 : 137) : code
+            record.exitCode = wasCancelled ? (clientClosed ? 130 : 137) : (code ?? (oomKilled ? 137 : null))
             record.durationMs = Date.now() - new Date(record.startedAt).getTime()
             record.updatedAt = new Date().toISOString()
             if (wasCancelled) {
@@ -924,6 +940,14 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
     })
   }
 
+  // P2-2: Periodic stale exec cgroup directory sweep (handles tasks briefly stuck in NFS D-state past cleanup retries)
+  const staleCgroupSweepTimer = cgroupMgr.isEnabled
+    ? setInterval(() => {
+        void cgroupMgr.sweepStaleExecDirs(new Set(active.keys()))
+      }, 60_000)
+    : null
+  staleCgroupSweepTimer?.unref()
+
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)
     server.listen(opts.port, opts.host, () => resolve())
@@ -932,6 +956,7 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
 
   const close = async () => {
     nodeStatus = 'draining'
+    if (staleCgroupSweepTimer) clearInterval(staleCgroupSweepTimer)
     for (const id of [...active.keys()]) killExecution(id)
     await reporter.stop()
     await new Promise<void>((resolve) => {

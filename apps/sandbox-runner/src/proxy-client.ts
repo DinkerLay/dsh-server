@@ -183,7 +183,7 @@ async function tryEndpointOnce(params: {
 }): Promise<AttemptOutcome> {
   const target = parseEndpointUrl(params.endpoint)
   if (!target) {
-    return { kind: 'retryable', reason: `invalid endpoint URL (${params.endpoint})` }
+    return { kind: 'fatal', code: 126, reason: `invalid endpoint URL (${params.endpoint})` }
   }
   const authHeaders = buildServiceAuthHeaders()
   const handshakeTimeoutMs = getHandshakeTimeoutMs()
@@ -424,7 +424,7 @@ export async function runSandboxProxy(rawArgv: string[]): Promise<number> {
       process.once('SIGTERM', onSig)
     })
 
-  for (let round = 0; round < 20; round++) {
+  for (let round = 0; round < 100; round++) {
     let sawTransientBackpressure = false
     let minRetryAfterMs = 0
 
@@ -462,7 +462,7 @@ export async function runSandboxProxy(rawArgv: string[]): Promise<number> {
     if (!sawTransientBackpressure || retryBudgetMs <= 0 || remMs <= 50) {
       break
     }
-    const expMs = Math.min(3_500, 300 * 2 ** Math.min(round, 3))
+    const expMs = Math.min(3_500, 300 * 2 ** Math.min(round, 4))
     const baseMs = Math.max(expMs, minRetryAfterMs)
     const jitterMs = Math.floor(Math.random() * Math.max(50, Math.floor(baseMs * 0.3)))
     const delayMs = Math.min(remMs, baseMs + jitterMs)

@@ -543,7 +543,7 @@ async function runRealisticMultiTurnSession(opts: {
     let activeTurn: ActiveTurnState | null = null
 
     const inspectTextForInfraFailure = (t: ActiveTurnState, snippet: string) => {
-      if (t.sandboxInfraError || !snippet) return
+      if (!snippet) return
       const idx = snippet.indexOf(TOOL_INFRA_FAILURE_MARKER)
       if (idx === -1) return
       const rawLine = snippet
@@ -551,7 +551,31 @@ async function runRealisticMultiTurnSession(opts: {
         .replace(/\\n/g, ' ')
         .replace(/[\r\n]+/g, ' ')
         .trim()
-      t.sandboxInfraError = `sandbox_infra_error: ${rawLine}`
+      const candidate = `sandbox_infra_error: ${rawLine}`
+      // Allow upgrading an early truncated streaming chunk with the full diagnostic from `assistant/message` (P1-6)
+      if (!t.sandboxInfraError || candidate.length > t.sandboxInfraError.length) {
+        t.sandboxInfraError = candidate
+      }
+    }
+
+    const extractStreamFrameText = (frame: unknown): string => {
+      if (!frame || typeof frame !== 'object') return ''
+      const f = frame as {
+        delta?: unknown
+        text?: unknown
+        content?: unknown
+        chunk?: { type?: unknown; text?: unknown; block?: { text?: unknown } }
+      }
+      if (f.chunk && typeof f.chunk === 'object') {
+        if (typeof f.chunk.text === 'string' && f.chunk.text) return f.chunk.text
+        if (f.chunk.block && typeof f.chunk.block.text === 'string' && f.chunk.block.text) {
+          return f.chunk.block.text
+        }
+      }
+      if (typeof f.delta === 'string') return f.delta
+      if (typeof f.text === 'string') return f.text
+      if (typeof f.content === 'string') return f.content
+      return ''
     }
 
     const evaluateTurnState = (t: ActiveTurnState): { ready: boolean; passed: boolean; error?: string } => {
@@ -728,15 +752,7 @@ async function runRealisticMultiTurnSession(opts: {
         }
         activeTurn.assistantFrames++
         if (val.frame) {
-          const frameObj = val.frame as { delta?: unknown; text?: unknown; content?: unknown }
-          const piece =
-            typeof frameObj.delta === 'string'
-              ? frameObj.delta
-              : typeof frameObj.text === 'string'
-                ? frameObj.text
-                : typeof frameObj.content === 'string'
-                  ? frameObj.content
-                  : ''
+          const piece = extractStreamFrameText(val.frame)
           if (piece) {
             activeTurn.streamTail = (activeTurn.streamTail + piece).slice(-1024)
             inspectTextForInfraFailure(activeTurn, activeTurn.streamTail)
@@ -759,8 +775,10 @@ async function runRealisticMultiTurnSession(opts: {
         if (ttftMs === null && activeTurn.promptSentAt > 0) {
           ttftMs = performance.now() - activeTurn.promptSentAt
         }
-        if (!activeTurn.sandboxInfraError) {
-          inspectTextForInfraFailure(activeTurn, JSON.stringify(evObj))
+        inspectTextForInfraFailure(activeTurn, JSON.stringify(evObj))
+        if (graceTimer) {
+          const evRes = evaluateTurnState(activeTurn)
+          if (evRes.ready) settleActiveTurn({ passed: evRes.passed, error: evRes.error })
         }
       } else if (evType === 'tool/call' || (evType.includes('tool') && evType.includes('start'))) {
         toolCallsObserved++

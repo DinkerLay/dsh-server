@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import fs from 'node:fs/promises'
 import http from 'node:http'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -25,6 +26,7 @@ import {
 } from '../apps/sandbox-runner/src/cgroup-exec.js'
 import type { SandboxStreamSpec } from '../apps/sandbox-runner/src/protocol.js'
 import { startSandboxRunnerServer } from '../apps/sandbox-runner/src/server.js'
+import { stripBlockedPresetRows } from '../apps/worker/src/seams/tenant-bridge-plugin.js'
 import { buildUserHostPatches } from '../apps/worker/src/user-host-manager.js'
 
 const NATIVE_PROXY_BIN = path.resolve(process.cwd(), 'apps/sandbox-runner/dist/dsh-sandbox-proxy')
@@ -133,11 +135,11 @@ function runJsProxyCapture(opts: {
     JS_PROXY_BIN,
     '--sandbox-urls',
     opts.sandboxUrls.join(','),
-    '--user-id',
+    '--user',
     opts.spec.userId,
     '--username',
     opts.spec.username ?? opts.spec.userId,
-    '--workspace-root',
+    '--workspace',
     opts.spec.workspaceRoot,
     '--mode',
     opts.spec.mode,
@@ -293,9 +295,9 @@ describe('INV-S1..S5: Kernel cgroup v2 Per-Exec Isolation, Cost Classifier, Prox
       mgr.allocate('a/b', { cpuQuotaPct: 50, memoryMaxMb: 256, pidsMax: 32 }),
     ).rejects.toThrow(/Invalid execId/)
 
-    // Verify bwrap-runner.sh strictly restricts DSH_EXEC_CGROUP_DIR to `/sys/fs/cgroup/*`
+    // Verify bwrap-runner.sh strictly restricts DSH_EXEC_CGROUP_DIR to `/sys/fs/cgroup/exec/*` (P1-7)
     const bwrapSrc = await fs.readFile(BWRAP_SCRIPT, 'utf8')
-    expect(bwrapSrc).toContain('/sys/fs/cgroup/*')
+    expect(bwrapSrc).toContain('/sys/fs/cgroup/exec/*')
     expect(bwrapSrc).toContain('cgroup.procs')
   })
 
@@ -601,4 +603,187 @@ describe('INV-S1..S5: Kernel cgroup v2 Per-Exec Isolation, Cost Classifier, Prox
     expect(serializedPatches).toContain('skill-filesystem')
     expect(serializedPatches).toContain('"watch":false')
   })
+
+  it('5. Round-1 L2/L3 Regressions (P0-2, P1-1..P1-7, P2-1..P2-4): C proxy malformed headers & overflow safety, Regime 3 per-tier expansion, nested preset watch:false, bwrap fail-closed cgroup, classifier hardening & compose defaults', async () => {
+    const wsA = path.join(usersRoot, 'alice', 'workspace')
+
+    // P0-2: Native C proxy handles blank Retry-After / huge 64-bit overflow Retry-After / malformed status lines without OOB or UB
+    let reqCount = 0
+    const rawSrv = net.createServer((sock) => {
+      reqCount++
+      const idx = reqCount
+      sock.once('data', () => {
+        if (idx === 1) {
+          sock.end('HTTP/1.1 429 Too Many Requests\r\nRetry-After:\r\nX-Dsh-Retry-After-Ms:   \r\n\r\n')
+        } else if (idx === 2) {
+          sock.end('HTTP/1.1 429 Too Many Requests\r\nRetry-After: 99999999999999999999\r\n\r\n')
+        } else {
+          sock.end('HTTP/1.1    \r\n\r\n')
+        }
+      })
+    })
+    await new Promise<void>((r) => rawSrv.listen(0, '127.0.0.1', () => r()))
+    const rawPort = (rawSrv.address() as net.AddressInfo).port
+    try {
+      const resMalformed = await runNativeProxy({
+        endpoints: [`127.0.0.1:${rawPort}`],
+        cwd: wsA,
+        env: { DSH_SANDBOX_RETRY_BUDGET_MS: '600' },
+        spec: {
+          userId: 'alice',
+          username: 'alice',
+          workspaceRoot: wsA,
+          cwd: wsA,
+          mode: 'read-only',
+          profile: 'light',
+          argv: ['echo', 'hi'],
+          allowNetwork: false,
+        },
+      })
+      expect(resMalformed.code).toBe(126)
+      expect(resMalformed.signal).toBeNull()
+      expect(resMalformed.elapsedMs).toBeLessThan(2_500)
+      expect(reqCount).toBeGreaterThanOrEqual(2)
+    } finally {
+      await new Promise<void>((r) => rawSrv.close(() => r()))
+    }
+
+    // P1-1 & P2-1: docker-compose.app-only.yml & sandbox-vm.yml defaults match INV-S1
+    const appOnlyYml = await fs.readFile(path.resolve(process.cwd(), 'deploy/docker-compose.app-only.yml'), 'utf8')
+    expect(appOnlyYml).toContain('DSH_AUTOSCALE_SBX_BASE_SLOTS:-6')
+    expect(appOnlyYml).toContain('DSH_AUTOSCALE_SBX_PER_USER_MIN:-1')
+    expect(appOnlyYml).toContain('DSH_AUTOSCALE_LIGHT_SBX_BASE_SLOTS:-16')
+    expect(appOnlyYml).toContain('DSH_AUTOSCALE_LIGHT_SBX_MAX_SLOTS:-24')
+    const sbxVmYml = await fs.readFile(path.resolve(process.cwd(), 'deploy/docker-compose.sandbox-vm.yml'), 'utf8')
+    expect(sbxVmYml).toContain('pids_limit: 1024')
+    expect(sbxVmYml).toContain('MOCK_LLM_MAX_TOOL_INFRA_RETRIES')
+
+    // P1-2: Nested preset `skill-filesystem` rows have `watch: false` merged while preserving existing config
+    const sanitizedPreset = stripBlockedPresetRows([
+      { id: 'tool-plugin-manager', name: '@deepseek-ai/dsh-plugin-manager/tools' },
+      {
+        id: 'skill-filesystem',
+        name: '@deepseek-ai/dsh-skill-filesystem',
+        config: { customSkillDirs: ['/opt/skills'] },
+      },
+      {
+        group: true,
+        config: [{ name: '@deepseek-ai/dsh-skill-filesystem' }],
+      },
+    ]) as Array<Record<string, unknown>>
+    expect(sanitizedPreset[0]!.disabled).toBe(true)
+    expect(sanitizedPreset[1]!.config).toEqual({ customSkillDirs: ['/opt/skills'], watch: false })
+    const nestedGroup = sanitizedPreset[2]!.config as Array<Record<string, unknown>>
+    expect(nestedGroup[0]!.config).toEqual({ watch: false })
+
+    // P1-3: Regime 3 uses per-tier `lightEffectiveCpu` (not whole-host `sbxHostCpu`) so Light expands
+    // even when VM-2 whole-host CPU=82% (Heavy at 79% < 82% contention threshold) and Light is at 18%!
+    const cfg = readDefaultAutoscaleConfig({ DSH_AUTOSCALE_SEPARATE_SANDBOX_HOST: 'true' })
+    const reg3Dec = evaluateResourcePolicy({
+      now: 1_000_000,
+      config: cfg,
+      state: createInitialPolicyState(),
+      autoscaledWorkerIds: [],
+      nodes: [
+        makeHb({ nodeId: 'worker-1', nodeRole: 'worker', cpuPct: 25, memPct: 35, eventLoopP99Ms: 10 }),
+        makeHb({
+          nodeId: 'sandbox-heavy-1',
+          nodeRole: 'sandbox',
+          sandboxProfile: 'heavy',
+          cpuCores: 8,
+          cpuPct: 82,
+          containerCpuPct: 79,
+          containerCpuLimitCores: 5,
+          memPct: 50,
+          activeSandboxes: 5,
+          sandboxQueued: 0,
+          metadata: { sandboxProfile: 'heavy', limits: { maxConcurrentGlobal: 6, maxConcurrentPerUser: 1 } },
+        }),
+        makeHb({
+          nodeId: 'sandbox-light-1',
+          nodeRole: 'sandbox',
+          sandboxProfile: 'light',
+          cpuCores: 8,
+          cpuPct: 82,
+          containerCpuPct: 18,
+          containerCpuLimitCores: 2,
+          memPct: 50,
+          activeSandboxes: 16,
+          sandboxQueued: 4,
+          metadata: { sandboxProfile: 'light', limits: { maxConcurrentGlobal: 16, maxConcurrentPerUser: 4 } },
+        }),
+      ],
+    })
+    expect(reg3Dec.regime).toBe('sandbox_pressure')
+    expect(reg3Dec.lightSandboxTargetGlobal).toBe(20)
+
+    // P2-4: Heavy recovery preserves perUser=1 (Math.floor((1+2)/2) === 1, never resets to 2)
+    const recoverHeavyDec = evaluateResourcePolicy({
+      now: 2_000_000,
+      config: cfg,
+      state: createInitialPolicyState(),
+      autoscaledWorkerIds: [],
+      nodes: [
+        makeHb({ nodeId: 'worker-1', nodeRole: 'worker', cpuPct: 20, memPct: 30, eventLoopP99Ms: 10 }),
+        makeHb({
+          nodeId: 'sandbox-heavy-1',
+          nodeRole: 'sandbox',
+          sandboxProfile: 'heavy',
+          cpuCores: 8,
+          cpuPct: 25,
+          containerCpuPct: 25,
+          containerCpuLimitCores: 5,
+          memPct: 40,
+          activeSandboxes: 0,
+          sandboxQueued: 0,
+          metadata: { sandboxProfile: 'heavy', limits: { maxConcurrentGlobal: 4, maxConcurrentPerUser: 1 } },
+        }),
+      ],
+    })
+    expect(recoverHeavyDec.sandboxTargetGlobal).toBe(6)
+    expect(recoverHeavyDec.sandboxTargetPerUser).toBe(1)
+
+    // P1-7: bwrap-runner.sh fails closed (exit 126) on `/sys/fs/cgroup/daemon` or unwritable exec cgroup
+    const runBwrapCg = (cgDir: string) =>
+      new Promise<{ code: number; stderr: string }>((resolve) => {
+        const child = spawn(BWRAP_SCRIPT, ['--', 'echo', 'SHOULD_NOT_RUN'], {
+          cwd: wsA,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: {
+            PATH: process.env.PATH ?? '/usr/bin:/bin',
+            DSH_HOME: path.join(tmpRoot, 'dsh-home'),
+            DSH_USERS_ROOT: usersRoot,
+            DSH_EXEC_CGROUP_DIR: cgDir,
+          },
+        })
+        let stderr = ''
+        child.stderr.on('data', (d: Buffer) => {
+          stderr += d.toString('utf8')
+        })
+        child.on('close', (code) => resolve({ code: code ?? 126, stderr }))
+      })
+    const daemonCgReject = await runBwrapCg('/sys/fs/cgroup/daemon')
+    expect(daemonCgReject.code).toBe(126)
+    expect(daemonCgReject.stderr).toContain('refusing exec cgroup outside /sys/fs/cgroup/exec')
+    const missingCgReject = await runBwrapCg('/sys/fs/cgroup/exec/nonexistent_p17_test')
+    expect(missingCgReject.code).toBe(126)
+    expect(missingCgReject.stderr).toContain('invalid or unwritable exec cgroup')
+
+    // P2-2: parseMemoryEventsOomKill handles `oom_group_kill` alone and `sweepStaleExecDirs` protects active execIds
+    expect(parseMemoryEventsOomKill('oom_kill 0\noom_group_kill 3\n')).toBe(3)
+
+    // P2-3: Classifier rejects process substitution `<(...)`, `os.system`, `python3 -W ignore script.py`, and indented non-`<<-` heredoc
+    expect(classifySandboxProfile(['bash', '-lc', 'echo <(g++ -O2 main.cpp -o main)'])).toBe('heavy')
+    expect(
+      classifySandboxProfile(['bash', '-lc', 'python3 -c "import os; print(os.system(\'g++ a.cpp\'))"']),
+    ).toBe('heavy')
+    expect(classifySandboxProfile(['bash', '-lc', 'python3 -W ignore solve.py'])).toBe('heavy')
+    expect(
+      classifySandboxProfile(['bash', '-lc', "cat > a.py << 'EOF'\n  EOF\ng++ -O2 main.cpp -o main"]),
+    ).toBe('light') // inside heredoc because `  EOF` is NOT a delimiter without <<-
+    expect(
+      classifySandboxProfile(['bash', '-lc', "cat > a.py <<- 'EOF'\n\tEOF\ng++ -O2 main.cpp -o main"]),
+    ).toBe('heavy') // tab-indented EOF closes <<- heredoc so trailing `g++` is executed!
+  }, 20_000)
 })
+

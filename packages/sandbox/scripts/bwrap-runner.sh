@@ -360,10 +360,19 @@ run_bwrap() {
   if [ -n "${DSH_EXEC_CGROUP_DIR:-}" ]; then
     _cg_canon="$(realpath -m -- "$DSH_EXEC_CGROUP_DIR")"
     case "$_cg_canon" in
-      /sys/fs/cgroup/*)
-        if [ -w "$_cg_canon/cgroup.procs" ]; then
-          printf '%s\n' "$$" > "$_cg_canon/cgroup.procs" 2>/dev/null || true
+      /sys/fs/cgroup/exec/*)
+        if [ -L "$_cg_canon" ] || [ -L "$_cg_canon/cgroup.procs" ] || [ ! -d "$_cg_canon" ] || [ ! -w "$_cg_canon/cgroup.procs" ]; then
+          printf 'dsh-sandbox: invalid or unwritable exec cgroup directory (%s)\n' "$_cg_canon" >&2
+          exit 126
         fi
+        if ! printf '%s\n' "$$" > "$_cg_canon/cgroup.procs"; then
+          printf 'dsh-sandbox: failed to enroll pid into exec cgroup (%s)\n' "$_cg_canon" >&2
+          exit 126
+        fi
+        ;;
+      *)
+        printf 'dsh-sandbox: refusing exec cgroup outside /sys/fs/cgroup/exec (%s)\n' "$_cg_canon" >&2
+        exit 126
         ;;
     esac
     exec bwrap "$@"

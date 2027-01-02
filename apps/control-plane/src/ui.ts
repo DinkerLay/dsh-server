@@ -1053,7 +1053,7 @@ async function loadCockpit() {
       '<span class="row">' +
         '<strong>双向弹性协调器</strong>' +
         '<span class="pill '+regCls+'">'+esc(auto.regime)+'</span>' +
-        '<span class="mono">Worker '+auto.config.minWorkers+'~'+auto.config.maxWorkers+' (弹性+'+auto.autoscaledWorkers.length+') · Heavy '+auto.config.sandboxMinSlots+'~'+auto.config.sandboxMaxSlots+' · Light '+(auto.config.lightSandboxMinSlots||10)+'~'+(auto.config.lightSandboxMaxSlots||32)+'槽</span>' +
+        '<span class="mono">Worker '+auto.config.minWorkers+'~'+auto.config.maxWorkers+' (弹性+'+auto.autoscaledWorkers.length+') · Heavy '+auto.config.sandboxMinSlots+'~'+auto.config.sandboxMaxSlots+' · Light '+(auto.config.lightSandboxMinSlots||12)+'~'+(auto.config.lightSandboxMaxSlots||24)+'槽</span>' +
         '<span class="pill '+(auto.dockerScaler.available?'ok':'warn')+'">Docker '+(auto.dockerScaler.available?'OK':'降级')+'</span>' +
         '<span style="color:var(--muted)">'+esc(lastAct)+'</span>' +
       '</span>' +
@@ -1118,7 +1118,7 @@ async function loadCockpit() {
   const hRealErr = pools ? (pools.heavy.totalExecInfraFailed ?? Math.max(0, (pools.heavy.totalInfraFailed||0) - (pools.heavy.totalTimedOut||0))) : 0;
   const tierChips = pools
     ? [
-        '<span class="probe-chip '+(pools.light.onlineNodes>0?'ok':'warn')+'"><span class="pill ok">LIGHT池</span> <span class="mono">'+pools.light.onlineNodes+'节点 · Run '+pools.light.running+'/'+pools.light.capacity+' · Q '+pools.light.queued+'/'+pools.light.maxQueued+' · W95 '+pools.light.queueWaitP95Ms+'ms · 429:'+(pools.light.totalRejectedFull||0)+' · T/O:'+(pools.light.totalTimedOut||0)+' · 真故障:'+lRealErr+'</span></span>',
+        '<span class="probe-chip '+(pools.light.onlineNodes>0?(lRealErr>0?'fail':'ok'):'warn')+'"><span class="pill ok">LIGHT池</span> <span class="mono">'+pools.light.onlineNodes+'节点 · Run '+pools.light.running+'/'+pools.light.capacity+' · Q '+pools.light.queued+'/'+pools.light.maxQueued+' · W95 '+pools.light.queueWaitP95Ms+'ms · 429:'+(pools.light.totalRejectedFull||0)+' · T/O:'+(pools.light.totalTimedOut||0)+' · 真故障:'+lRealErr+'</span></span>',
         '<span class="probe-chip '+(pools.heavy.onlineNodes>0?(hRealErr>0?'fail':'ok'):'fail')+'"><span class="pill info">HEAVY池</span> <span class="mono">'+pools.heavy.onlineNodes+'节点 · Run '+pools.heavy.running+'/'+pools.heavy.capacity+' · Q '+pools.heavy.queued+'/'+pools.heavy.maxQueued+' · W95 '+pools.heavy.queueWaitP95Ms+'ms · 429:'+(pools.heavy.totalRejectedFull||0)+' · T/O:'+(pools.heavy.totalTimedOut||0)+' · 真故障:'+hRealErr+'</span></span>',
         '<span class="probe-chip '+(sbxRealInfraErr>0?'fail':'ok')+'"><span class="mono">沙盒健康 '+sbxInfraHealthPct+'% · OK '+(pools.totalCompleted||0)+' · Exit≠0 '+(pools.totalExitedNonZero||0)+' · 429背压 '+sbxRejFull+' · 排队T/O '+sbxQueueTo+' · 真故障 '+sbxRealInfraErr+'</span></span>',
       ]
@@ -1131,7 +1131,8 @@ async function loadCockpit() {
         const maxQ = (n.metadata && n.metadata.limits && n.metadata.limits.maxQueuedGlobal) ?? (n.metadata && n.metadata.maxQueuedGlobal) ?? '-';
         const w95 = (n.metadata && n.metadata.queueWaitP95Ms != null) ? (' · W95 ' + n.metadata.queueWaitP95Ms + 'ms') : '';
         const cgOn = n.metadata && n.metadata.cgroupV2 && n.metadata.cgroupV2.enabled;
-        const coreCap = n.containerCpuLimitCores != null && isFinite(Number(n.containerCpuLimitCores)) ? (Number(n.containerCpuLimitCores).toFixed(0) + 'c') : '';
+        const coreNum = Number(n.containerCpuLimitCores);
+        const coreCap = n.containerCpuLimitCores != null && isFinite(coreNum) && coreNum > 0 ? ((Math.round(coreNum * 10) / 10) + 'c') : '';
         const cCpu = n.containerCpuPct != null && isFinite(Number(n.containerCpuPct)) ? (Math.round(Number(n.containerCpuPct)) + '%' + (coreCap ? '/' + coreCap : '')) : '';
         return '<span class="probe-chip '+(n.healthy?'ok':'fail')+'">' +
           '<span class="pill '+(prof==='light'?'ok':'info')+'">'+esc(String(prof).toUpperCase())+'</span> ' +

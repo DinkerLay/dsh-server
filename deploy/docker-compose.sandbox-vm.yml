@@ -50,6 +50,7 @@ x-sandbox-base-security: &sandbox-base-security
 services:
   sandbox-light-1:
     <<: *sandbox-base-security
+    pids_limit: 1024
     build:
       context: ..
       dockerfile: deploy/Dockerfile.sandbox-heavy
@@ -159,12 +160,13 @@ services:
       MOCK_LLM_PORT: 4900
       MOCK_LLM_MODEL: ${DSH_MOCK_LLM_MODEL:-mock-llm-v1}
       MOCK_LLM_TTFT_MS: ${DSH_MOCK_LLM_TTFT_MS:-320}
-      MOCK_LLM_TOK_PER_SEC: ${MOCK_LLM_TOK_PER_SEC:-200}
+      MOCK_LLM_TOK_PER_SEC: ${DSH_MOCK_LLM_TOK_PER_SEC:-200}
       MOCK_LLM_REASONING_EFFORT: ${MOCK_LLM_REASONING_EFFORT:-recorded}
       MOCK_LLM_REASONING_MIN_TOKENS: ${MOCK_LLM_REASONING_MIN_TOKENS:-}
       MOCK_LLM_REASONING_MAX_TOKENS: ${MOCK_LLM_REASONING_MAX_TOKENS:-}
       MOCK_LLM_PROFILE: ${MOCK_LLM_PROFILE:-executable}
       MOCK_LLM_TOOL_ERROR_POLICY: ${MOCK_LLM_TOOL_ERROR_POLICY:-aware}
+      MOCK_LLM_MAX_TOOL_INFRA_RETRIES: ${MOCK_LLM_MAX_TOOL_INFRA_RETRIES:-1}
       MOCK_LLM_DATASETS: ${MOCK_LLM_DATASETS:-}
       MOCK_LLM_CATEGORIES: ${MOCK_LLM_CATEGORIES:-}
       MOCK_LLM_WEIGHTS: ${MOCK_LLM_WEIGHTS:-}

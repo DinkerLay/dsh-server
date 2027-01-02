@@ -24,12 +24,12 @@
   - `packages/cluster-core/src/sandbox-profile.ts`：释放同构镜像红利，`--version`/`--help`/`which`/短 inline 检查（非训练/模拟循环）全部归 `light`；仅真编译链接、前端打包、测试套件与计算型 `.py` 脚本归 `heavy`；
   - `packages/cluster-core/src/redis-bus.ts` & `apps/worker/src/seams/remote-sandbox-plugin.ts`：当在线存在 `light` 节点时，Light 严格只在 Light 池消化（`allowLightFallbackToHeavy: false` 默认逻辑，仅当零 `light` 节点时才兼容回退 Heavy）；
   - `apps/sandbox-runner/src/server.ts`：429 响应携带 `Retry-After` 与 `X-Dsh-Retry-After-Ms`；
-  - `apps/sandbox-runner/native/dsh-sandbox-proxy.c` & `apps/sandbox-runner/src/proxy-client.ts`：遇全池 `429/503` 在连接外执行指数退避 + 抖动重试（默认总退避预算 `30,000ms`，支持 `SIGTERM`/`SIGINT` 即刻退出），大幅消除瞬时 429 拒单。
+  - `apps/sandbox-runner/native/dsh-sandbox-proxy.c` & `apps/sandbox-runner/src/proxy-client.ts`：遇全池 `429/503` 在连接外执行指数退避 + 抖动重试（默认总退避预算 `25,000ms`，支持 `SIGTERM`/`SIGINT` 即刻退出），大幅消除瞬时 429 拒单。
 - **`INV-S4`（控制面按容器自身 cgroup CPU% 独立调度 Tier + `/ops` 五口径诚实拆解）**：
   - `apps/control-plane/src/resource-coordinator.ts`：优先使用各 Tier 容器自身 `containerCpuPct` / `containerMemPct` 独立判定过载，彻底切断 Heavy 过载误杀 Light 槽位；同步默认槽位配置（Heavy `4~6~8` / perUser `1~2`，Light `12~16~24`）；
   - `apps/sandbox-runner/src/server.ts`、`packages/cluster-core/src/redis-bus.ts`、`apps/control-plane/src/ui.ts`：将底层真实故障（`totalExecInfraFailed`）与排队超时（`totalTimedOut`）及 `429` 队列满背压（`totalRejectedFull`）彻底分离，`/ops` 清晰分列 5 类口径并展示容器绑核数与容器自身 CPU%。
 - **`INV-S5`（Worker 运行时卫生收口）**：
-  - 根治 Worker 启动期 `StatWatcher` 11 监听器告警；配置常态 `30min` 空闲 `UserHost` 自动 TTL 回收（`DSH_USER_IDLE_TTL_MS`），让低谷常驻内存自然回落。
+  - 根治 Worker 启动期 `StatWatcher` 11 监听器告警（覆盖嵌套 agent preset 内的 `skill-filesystem` 强制 `watch: false`）；依托常态 `10min` 空闲 `UserHost` 自动 TTL 回收（`DSH_USER_HOST_IDLE_MS`）+ 80% 高压/全空冷却异步 GC，让低谷常驻内存自然回落且不阻塞事件循环。
 - **`INV-S6`（`mock-llm` 工具失败/429 感知 + 基准真通过率口径）**：
   - `DinkerLay/mock-llm/src/session-store.ts`：新增 `toolErrorPolicy: 'aware' | 'blind'`（默认 `aware`）：检测到沙盒基础设施失败（`429` / `queue timeout` / `all sandbox candidates unavailable` / `exit 126` / `bwrap:`）时最多重试当前步 1 次，仍失败则立即以 `[MOCK_LLM_TOOL_INFRA_FAILURE]` 诚实收束，不再盲播；
   - `benchmarks/cluster-e2e-load.ts`：将 `[MOCK_LLM_TOOL_INFRA_FAILURE]` 明确计为失败（`sandbox_infra_error`），确保压测通过率 100% 真实无水分。

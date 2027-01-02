@@ -232,13 +232,13 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
 
   const sandboxPerUserBase = Math.max(
     config.sandboxPerUserMin,
-    Math.min(config.sandboxPerUserMax, Math.ceil((config.sandboxPerUserMin + config.sandboxPerUserMax) / 2)),
+    Math.min(config.sandboxPerUserMax, Math.floor((config.sandboxPerUserMin + config.sandboxPerUserMax) / 2)),
   )
-  const lightMin = config.lightSandboxMinSlots ?? 10
-  const lightBase = Math.max(lightMin, config.lightSandboxBaseSlots ?? 24)
-  const lightMax = Math.max(lightBase, config.lightSandboxMaxSlots ?? 32)
+  const lightMin = config.lightSandboxMinSlots ?? 12
+  const lightBase = Math.max(lightMin, config.lightSandboxBaseSlots ?? 16)
+  const lightMax = Math.max(lightBase, config.lightSandboxMaxSlots ?? 24)
   const lightPerUserMin = config.lightSandboxPerUserMin ?? 4
-  const lightPerUserMax = Math.max(lightPerUserMin, config.lightSandboxPerUserMax ?? 12)
+  const lightPerUserMax = Math.max(lightPerUserMin, config.lightSandboxPerUserMax ?? 8)
   const lightPerUserBase = Math.max(
     lightPerUserMin,
     Math.min(lightPerUserMax, Math.ceil((lightPerUserMin + lightPerUserMax) / 2)),
@@ -309,7 +309,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
   }
 
   // INV-S4: When a sandbox container has a dedicated physical core/quota partition
-  // (`containerCpuLimitCores < cpuCores` with valid `containerCpuPct`), evaluate that tier
+  // (`0 < containerCpuLimitCores < cpuCores` with valid `containerCpuPct`), evaluate that tier
   // strictly against ITS OWN container CPU% so 100% saturation inside Heavy (Cores 2-6) NEVER
   // bleeds across to clamp or block Light (Cores 0-1)! Unpartitioned hosts fall back to host CPU%.
   const readTierEffectiveCpuPct = (tierNodes: readonly LiveNodeHeartbeat[]): number => {
@@ -321,6 +321,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
           Number.isFinite(n.containerCpuPct) &&
           typeof n.containerCpuLimitCores === 'number' &&
           Number.isFinite(n.containerCpuLimitCores) &&
+          n.containerCpuLimitCores > 0 &&
           n.containerCpuLimitCores < finiteNum(n.cpuCores, 1, 1)
         if (hasDedicatedCpu) return Math.max(0, n.containerCpuPct!)
         return config.separateSandboxHost ? finiteNum(n.cpuPct, 0) : allHostCpuPct
@@ -752,11 +753,11 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     }
   }
 
-  // ── REGIME 3: SANDBOX PRESSURE (Workers calm or separate Sandbox VM -> expand Sandbox slots with container RAM guard!) ──
+  // ── REGIME 3: SANDBOX PRESSURE (Workers calm or separate Sandbox VM -> expand Sandbox slots with per-tier CPU & RAM guard!) ──
   const heavyCanExpand =
-    sandboxNeedsMoreSlots && sbxHostCpu < 75 && sbxHostMem < 75 && heavyMaxContainerMemPct < 75
+    sandboxNeedsMoreSlots && heavyEffectiveCpu < 75 && sbxHostMem < 75 && heavyMaxContainerMemPct < 75
   const lightCanExpand =
-    lightNeedsMoreSlots && sbxHostCpu < 78 && sbxHostMem < 78 && lightMaxContainerMemPct < 75
+    lightNeedsMoreSlots && lightEffectiveCpu < 78 && sbxHostMem < 78 && lightMaxContainerMemPct < 75
   if ((config.separateSandboxHost || workerCalmForSandboxYield) && (heavyCanExpand || lightCanExpand)) {
     nextState.highWorkerTicks = 0
     nextState.lowWorkerTicks = 0
@@ -1114,13 +1115,13 @@ export class ClusterResourceCoordinator {
     if (this.config.sandboxPerUserMax < this.config.sandboxPerUserMin) {
       this.config.sandboxPerUserMax = this.config.sandboxPerUserMin
     }
-    if ((this.config.lightSandboxBaseSlots ?? 24) < (this.config.lightSandboxMinSlots ?? 10)) {
-      this.config.lightSandboxBaseSlots = this.config.lightSandboxMinSlots ?? 10
+    if ((this.config.lightSandboxBaseSlots ?? 16) < (this.config.lightSandboxMinSlots ?? 12)) {
+      this.config.lightSandboxBaseSlots = this.config.lightSandboxMinSlots ?? 12
     }
-    if ((this.config.lightSandboxMaxSlots ?? 32) < (this.config.lightSandboxBaseSlots ?? 24)) {
-      this.config.lightSandboxMaxSlots = this.config.lightSandboxBaseSlots ?? 24
+    if ((this.config.lightSandboxMaxSlots ?? 24) < (this.config.lightSandboxBaseSlots ?? 16)) {
+      this.config.lightSandboxMaxSlots = this.config.lightSandboxBaseSlots ?? 16
     }
-    if ((this.config.lightSandboxPerUserMax ?? 12) < (this.config.lightSandboxPerUserMin ?? 4)) {
+    if ((this.config.lightSandboxPerUserMax ?? 8) < (this.config.lightSandboxPerUserMin ?? 4)) {
       this.config.lightSandboxPerUserMax = this.config.lightSandboxPerUserMin ?? 4
     }
 

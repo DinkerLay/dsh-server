@@ -654,6 +654,7 @@ export class UserHostManager {
   private leaseTimer: NodeJS.Timeout | null = null
   private containerMemLimitMb: number | undefined
   private containerMemLimitProbed = false
+  private lastForcedGcAt = 0
   private draining = false
   private drainInFlight: Promise<void> | null = null
 
@@ -1293,13 +1294,32 @@ export class UserHostManager {
         `[user-host-manager] ${this.opts.nodeId} memory-pressure reap evicted=${evicted} idle host(s) (mem=${Math.round(mem.usedMb)}MB / limit=${Math.round(mem.limitMb ?? 0)}MB [${mem.pct.toFixed(1)}%], remaining=${this.hosts.size})`,
       )
     }
-    if (evicted > 0 && (this.hosts.size === 0 || underMemoryPressure)) {
-      const maybeGc = (globalThis as { gc?: () => void }).gc
-      if (typeof maybeGc === 'function') {
-        try {
-          maybeGc()
-        } catch {
-          // ignore GC errors
+    if (evicted > 0 && (this.hosts.size === 0 || highMemoryPressure)) {
+      const gcNow = Date.now()
+      if (gcNow - this.lastForcedGcAt >= 60_000) {
+        const maybeGc = (
+          globalThis as {
+            gc?: (opts?: { type?: 'major' | 'minor'; execution?: 'sync' | 'async' }) => void | Promise<void>
+          }
+        ).gc
+        if (typeof maybeGc === 'function') {
+          this.lastForcedGcAt = gcNow
+          try {
+            // Prefer non-blocking async major GC (Node 22/24+) so forced GC never spikes eventLoopP99Ms (P1-8)
+            void Promise.resolve(maybeGc({ type: 'major', execution: 'async' })).catch(() => {
+              try {
+                maybeGc()
+              } catch {
+                // ignore
+              }
+            })
+          } catch {
+            try {
+              maybeGc()
+            } catch {
+              // ignore GC errors
+            }
+          }
         }
       }
     }

@@ -123,12 +123,17 @@ static int sleep_interruptible_ms(int ms, int *out_sig) {
         if (errno == EINTR) continue;
         return 0;
       }
-      if (pr > 0 && (sp.revents & POLLIN)) {
-        unsigned char b = 15;
-        ssize_t rn = read(g_sigpipe[0], &b, 1);
-        if (rn > 0 && out_sig) *out_sig = (int)b;
-        else if (out_sig) *out_sig = 15;
-        return -2;
+      if (pr > 0) {
+        if (sp.revents & POLLIN) {
+          unsigned char b = 15;
+          ssize_t rn = read(g_sigpipe[0], &b, 1);
+          if (rn > 0 && out_sig) *out_sig = (int)b;
+          else if (out_sig) *out_sig = 15;
+          return -2;
+        }
+        if (sp.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+          return 0;
+        }
       }
     } else {
       struct timespec req;
@@ -426,6 +431,25 @@ static int has_retryable_header(const unsigned char *buf, size_t header_end) {
   return 0;
 }
 
+/* Bounded ASCII decimal parser for non-NUL-terminated HTTP slices (P0-2: zero over-read, zero signed overflow UB). */
+static int parse_bounded_uint(const unsigned char *p, const unsigned char *end, int max_val, int *out_val) {
+  int saw_digit = 0;
+  int acc = 0;
+  while (p < end && *p >= '0' && *p <= '9') {
+    saw_digit = 1;
+    int digit = (int)(*p - '0');
+    if (acc > (max_val - digit) / 10) {
+      acc = max_val;
+    } else {
+      acc = acc * 10 + digit;
+    }
+    p++;
+  }
+  if (!saw_digit) return 0;
+  if (out_val) *out_val = acc;
+  return 1;
+}
+
 static int parse_retry_after_ms(const unsigned char *buf, size_t header_end) {
   int from_ms = 0;
   int from_sec = 0;
@@ -443,15 +467,16 @@ static int parse_retry_after_ms(const unsigned char *buf, size_t header_end) {
     if (line_len >= 21 && strncasecmp((const char *)(buf + line_start), "x-dsh-retry-after-ms:", 21) == 0) {
       size_t v = line_start + 21;
       while (v < line_end && (buf[v] == ' ' || buf[v] == '\t')) v++;
-      long parsed = strtol((const char *)(buf + v), NULL, 10);
-      if (parsed >= 50) from_ms = (parsed > 5000) ? 5000 : (int)parsed;
+      int parsed_ms = 0;
+      if (parse_bounded_uint(buf + v, buf + line_end, 5000, &parsed_ms) && parsed_ms >= 50) {
+        from_ms = parsed_ms;
+      }
     } else if (line_len >= 12 && strncasecmp((const char *)(buf + line_start), "retry-after:", 12) == 0) {
       size_t v = line_start + 12;
       while (v < line_end && (buf[v] == ' ' || buf[v] == '\t')) v++;
-      long parsed = strtol((const char *)(buf + v), NULL, 10);
-      if (parsed > 0) {
-        long ms = parsed * 1000L;
-        from_sec = (ms > 5000) ? 5000 : (int)ms;
+      int parsed_sec = 0;
+      if (parse_bounded_uint(buf + v, buf + line_end, 5, &parsed_sec) && parsed_sec > 0) {
+        from_sec = parsed_sec * 1000;
       }
     }
   }
@@ -627,8 +652,16 @@ static int try_upgrade_endpoint(
   size_t line_len = 0;
   while (line_len < header_end && rx_buf[line_len] != '\r' && rx_buf[line_len] != '\n') line_len++;
   int status_code = 0;
-  if (line_len >= 12 && memcmp(rx_buf, "HTTP/1.", 7) == 0) {
-    status_code = atoi((const char *)rx_buf + 9);
+  if (line_len >= 12 && memcmp(rx_buf, "HTTP/1.", 7) == 0 && rx_buf[8] == ' ') {
+    size_t st_pos = 9;
+    while (st_pos < line_len && rx_buf[st_pos] == ' ') st_pos++;
+    if (st_pos + 3 <= line_len &&
+        rx_buf[st_pos] >= '0' && rx_buf[st_pos] <= '9' &&
+        rx_buf[st_pos + 1] >= '0' && rx_buf[st_pos + 1] <= '9' &&
+        rx_buf[st_pos + 2] >= '0' && rx_buf[st_pos + 2] <= '9' &&
+        (st_pos + 3 == line_len || rx_buf[st_pos + 3] == ' ')) {
+      status_code = (rx_buf[st_pos] - '0') * 100 + (rx_buf[st_pos + 1] - '0') * 10 + (rx_buf[st_pos + 2] - '0');
+    }
   }
   if (out_status_code) *out_status_code = status_code;
   if (out_retry_after_ms) *out_retry_after_ms = parse_retry_after_ms(rx_buf, header_end);
@@ -756,7 +789,7 @@ int main(int argc, char **argv) {
   char last_err[512];
   last_err[0] = '\0';
 
-  for (int round = 0; round < 20 && sock < 0; round++) {
+  for (int round = 0; round < 100 && sock < 0; round++) {
     int saw_transient = 0;
     int min_retry_after_ms = 0;
 
@@ -814,7 +847,7 @@ int main(int argc, char **argv) {
       break;
     }
 
-    int shift = round < 3 ? round : 3;
+    int shift = round < 4 ? round : 4;
     int exp_ms = 300 << shift;
     if (exp_ms > 3500) exp_ms = 3500;
     int base_ms = (min_retry_after_ms > exp_ms) ? min_retry_after_ms : exp_ms;

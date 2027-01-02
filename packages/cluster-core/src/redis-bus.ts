@@ -915,7 +915,9 @@ export class RedisClusterBus {
       const recent = this.countRecentAssignments(n.nodeId, now)
       const effectiveRunning = n.activeSandboxes + recent
       const utilPct = Math.round((effectiveRunning / maxSlots) * 100)
-      return n.sandboxQueued * 60 + utilPct + effectiveRunning * 6 + Math.floor(n.cpuPct / 15) * 5
+      const effectiveCpu =
+        typeof n.containerCpuPct === 'number' && Number.isFinite(n.containerCpuPct) ? n.containerCpuPct : n.cpuPct
+      return n.sandboxQueued * 60 + utilPct + effectiveRunning * 6 + Math.floor(effectiveCpu / 15) * 5
     }
 
     const orderGroup = (group: LiveNodeHeartbeat[]): LiveNodeHeartbeat[] => {
