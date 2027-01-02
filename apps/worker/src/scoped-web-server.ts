@@ -18,7 +18,7 @@ import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol'
 
 const RESOURCE_METHODS = 'GET, HEAD'
 
-async function writeFetchResponse(
+export async function writeFetchResponse(
   res: ServerResponse,
   response: Response,
   headOnly: boolean,
@@ -32,20 +32,64 @@ async function writeFetchResponse(
     else headers[key] = [prev, value]
   })
   res.writeHead(response.status, response.statusText, headers)
-  if (headOnly || !response.body) return
+  if (headOnly || !response.body) {
+    void response.body?.cancel().catch(() => undefined)
+    return
+  }
   const reader = response.body.getReader()
   const cancel = () => {
     void reader.cancel().catch(() => undefined)
   }
   if (signal.aborted) cancel()
   else signal.addEventListener('abort', cancel, { once: true })
+  let streamDone = false
+  const isStopped = () => signal.aborted || res.writableEnded || res.destroyed || res.closed
   try {
-    for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
-      if (signal.aborted) break
-      res.write(chunk.value)
+    while (true) {
+      if (isStopped()) break
+      const chunk = await reader.read()
+      if (chunk.done) {
+        streamDone = true
+        break
+      }
+      if (isStopped()) break
+      let canContinue: boolean
+      try {
+        canContinue = res.write(chunk.value)
+      } catch {
+        break
+      }
+      if (!canContinue) {
+        const alive = await new Promise<boolean>((resolve) => {
+          let settled = false
+          const finish = (ok: boolean) => {
+            if (settled) return
+            settled = true
+            res.off('drain', onDrain)
+            res.off('close', onAbort)
+            res.off('error', onAbort)
+            res.off('finish', onAbort)
+            signal.removeEventListener('abort', onAbort)
+            resolve(ok)
+          }
+          const onDrain = () => finish(!isStopped())
+          const onAbort = () => finish(false)
+          res.once('drain', onDrain)
+          res.once('close', onAbort)
+          res.once('error', onAbort)
+          res.once('finish', onAbort)
+          signal.addEventListener('abort', onAbort, { once: true })
+          if (isStopped()) finish(false)
+        })
+        if (!alive) break
+      }
     }
   } finally {
     signal.removeEventListener('abort', cancel)
+    if (!streamDone) {
+      await reader.cancel().catch(() => undefined)
+    }
+    reader.releaseLock()
   }
 }
 
@@ -378,6 +422,6 @@ export class ScopedWebServer extends Service {
     }
     const response = await resource(new Request(target, { method: req.method, headers, signal }), peer)
     await writeFetchResponse(res, response, req.method === 'HEAD', signal)
-    if (!signal.aborted) res.end()
+    if (!signal.aborted && !res.writableEnded && !res.destroyed && !res.closed) res.end()
   }
 }

@@ -75,8 +75,12 @@ const HEAVY_COMMAND_PATTERNS: readonly RegExp[] = [
   // (inline `python3 -c "..."` and `python3 - <<'EOF'` stay eligible for `light` unless they reference heavy libs)
   /(?:^|[\s;|&`(=/"'])python3?\b(?:\s+-(?!c\b)[a-zA-Z]+)*\s+["']?[^\s"'`;&|()-][^\s"'`;&|()]*\.py\b/,
   /(?:^|[\s;|&`(=/"'])(?:ba|da|z)?sh\b(?:\s+-(?!c\b|lc\b|cl\b)[a-zA-Z]+)*\s+["']?[^\s"'`;&|()-][^\s"'`;&|()]*\.sh\b/,
-  // Heavy Python scientific / web / ML / imaging stacks installed ONLY in Dockerfile.sandbox-heavy
-  /\b(?:numpy|pandas|scipy|sklearn|scikit-learn|matplotlib|seaborn|sympy|xarray|torch|tensorflow|cv2|PIL|Pillow|faker|cryptography|bs4|BeautifulSoup|requests|pytz)\b/,
+  // Heavy Python scientific / web / ML / imaging / Office / PDF stacks & transitive heavy libs installed ONLY in Dockerfile.sandbox-heavy
+  /\b(?:numpy|pandas|scipy|sklearn|scikit-learn|matplotlib|seaborn|sympy|mpmath|xarray|torch|tensorflow|cv2|PIL|Pillow|faker|cryptography|bs4|BeautifulSoup|requests|pytz|openpyxl|python-docx|docx|python-pptx|pptx|reportlab|fitz|pymupdf|pypdf|pdfplumber|pdfminer|pypdfium2|flask|werkzeug|jinja2|fastapi|starlette|pydantic|anyio|uvicorn|httpx|httpcore|lxml)\b/,
+  // Poppler PDF rendering / extraction utilities installed ONLY in Dockerfile.sandbox-heavy (`poppler-utils`)
+  /(?:^|[\s;|&`(=/"'])(?:pdftoppm|pdfinfo|pdftotext|pdftohtml|pdfimages|pdfseparate|pdfunite|pdftocairo|pdftops|pdffonts|pdfdetach|pdfattach|pdfsig)(?=$|[\s;|&`)"'])/,
+  // DejaVu TrueType fonts installed ONLY in Dockerfile.sandbox-heavy (`fonts-dejavu-core`)
+  /\/usr\/share\/fonts\/truetype\/dejavu\b|\bDejaVu(?:Sans|Serif|SansMono)\b/,
   // Frontend bundlers, TypeScript compiler & package installers (including ./node_modules/.bin/tsc)
   /(?:^|[\s;|&`(=/"'])(?:tsc|vite|esbuild|webpack|rollup)(?=$|[\s;|&`)"'])/,
   /\b(?:pnpm|npm|yarn)\s+(?:install|ci|run\s+build|build|test)\b/,

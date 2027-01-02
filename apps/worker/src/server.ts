@@ -498,9 +498,11 @@ export async function startWorkerServer(opts: WorkerServerOptions) {
     })
   }
 
-  // Exceeds Gateway upstreamAgent idle eviction (25s) to eliminate 5s Node default Keep-Alive FIN-in-flight races (P1-1)
+  // Exceeds Gateway upstreamAgent idle eviction (25s) to eliminate 5s Node default Keep-Alive FIN-in-flight races (P1-1).
+  // Explicitly disable Node's default 300s requestTimeout so long-horizon 100-200 turn SSE/WS streams never drop mid-stream.
   server.keepAliveTimeout = 65_000
   server.headersTimeout = 66_000
+  server.requestTimeout = 0
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)

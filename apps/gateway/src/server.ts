@@ -1162,9 +1162,11 @@ export async function startGatewayServer(opts: GatewayServerOptions) {
     }),
   })
 
-  // Keep-Alive timeout strictly exceeds Caddy 2 default upstream keepalive (120s) to prevent edge FIN-in-flight races
+  // Keep-Alive timeout strictly exceeds Caddy 2 default upstream keepalive (120s) to prevent edge FIN-in-flight races.
+  // Explicitly disable Node's default 300s requestTimeout so long-horizon 100-200 turn SSE/WS streams never drop mid-stream.
   server.keepAliveTimeout = 130_000
   server.headersTimeout = 131_000
+  server.requestTimeout = 0
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)
