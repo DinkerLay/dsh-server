@@ -53,33 +53,33 @@ function finiteNum(raw: unknown, fallback: number, min?: number, max?: number): 
 export function readDefaultAutoscaleConfig(env: NodeJS.ProcessEnv = process.env): AutoscalerConfig {
   const minWorkers = Math.floor(finiteNum(env.DSH_AUTOSCALE_MIN_WORKERS, 2, 1, 8))
   const maxWorkers = Math.max(minWorkers, Math.floor(finiteNum(env.DSH_AUTOSCALE_MAX_WORKERS, 5, 1, 16)))
-  const sandboxMinSlots = Math.floor(finiteNum(env.DSH_AUTOSCALE_SBX_MIN_SLOTS, 3, 1, 16))
+  const sandboxMinSlots = Math.floor(finiteNum(env.DSH_AUTOSCALE_SBX_MIN_SLOTS, 4, 1, 16))
   const sandboxBaseSlots = Math.max(
     sandboxMinSlots,
     Math.floor(finiteNum(env.DSH_AUTOSCALE_SBX_BASE_SLOTS, 6, 1, 24)),
   )
   const sandboxMaxSlots = Math.max(
     sandboxBaseSlots,
-    Math.floor(finiteNum(env.DSH_AUTOSCALE_SBX_MAX_SLOTS, 12, 1, 32)),
+    Math.floor(finiteNum(env.DSH_AUTOSCALE_SBX_MAX_SLOTS, 8, 1, 32)),
   )
-  const sandboxPerUserMin = Math.floor(finiteNum(env.DSH_AUTOSCALE_SBX_PER_USER_MIN, 2, 1, 16))
+  const sandboxPerUserMin = Math.floor(finiteNum(env.DSH_AUTOSCALE_SBX_PER_USER_MIN, 1, 1, 16))
   const sandboxPerUserMax = Math.max(
     sandboxPerUserMin,
-    Math.floor(finiteNum(env.DSH_AUTOSCALE_SBX_PER_USER_MAX, 4, 1, 32)),
+    Math.floor(finiteNum(env.DSH_AUTOSCALE_SBX_PER_USER_MAX, 2, 1, 32)),
   )
-  const lightSandboxMinSlots = Math.floor(finiteNum(env.DSH_AUTOSCALE_LIGHT_SBX_MIN_SLOTS, 10, 2, 48))
+  const lightSandboxMinSlots = Math.floor(finiteNum(env.DSH_AUTOSCALE_LIGHT_SBX_MIN_SLOTS, 12, 2, 48))
   const lightSandboxBaseSlots = Math.max(
     lightSandboxMinSlots,
-    Math.floor(finiteNum(env.DSH_AUTOSCALE_LIGHT_SBX_BASE_SLOTS, 24, 4, 64)),
+    Math.floor(finiteNum(env.DSH_AUTOSCALE_LIGHT_SBX_BASE_SLOTS, 16, 4, 64)),
   )
   const lightSandboxMaxSlots = Math.max(
     lightSandboxBaseSlots,
-    Math.floor(finiteNum(env.DSH_AUTOSCALE_LIGHT_SBX_MAX_SLOTS, 32, 4, 64)),
+    Math.floor(finiteNum(env.DSH_AUTOSCALE_LIGHT_SBX_MAX_SLOTS, 24, 4, 64)),
   )
   const lightSandboxPerUserMin = Math.floor(finiteNum(env.DSH_AUTOSCALE_LIGHT_SBX_PER_USER_MIN, 4, 1, 32))
   const lightSandboxPerUserMax = Math.max(
     lightSandboxPerUserMin,
-    Math.floor(finiteNum(env.DSH_AUTOSCALE_LIGHT_SBX_PER_USER_MAX, 12, 2, 32)),
+    Math.floor(finiteNum(env.DSH_AUTOSCALE_LIGHT_SBX_PER_USER_MAX, 8, 2, 32)),
   )
   return {
     enabled: env.DSH_AUTOSCALE_ENABLED !== 'false',
@@ -308,20 +308,45 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
     return Math.round((used / lim) * 1000) / 10
   }
 
+  // INV-S4: When a sandbox container has a dedicated physical core/quota partition
+  // (`containerCpuLimitCores < cpuCores` with valid `containerCpuPct`), evaluate that tier
+  // strictly against ITS OWN container CPU% so 100% saturation inside Heavy (Cores 2-6) NEVER
+  // bleeds across to clamp or block Light (Cores 0-1)! Unpartitioned hosts fall back to host CPU%.
+  const readTierEffectiveCpuPct = (tierNodes: readonly LiveNodeHeartbeat[]): number => {
+    if (tierNodes.length === 0) return 0
+    return Math.max(
+      ...tierNodes.map((n) => {
+        const hasDedicatedCpu =
+          typeof n.containerCpuPct === 'number' &&
+          Number.isFinite(n.containerCpuPct) &&
+          typeof n.containerCpuLimitCores === 'number' &&
+          Number.isFinite(n.containerCpuLimitCores) &&
+          n.containerCpuLimitCores < finiteNum(n.cpuCores, 1, 1)
+        if (hasDedicatedCpu) return Math.max(0, n.containerCpuPct!)
+        return config.separateSandboxHost ? finiteNum(n.cpuPct, 0) : allHostCpuPct
+      }),
+    )
+  }
+
   const heavyMaxContainerMemPct =
     sandboxes.length > 0 ? Math.max(...sandboxes.map((sb) => readContainerMemPct(sb))) : 0
   const lightMaxContainerMemPct =
     lightSandboxes.length > 0 ? Math.max(...lightSandboxes.map((sb) => readContainerMemPct(sb))) : 0
+  const heavyEffectiveCpu = readTierEffectiveCpuPct(sandboxes)
+  const lightEffectiveCpu = readTierEffectiveCpuPct(lightSandboxes)
 
-  const sandboxHostInContention =
-    allSandboxes.length > 0 &&
-    (sbxHostCpu >= config.hostContentionCpuPct || sbxHostMem >= config.hostContentionMemPct)
   const heavyInContentionNow =
-    sandboxes.length > 0 && (sandboxHostInContention || heavyMaxContainerMemPct >= config.hostContentionMemPct)
+    sandboxes.length > 0 &&
+    (heavyEffectiveCpu >= config.hostContentionCpuPct ||
+      sbxHostMem >= config.hostContentionMemPct ||
+      heavyMaxContainerMemPct >= config.hostContentionMemPct)
   const lightInContentionNow =
-    lightSandboxes.length > 0 && (sandboxHostInContention || lightMaxContainerMemPct >= config.hostContentionMemPct)
+    lightSandboxes.length > 0 &&
+    (lightEffectiveCpu >= config.hostContentionCpuPct ||
+      sbxHostMem >= config.hostContentionMemPct ||
+      lightMaxContainerMemPct >= config.hostContentionMemPct)
 
-  // Multi-tick per-tier hysteresis in split-VM mode (INV-H1 + P2-2): require sustained
+  // Multi-tick per-tier hysteresis in split-VM mode (INV-H1 + INV-S4): require sustained
   // per-tier SandboxVM overload (default 3 ticks = 15s) before stepping down that tier's slots,
   // preventing both 5s spike cliff-drops and cross-tier light<->heavy hysteresis bleed.
   // Single-VM shared hosts retain immediate protection (including container RAM contention).
@@ -387,7 +412,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
       }
       return { lightNeedsMoreSlots: false, lightSandboxTargetGlobal: null, lightSandboxTargetPerUser: null }
     }
-    const lightHeadroomOk = sbxHostCpu < 78 && sbxHostMem < 78 && lightMaxContainerMemPct < 75
+    const lightHeadroomOk = lightEffectiveCpu < 78 && sbxHostMem < 78 && lightMaxContainerMemPct < 75
     const needsMore =
       lQueued > 0 || lUtil >= 0.75 || ((lRunning > 0 || lQueued > 0) && lightMaxQueueWaitP95Ms >= 500)
     const allowLightExpansion = config.separateSandboxHost || workerCalmForSandboxYield
@@ -401,7 +426,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
           }
         : { lightNeedsMoreSlots: true, lightSandboxTargetGlobal: null, lightSandboxTargetPerUser: null }
     }
-    // Smooth recovery back to base after earlier contention clamp whenever SandboxVM has headroom
+    // Smooth recovery back to base after earlier contention clamp whenever Light tier has headroom
     if (config.separateSandboxHost && !lightInContentionNow && lightHeadroomOk && lMin < lightBase) {
       const target = Math.min(lightBase, lMin + 4)
       return {
@@ -464,10 +489,10 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
   }
 
   /**
-   * Independent SandboxVM Heavy Pool Reconciler (INV-H1 + P1-4).
+   * Independent SandboxVM Heavy Pool Reconciler (INV-H1 + P1-4 + INV-S4).
    * Used whenever `separateSandboxHost === true` across ALL AppVM regimes (1, 2, 2.5, 3, 4)
    * so VM-1 load NEVER starves or locks remote VM-2 heavy sandboxes at `sandboxMinSlots`,
-   * while strictly honoring container working-set RAM (<75%) and never stepping UP during active contention.
+   * while strictly honoring container CPU%, container working-set RAM (<75%), and never stepping UP during contention.
    */
   const reconcileSplitVmHeavySandbox = (): { global: number | null; perUser: number | null; actionLabel: string } => {
     if (!config.separateSandboxHost || sandboxes.length === 0) {
@@ -483,7 +508,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
         actionLabel: emit ? `remote Heavy->${nextSbx} (VM-2 contention ${nextState.heavyContentionTicks}t)` : '',
       }
     }
-    const heavyHeadroomOk = sbxHostCpu < 78 && sbxHostMem < 78 && heavyMaxContainerMemPct < 75
+    const heavyHeadroomOk = heavyEffectiveCpu < 78 && sbxHostMem < 78 && heavyMaxContainerMemPct < 75
     if (!heavyInContentionNow && heavyHeadroomOk) {
       if (sandboxNeedsMoreSlots) {
         const nextSbx = Math.min(config.sandboxMaxSlots, currentSandboxMinGlobal + 2)
@@ -690,7 +715,7 @@ export function evaluateResourcePolicy(input: PolicyInput): PolicyDecision {
   const singleVmSandboxContainerContention =
     !config.separateSandboxHost && (heavyInContentionNow || lightInContentionNow)
   if (
-    (config.separateSandboxHost && (sandboxHostInContention || heavyInContentionNow || lightInContentionNow)) ||
+    (config.separateSandboxHost && (heavyInContentionNow || lightInContentionNow)) ||
     singleVmSandboxContainerContention
   ) {
     nextState.highWorkerTicks = 0

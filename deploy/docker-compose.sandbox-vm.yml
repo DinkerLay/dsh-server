@@ -1,42 +1,40 @@
-# Dedicated Dual-Tier Shared Sandbox Compute Node Compose (VM-2: `dsh-sandbox-vm`, 8 vCPU / 16 GiB RAM)
+# Dedicated Kernel-Isolated Dual-Tier Sandbox Compute Node Compose (VM-2: `dsh-sandbox-vm`, 8 vCPU / 16 GiB RAM)
 #
-# Runs a Dual-Tier HA allowlist-bwrap Sandbox Compute Fleet connected to VM-1's Redis cluster bus
-# over GCP VPC internal networking (<0.3ms RTT), ALL sharing the exact same user workspaces over
-# VPC-internal NFSv4.2 (`/var/lib/dsh-server`):
-#   - `sandbox-light-1` (:4103, profile=light)  : Unified image with light resource caps (24 slots, 128 queue),
-#                                                 handles fast CLI/git/finance/research/HTML steps
-#                                                 with ZERO head-of-line blocking behind compilers/pytest.
-#   - `sandbox-heavy-1` (:4101, profile=heavy)  : Heavy image (`gcc`/`g++`/`catch2`/`pytest`/`sklearn`/
-#                                                 `scipy`/`pandas`/`vite`/`esbuild` + `/opt/swe-repos:ro`),
-#                                                 10 slots, 96 queue.
-#   - `sandbox-heavy-2` (:4102, profile=heavy)  : HA Heavy peer (10 slots, 96 queue + `/opt/swe-repos:ro`).
+# Physical Core Partitioning (`INV-S1` — Zero Cross-Tier CPU Contention on 8-vCPU VM-2):
+#   - `Core 0-1` (2 vCPU exclusive, 2 GiB RAM)  -> `sandbox-light-1` (:4103, profile=light)
+#       16 slots, 4/user, 64 queue, 30s queue timeout, per-exec cgroup v2: 0.5C / 512M / 32 pids,
+#       MLFQ auto-demotion after 2s -> 0.25C / cpu.weight=15 so fast commands NEVER stall.
+#   - `Core 2-6` (5 vCPU hard cap, 10 GiB RAM)  -> `sandbox-heavy-1` (:4101, profile=heavy)
+#       Single unified M/M/c queue per host (strictly lower wait time than splitting into two
+#       half-sized queues on the same VM): 6 slots (1.2x cores -> eliminates load 22+ thrashing),
+#       1/user fair concurrency cap, 48 queue, 60s queue timeout, per-exec cgroup v2: 1.0C / 1024M / 64 pids.
+#   - `Core 7`   (1 vCPU reserved)              -> Linux OS + NFSv4.2 kernel I/O + container daemons
+#       (and optional bench-only `mock-llm` pinned to Core 7 / 0.75C so benchmark traffic generator
+#       NEVER steals a single cycle from Cores 0-6 sandbox compute!).
+#
+# Scale-Out (True Horizontal Spillover):
+#   Add additional offline VM-3..N nodes running this exact compose against VM-1's Redis bus +
+#   NFSv4.2 export; `dsh-sandbox-proxy` automatically spills over across hosts in <1ms.
 #
 # Workspace Continuity Guarantee (INV-4):
-#   Both `light` and `heavy` tiers bind `/var/lib/dsh-server/users/<uid>/workspace` over NFSv4.2,
-#   so sequential light -> heavy commands for the same user operate seamlessly in the identical
-#   workspace directory while cross-user isolation remains physically enforced by allowlist `bwrap`.
-#
-# Security & Zero-Overcommit Memory Budget (8C 16G VM-2):
-#   - OS + NFS Page Cache + optional 1G mock-llm : ~4.0 GiB
-#   - sandbox-light-1                            : 2.0 GiB hard cap, init=true, pids=512, oom=+500, 24 slots
-#   - sandbox-heavy-1                            : 5.0 GiB hard cap, init=true, pids=512, oom=+500, 10 slots
-#   - sandbox-heavy-2                            : 5.0 GiB hard cap, init=true, pids=512, oom=+500, 10 slots
-#   - Total Sandbox RAM Cap                      : 12.0 GiB (strictly <= 16 GiB host, ZERO OOM overcommit!)
-#   - Every published port binds STRICTLY to `${DSH_SANDBOX_VPC_IP}` (VPC internal IP, ZERO public bind!),
-#     paired with `DOCKER-USER` iptables restricting TCP 4100-4110 & 4900 strictly to `${DSH_APP_VPC_IP}/32`.
+#   Both `light` and `heavy` tiers share the unified `dsh-sandbox-heavy:v2` image and bind
+#   `/var/lib/dsh-server/users/<uid>/{workspace,tmp,env}` over VPC NFSv4.2, so sequential
+#   light <-> heavy commands for the same user operate seamlessly while cross-user isolation
+#   remains physically enforced by allowlist `bwrap` + per-exec cgroup v2.
 #
 # Production Usage on VM-2:
-#   docker compose -p dsh-sandbox -f deploy/docker-compose.sandbox-vm.yml --env-file /opt/dsh-server/.env.sandbox up -d
+#   docker compose -p dsh-sandbox -f deploy/docker-compose.sandbox-vm.yml --env-file /opt/dsh-server/.env.sandbox up -d --remove-orphans
 #
-# Benchmark Usage on VM-2 (adds VPC-internal mock-llm at http://${DSH_SANDBOX_VPC_IP}:4900):
-#   docker compose -p dsh-sandbox -f deploy/docker-compose.sandbox-vm.yml --profile bench --env-file /opt/dsh-server/.env.sandbox up -d
+# Benchmark Usage on VM-2 (adds VPC-internal mock-llm on Core 7 at http://${DSH_SANDBOX_VPC_IP}:4900):
+#   docker compose -p dsh-sandbox -f deploy/docker-compose.sandbox-vm.yml --profile bench --env-file /opt/dsh-server/.env.sandbox up -d --remove-orphans
 
 x-sandbox-base-security: &sandbox-base-security
   restart: unless-stopped
   init: true
+  cgroup: private
   command: ["node", "apps/sandbox-runner/dist/server.js"]
   oom_score_adj: 500
-  pids_limit: 512
+  pids_limit: 768
   security_opt:
     - apparmor=unconfined
     - seccomp=unconfined
@@ -49,18 +47,6 @@ x-sandbox-base-security: &sandbox-base-security
       soft: 65535
       hard: 65535
 
-x-sandbox-heavy-common: &sandbox-heavy-common
-  <<: *sandbox-base-security
-  build:
-    context: ..
-    dockerfile: deploy/Dockerfile.sandbox-heavy
-  image: dsh-sandbox-heavy:v2
-  cpu_shares: 1024
-  mem_limit: 5g
-  volumes:
-    - /var/lib/dsh-server:/var/lib/dsh-server
-    - ${DSH_SWE_REPOS_DIR:-/opt/swe-repos}:/opt/swe-repos:ro
-
 services:
   sandbox-light-1:
     <<: *sandbox-base-security
@@ -68,7 +54,8 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile.sandbox-heavy
     image: dsh-sandbox-heavy:v2
-    cpu_shares: 1024
+    cpuset: "${DSH_SANDBOX_LIGHT_CPUSET:-0-1}"
+    cpu_shares: 2048
     mem_limit: 2g
     volumes:
       - /var/lib/dsh-server:/var/lib/dsh-server
@@ -81,16 +68,20 @@ services:
       DSH_INTERNAL_SECRET: ${DSH_INTERNAL_SECRET:?Set DSH_INTERNAL_SECRET in .env.sandbox}
       DSH_HOME: /var/lib/dsh-server
       DSH_USERS_ROOT: /var/lib/dsh-server/users
-      DSH_NODE_ID: sandbox-light-1
+      DSH_NODE_ID: ${DSH_SANDBOX_LIGHT_NODE_ID:-sandbox-light-1}
       DSH_SANDBOX_PROFILE: light
       SANDBOX_RUNNER_HOST: 0.0.0.0
       SANDBOX_RUNNER_PORT: 4103
       DSH_NODE_ENDPOINT_URL: http://${DSH_SANDBOX_VPC_IP}:4103
       DSH_SANDBOX_ALLOW_NETWORK: ${DSH_SANDBOX_ALLOW_NETWORK:-false}
-      DSH_SANDBOX_MAX_CONCURRENT_EXEC: ${DSH_SANDBOX_LIGHT_MAX_CONCURRENT_EXEC:-24}
-      DSH_SANDBOX_MAX_CONCURRENT_PER_USER: ${DSH_SANDBOX_LIGHT_MAX_CONCURRENT_PER_USER:-10}
-      DSH_SANDBOX_MAX_QUEUED: ${DSH_SANDBOX_LIGHT_MAX_QUEUED:-128}
-      DSH_SANDBOX_QUEUE_TIMEOUT_MS: ${DSH_SANDBOX_QUEUE_TIMEOUT_MS:-60000}
+      DSH_SANDBOX_MAX_CONCURRENT_EXEC: ${DSH_SANDBOX_LIGHT_MAX_CONCURRENT_EXEC:-16}
+      DSH_SANDBOX_MAX_CONCURRENT_PER_USER: ${DSH_SANDBOX_LIGHT_MAX_CONCURRENT_PER_USER:-4}
+      DSH_SANDBOX_MAX_QUEUED: ${DSH_SANDBOX_LIGHT_MAX_QUEUED:-64}
+      DSH_SANDBOX_QUEUE_TIMEOUT_MS: ${DSH_SANDBOX_LIGHT_QUEUE_TIMEOUT_MS:-30000}
+      DSH_SANDBOX_EXEC_CPU_QUOTA_PCT: ${DSH_SANDBOX_LIGHT_EXEC_CPU_QUOTA_PCT:-50}
+      DSH_SANDBOX_LIGHT_DEMOTE_MS: ${DSH_SANDBOX_LIGHT_DEMOTE_MS:-2000}
+      DSH_SANDBOX_LIGHT_DEMOTE_CPU_QUOTA_PCT: ${DSH_SANDBOX_LIGHT_DEMOTE_CPU_QUOTA_PCT:-25}
+      DSH_SANDBOX_LIGHT_DEMOTE_CPU_WEIGHT: ${DSH_SANDBOX_LIGHT_DEMOTE_CPU_WEIGHT:-15}
       DSH_SANDBOX_MAX_MEMORY_MB: 512
       DSH_SANDBOX_MAX_CPU_SEC: 30
       DSH_SANDBOX_MAX_PROCS: 32
@@ -103,7 +94,17 @@ services:
       retries: 6
 
   sandbox-heavy-1:
-    <<: *sandbox-heavy-common
+    <<: *sandbox-base-security
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.sandbox-heavy
+    image: dsh-sandbox-heavy:v2
+    cpuset: "${DSH_SANDBOX_HEAVY_CPUSET:-2-6}"
+    cpu_shares: 1024
+    mem_limit: 10g
+    volumes:
+      - /var/lib/dsh-server:/var/lib/dsh-server
+      - ${DSH_SWE_REPOS_DIR:-/opt/swe-repos}:/opt/swe-repos:ro
     ports:
       - "${DSH_SANDBOX_VPC_IP:?Set DSH_SANDBOX_VPC_IP in .env.sandbox}:4101:4101"
     environment:
@@ -112,16 +113,21 @@ services:
       DSH_INTERNAL_SECRET: ${DSH_INTERNAL_SECRET:?Set DSH_INTERNAL_SECRET in .env.sandbox}
       DSH_HOME: /var/lib/dsh-server
       DSH_USERS_ROOT: /var/lib/dsh-server/users
-      DSH_NODE_ID: sandbox-heavy-1
+      DSH_NODE_ID: ${DSH_SANDBOX_HEAVY_NODE_ID:-sandbox-heavy-1}
       DSH_SANDBOX_PROFILE: heavy
       SANDBOX_RUNNER_HOST: 0.0.0.0
       SANDBOX_RUNNER_PORT: 4101
       DSH_NODE_ENDPOINT_URL: http://${DSH_SANDBOX_VPC_IP}:4101
       DSH_SANDBOX_ALLOW_NETWORK: ${DSH_SANDBOX_ALLOW_NETWORK:-false}
-      DSH_SANDBOX_MAX_CONCURRENT_EXEC: ${DSH_SANDBOX_MAX_CONCURRENT_EXEC:-10}
-      DSH_SANDBOX_MAX_CONCURRENT_PER_USER: ${DSH_SANDBOX_MAX_CONCURRENT_PER_USER:-5}
-      DSH_SANDBOX_MAX_QUEUED: ${DSH_SANDBOX_MAX_QUEUED:-96}
+      DSH_SANDBOX_MAX_CONCURRENT_EXEC: ${DSH_SANDBOX_MAX_CONCURRENT_EXEC:-6}
+      DSH_SANDBOX_MAX_CONCURRENT_PER_USER: ${DSH_SANDBOX_MAX_CONCURRENT_PER_USER:-1}
+      DSH_SANDBOX_MAX_QUEUED: ${DSH_SANDBOX_MAX_QUEUED:-48}
       DSH_SANDBOX_QUEUE_TIMEOUT_MS: ${DSH_SANDBOX_QUEUE_TIMEOUT_MS:-60000}
+      DSH_SANDBOX_EXEC_CPU_QUOTA_PCT: ${DSH_SANDBOX_HEAVY_EXEC_CPU_QUOTA_PCT:-100}
+      DSH_SANDBOX_MAX_MEMORY_MB: ${DSH_SANDBOX_HEAVY_MAX_MEMORY_MB:-1024}
+      DSH_SANDBOX_MAX_CPU_SEC: ${DSH_SANDBOX_HEAVY_MAX_CPU_SEC:-120}
+      DSH_SANDBOX_MAX_PROCS: ${DSH_SANDBOX_HEAVY_MAX_PROCS:-64}
+      DSH_SANDBOX_NODE_MAX_OLD_SPACE_MB: 512
       NODE_OPTIONS: "--max-old-space-size=512"
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4101/health >/dev/null"]
@@ -129,39 +135,15 @@ services:
       timeout: 4s
       retries: 6
 
-  sandbox-heavy-2:
-    <<: *sandbox-heavy-common
-    ports:
-      - "${DSH_SANDBOX_VPC_IP:?Set DSH_SANDBOX_VPC_IP in .env.sandbox}:4102:4102"
-    environment:
-      NODE_ENV: production
-      REDIS_URL: redis://${DSH_APP_VPC_IP:?Set DSH_APP_VPC_IP in .env.sandbox}:6379
-      DSH_INTERNAL_SECRET: ${DSH_INTERNAL_SECRET:?Set DSH_INTERNAL_SECRET in .env.sandbox}
-      DSH_HOME: /var/lib/dsh-server
-      DSH_USERS_ROOT: /var/lib/dsh-server/users
-      DSH_NODE_ID: sandbox-heavy-2
-      DSH_SANDBOX_PROFILE: heavy
-      SANDBOX_RUNNER_HOST: 0.0.0.0
-      SANDBOX_RUNNER_PORT: 4102
-      DSH_NODE_ENDPOINT_URL: http://${DSH_SANDBOX_VPC_IP}:4102
-      DSH_SANDBOX_ALLOW_NETWORK: ${DSH_SANDBOX_ALLOW_NETWORK:-false}
-      DSH_SANDBOX_MAX_CONCURRENT_EXEC: ${DSH_SANDBOX_MAX_CONCURRENT_EXEC:-10}
-      DSH_SANDBOX_MAX_CONCURRENT_PER_USER: ${DSH_SANDBOX_MAX_CONCURRENT_PER_USER:-5}
-      DSH_SANDBOX_MAX_QUEUED: ${DSH_SANDBOX_MAX_QUEUED:-96}
-      DSH_SANDBOX_QUEUE_TIMEOUT_MS: ${DSH_SANDBOX_QUEUE_TIMEOUT_MS:-60000}
-      NODE_OPTIONS: "--max-old-space-size=512"
-    healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4102/health >/dev/null"]
-      interval: 10s
-      timeout: 4s
-      retries: 6
-
-  # Offloaded 200 tok/s Standalone `@dinkerlay/mock-llm` Server (ONLY started with `--profile bench`, zero load on VM-1!)
+  # Offloaded 200 tok/s Standalone `@dinkerlay/mock-llm` Server (ONLY started with `--profile bench`).
+  # Pinned strictly to Core 7 (0.75C cap) so benchmark streaming NEVER steals CPU from Cores 0-6 sandboxes.
   mock-llm:
     profiles: ["bench"]
     image: ${DSH_MOCK_LLM_IMAGE:-dinkerlay/mock-llm:latest}
     restart: unless-stopped
-    cpu_shares: 1024
+    cpuset: "${DSH_MOCK_LLM_CPUSET:-7}"
+    cpus: "${DSH_MOCK_LLM_CPUS:-0.75}"
+    cpu_shares: 512
     mem_limit: 1536m
     oom_score_adj: 300
     pids_limit: 256
@@ -176,17 +158,18 @@ services:
       MOCK_LLM_HOST: 0.0.0.0
       MOCK_LLM_PORT: 4900
       MOCK_LLM_MODEL: ${DSH_MOCK_LLM_MODEL:-mock-llm-v1}
-      MOCK_LLM_TTFT_MS: ${MOCK_LLM_TTFT_MS:-320}
+      MOCK_LLM_TTFT_MS: ${DSH_MOCK_LLM_TTFT_MS:-320}
       MOCK_LLM_TOK_PER_SEC: ${MOCK_LLM_TOK_PER_SEC:-200}
       MOCK_LLM_REASONING_EFFORT: ${MOCK_LLM_REASONING_EFFORT:-recorded}
       MOCK_LLM_REASONING_MIN_TOKENS: ${MOCK_LLM_REASONING_MIN_TOKENS:-}
       MOCK_LLM_REASONING_MAX_TOKENS: ${MOCK_LLM_REASONING_MAX_TOKENS:-}
       MOCK_LLM_PROFILE: ${MOCK_LLM_PROFILE:-executable}
+      MOCK_LLM_TOOL_ERROR_POLICY: ${MOCK_LLM_TOOL_ERROR_POLICY:-aware}
       MOCK_LLM_DATASETS: ${MOCK_LLM_DATASETS:-}
       MOCK_LLM_CATEGORIES: ${MOCK_LLM_CATEGORIES:-}
       MOCK_LLM_WEIGHTS: ${MOCK_LLM_WEIGHTS:-}
       MOCK_LLM_MAX_SESSIONS: ${MOCK_LLM_MAX_SESSIONS:-10000}
-      MOCK_LLM_SESSION_TTL_MS: ${MOCK_LLM_SESSION_TTL_MS:-1800000}
+      MOCK_LLM_SESSION_TTL_MS: ${MOCK_LLM_SESSION_TTL_MS:-7200000}
       MOCK_LLM_MAX_JOB_WAIT_POLLS: ${MOCK_LLM_MAX_JOB_WAIT_POLLS:-8}
       MOCK_LLM_CATALOG_DIR: /app/data/catalog
       NODE_OPTIONS: "--max-old-space-size=1152"

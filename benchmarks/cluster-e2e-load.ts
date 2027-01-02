@@ -523,6 +523,8 @@ async function runRealisticMultiTurnSession(opts: {
     let snapshotSeen = false
     let resolveReady: ((err?: string) => void) | null = null
 
+    const TOOL_INFRA_FAILURE_MARKER = '[MOCK_LLM_TOOL_INFRA_FAILURE]'
+
     interface ActiveTurnState {
       turnIdx: number
       expectedMarker: string
@@ -531,6 +533,8 @@ async function runRealisticMultiTurnSession(opts: {
       assistantFrames: number
       turnEndKind?: string
       turnEndError?: string
+      sandboxInfraError?: string
+      streamTail: string
       observedText: string
       settled: boolean
       resolve: (outcome: { passed: boolean; error?: string }) => void
@@ -538,9 +542,24 @@ async function runRealisticMultiTurnSession(opts: {
     }
     let activeTurn: ActiveTurnState | null = null
 
+    const inspectTextForInfraFailure = (t: ActiveTurnState, snippet: string) => {
+      if (t.sandboxInfraError || !snippet) return
+      const idx = snippet.indexOf(TOOL_INFRA_FAILURE_MARKER)
+      if (idx === -1) return
+      const rawLine = snippet
+        .slice(idx, idx + 240)
+        .replace(/\\n/g, ' ')
+        .replace(/[\r\n]+/g, ' ')
+        .trim()
+      t.sandboxInfraError = `sandbox_infra_error: ${rawLine}`
+    }
+
     const evaluateTurnState = (t: ActiveTurnState): { ready: boolean; passed: boolean; error?: string } => {
       if (t.turnEndError) {
         return { ready: true, passed: false, error: t.turnEndError }
+      }
+      if (t.sandboxInfraError) {
+        return { ready: true, passed: false, error: t.sandboxInfraError }
       }
       if (t.turnEndKind && t.turnEndKind !== 'completed' && t.turnEndKind !== 'max-tokens') {
         return { ready: true, passed: false, error: `turn/end:${t.turnEndKind}` }
@@ -662,7 +681,12 @@ async function runRealisticMultiTurnSession(opts: {
                 return
               }
               // Fallback: if state-1 cleanly transitioned running->false with real assistant output and no error
-              if (!turnRef.expectedMarker && !turnRef.turnEndError && turnRef.assistantFrames > 0) {
+              if (
+                !turnRef.expectedMarker &&
+                !turnRef.turnEndError &&
+                !turnRef.sandboxInfraError &&
+                turnRef.assistantFrames > 0
+              ) {
                 settleActiveTurn({ passed: true })
                 return
               }
@@ -670,6 +694,7 @@ async function runRealisticMultiTurnSession(opts: {
                 passed: false,
                 error:
                   turnRef.turnEndError ??
+                  turnRef.sandboxInfraError ??
                   finalEv.error ??
                   `Turn finished without assistant output (turnEnd=${turnRef.turnEndKind ?? 'none'}, frames=${turnRef.assistantFrames})`,
               })
@@ -702,8 +727,23 @@ async function runRealisticMultiTurnSession(opts: {
           ttftMs = performance.now() - activeTurn.promptSentAt
         }
         activeTurn.assistantFrames++
-        if (activeTurn.expectedMarker && val.frame && activeTurn.observedText.length < 32_768) {
-          activeTurn.observedText += '\n' + JSON.stringify(val.frame)
+        if (val.frame) {
+          const frameObj = val.frame as { delta?: unknown; text?: unknown; content?: unknown }
+          const piece =
+            typeof frameObj.delta === 'string'
+              ? frameObj.delta
+              : typeof frameObj.text === 'string'
+                ? frameObj.text
+                : typeof frameObj.content === 'string'
+                  ? frameObj.content
+                  : ''
+          if (piece) {
+            activeTurn.streamTail = (activeTurn.streamTail + piece).slice(-1024)
+            inspectTextForInfraFailure(activeTurn, activeTurn.streamTail)
+          }
+          if (activeTurn.expectedMarker && activeTurn.observedText.length < 32_768) {
+            activeTurn.observedText += '\n' + JSON.stringify(val.frame)
+          }
         }
         if (graceTimer) {
           const evRes = evaluateTurnState(activeTurn)
@@ -718,6 +758,9 @@ async function runRealisticMultiTurnSession(opts: {
         activeTurn.assistantFrames++
         if (ttftMs === null && activeTurn.promptSentAt > 0) {
           ttftMs = performance.now() - activeTurn.promptSentAt
+        }
+        if (!activeTurn.sandboxInfraError) {
+          inspectTextForInfraFailure(activeTurn, JSON.stringify(evObj))
         }
       } else if (evType === 'tool/call' || (evType.includes('tool') && evType.includes('start'))) {
         toolCallsObserved++
@@ -821,6 +864,7 @@ async function runRealisticMultiTurnSession(opts: {
           promptSentAt: 0,
           sawRunning: false,
           assistantFrames: 0,
+          streamTail: '',
           observedText: '',
           settled: false,
           resolve,

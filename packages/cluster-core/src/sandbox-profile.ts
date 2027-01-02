@@ -1,19 +1,20 @@
 /**
- * Single authoritative Sandbox Tier (`light` vs `heavy`) contract & command classifier.
+ * Single authoritative Sandbox Tier (`light` vs `heavy`) contract & compute-cost classifier.
  *
- * Design invariants (INV-2 / INV-4):
- *   - `light` sandboxes run lean, high-concurrency containers for fast filesystem,
- *     text/JSON, git metadata, stdlib Python/Node, finance arithmetic, and research
- *     synthesis steps without being blocked behind heavy compilers or test suites.
- *   - `heavy` sandboxes run full toolchains (`gcc`/`g++`/`catch2`/`cmake`/`pytest`/
- *     `numpy`/`pandas`/`scipy`/`sklearn`/`matplotlib`/`seaborn`/`vite`/`esbuild`/
- *     `tsc` + read-only `/opt/swe-repos`) with larger memory budgets.
- *   - Heavy commands MUST NEVER route to `light` sandboxes (fail closed if no heavy
- *     node is available).
- *   - Light commands prefer `light` sandboxes and gracefully spill over to `heavy`
- *     sandboxes whenever `light` nodes are absent or saturated.
- *   - Both tiers mount the exact same VPC NFSv4.2 `/var/lib/dsh-server/users/<uid>/workspace`,
- *     so sequential light -> heavy commands for the same user see the exact same directory.
+ * Design invariants (`INV-2` / `INV-4` / `INV-S3`):
+ *   - Both `light` and `heavy` tiers run the unified `dsh-sandbox-heavy:v2` image and mount the
+ *     exact same VPC NFSv4.2 `/var/lib/dsh-server/users/<uid>/{workspace,tmp,env}`.
+ *   - Classification is therefore governed by **real compute cost**, NOT missing-package fear:
+ *       - `light`: isolated physical cores (`0-1`, `0.5C / 512M` per-exec cgroup v2 + 2s MLFQ demotion)
+ *         for fast filesystem, text/JSON/HTML/SQLite checks, git metadata, `--version`/`--help`/`which`
+ *         probes, and lightweight inline Python/Node checks.
+ *       - `heavy`: isolated physical cores (`2-6`, `1.0C / 1024M` per-exec cgroup v2) for true
+ *         compilers/linkers (`g++`/`gcc`/`make`/`cmake`/`cargo`), frontend bundlers (`esbuild`/`vite`/`tsc`),
+ *         test suites (`pytest`/`node --test`), opaque `.py`/`.sh` compute scripts, and heavy
+ *         numerical/scientific/ML inline computation (`numpy`/`pandas`/`scipy`/`sklearn`/`matplotlib`).
+ *   - Heavy commands MUST NEVER route to `light` sandboxes (fail closed if no heavy node is online).
+ *   - Light commands stay strictly on `light` sandboxes when online (no spillover pollution into Heavy),
+ *     falling back to `heavy` ONLY when the cluster has zero online `light` nodes or explicit opt-in.
  */
 
 export type SandboxProfile = 'light' | 'heavy'
@@ -57,7 +58,22 @@ export function readNodeSandboxProfile(node: {
   return 'heavy'
 }
 
-// Compiled once: toolchains, libraries, or opaque scripts that require the heavy image or `/opt/swe-repos`.
+// Fast-path version/help/existence probe patterns: never route trivial metadata probes to Heavy!
+// Matches individual sub-commands separated by `&&`, `||`, `;`, `|`.
+// NOTE: Only allows standalone `-v` for runtimes where `-v` is strictly version (`node`/`npm`/`pnpm`/`yarn`)
+// and disallows positional args after `--version`/`-V`/`--help` so `pytest -v tests/` always routes HEAVY.
+const TRIVIAL_PROBE_SUBCMD_RE =
+  /^\s*(?:mkdir\b[^;&|]*|cd\b[^;&|]*|pwd\b|ls\b[^;&|]*|head\b[^;&|]*|tail\b[^;&|]*|echo\b[^;&|]*|true\b|which\b[^;&|]*|command\s+-v\b[^;&|]*|type\b[^;&|]*|(?:\/[^\s;&|]+\/)?(?:node|npm|pnpm|yarn|gcc|g\+\+|clang|clang\+\+)\s+-v\s*(?:2>&1)?\s*|(?:\/[^\s;&|]+\/)?[a-zA-Z0-9_.+-]+\s+(?:--version|-V|--help)\s*(?:2>&1)?\s*)$/
+
+const PYTHON_INLINE_IMPORT_PROBE_DQ_RE =
+  /^\s*(?:\/[^\s;&|]+\/)?python3?\s+-c\s+"(?:import|from)\s+[^";\n]+;\s*print\([^"\n]{0,200}\)"\s*$/
+const PYTHON_INLINE_IMPORT_PROBE_SQ_RE =
+  /^\s*(?:\/[^\s;&|]+\/)?python3?\s+-c\s+'(?:import|from)\s+[^';\n]+;\s*print\([^'\n]{0,200}\)'\s*$/
+
+const HEAVY_NUMERIC_OPS_RE =
+  /(?:\.fit\(|\.transform\(|\.predict\(|\.zeros\(|\.ones\(|\.random\.|\.svd\(|\.solve\(|linalg|savefig\(|pyplot|RandomForest|GradientBoosting|LogisticRegression|MonteCarlo|multiprocessing|ProcessPoolExecutor|ThreadPoolExecutor)/
+
+// Compiled once: genuine compute-heavy compilers, bundlers, test suites, SWE repos, and opaque scripts.
 // NOTE: Leading boundary class `(?:^|[\s;|&`(=/"'])` already includes `/`, so path-prefixed
 // binaries like `/usr/bin/g++` or `./node_modules/.bin/tsc` match in strict O(N) time with zero ReDoS.
 const HEAVY_COMMAND_PATTERNS: readonly RegExp[] = [
@@ -71,14 +87,14 @@ const HEAVY_COMMAND_PATTERNS: readonly RegExp[] = [
   /\.swe_fix\.patch\b/,
   /\bgit\s+(?:-c\s+\S+\s+)*clone\b/,
   /\bcatch2(?:_main\.o|\.hpp)?\b/i,
-  // Opaque Python / Shell script files whose internal imports/tools are not visible in argv
-  // (inline `python3 -c "..."` and `python3 - <<'EOF'` stay eligible for `light` unless they reference heavy libs)
+  // Opaque Python / Shell script files whose internal compute cost is unbounded
   /(?:^|[\s;|&`(=/"'])python3?\b(?:\s+-(?!c\b)[a-zA-Z]+)*\s+["']?[^\s"'`;&|()-][^\s"'`;&|()]*\.py\b/,
   /(?:^|[\s;|&`(=/"'])(?:ba|da|z)?sh\b(?:\s+-(?!c\b|lc\b|cl\b)[a-zA-Z]+)*\s+["']?[^\s"'`;&|()-][^\s"'`;&|()]*\.sh\b/,
-  // Heavy Python scientific / web / ML / imaging stacks installed ONLY in Dockerfile.sandbox-heavy
-  /\b(?:numpy|pandas|scipy|sklearn|scikit-learn|matplotlib|seaborn|sympy|xarray|torch|tensorflow|cv2|PIL|Pillow|faker|cryptography|bs4|BeautifulSoup|requests|pytz)\b/,
-  // Frontend bundlers, TypeScript compiler & package installers (including ./node_modules/.bin/tsc)
+  // Heavy numerical / scientific / ML / plotting Python stacks
+  /\b(?:numpy|pandas|scipy|sklearn|scikit-learn|matplotlib|seaborn|sympy|xarray|torch|tensorflow|cv2)\b/,
+  // Frontend bundlers, TypeScript compiler & package installers/test suites
   /(?:^|[\s;|&`(=/"'])(?:tsc|vite|esbuild|webpack|rollup)(?=$|[\s;|&`)"'])/,
+  /\bnode\s+--test\b/,
   /\b(?:pnpm|npm|yarn)\s+(?:install|ci|run\s+build|build|test)\b/,
 ]
 
@@ -99,18 +115,111 @@ function isBareInteractiveShell(argv: readonly string[]): boolean {
   return true
 }
 
+/** Extract the inner command string if argv is a shell `-c`/`-lc` wrapper, otherwise join argv. */
+function extractCommandBody(argv: readonly string[]): string {
+  let idx = 0
+  if (argv[0] === '/usr/bin/env' || argv[0] === 'env') idx = 1
+  const bin = argv[idx]
+  if (bin && INTERACTIVE_SHELL_RE.test(bin)) {
+    for (let i = idx + 1; i < argv.length - 1; i++) {
+      const arg = argv[i]!
+      if (arg === '-c' || arg === '-lc' || arg === '-cl' || /^-[a-zA-Z]*c[a-zA-Z]*$/.test(arg)) {
+        return argv.slice(i + 1).join(' ')
+      }
+    }
+  }
+  return argv.join(' ')
+}
+
+/**
+ * Strips non-executed heredoc data payloads written by `cat > file << 'DELIM' ... DELIM` or
+ * `tee file << 'DELIM' ... DELIM` so writing a Python/C++ source file to disk is never
+ * misclassified as executing heavy compute. Executes in strict linear O(N) time.
+ */
+function stripPassiveFileWriteHeredocs(cmd: string): string {
+  if (!cmd.includes('<<') || !cmd.includes('\n')) return cmd
+  const lines = cmd.split('\n')
+  const out: string[] = []
+  let activeDelim: string | null = null
+  let activeQuoted = false
+  for (const line of lines) {
+    if (activeDelim !== null) {
+      if (line.trim() === activeDelim) {
+        activeDelim = null
+        activeQuoted = false
+      } else if (!activeQuoted && (line.includes('$(') || line.includes('`'))) {
+        // Preserve unquoted heredoc lines containing shell command substitution so heavy
+        // commands cannot bypass classification inside `cat << EOF ... $(g++ ...) ... EOF`.
+        out.push(line)
+      }
+      continue
+    }
+    const m =
+      /^\s*(?:cat\s+>>?\s*\S+\s+<<-?\s*(['"]?)([A-Za-z0-9_]+)\1|cat\s+<<-?\s*(['"]?)([A-Za-z0-9_]+)\3\s+>>?\s*\S+|tee\s+(?:-a\s+)?\S+\s+<<-?\s*(['"]?)([A-Za-z0-9_]+)\5)\s*$/.exec(
+        line,
+      )
+    if (m) {
+      const q = m[1] || m[3] || m[5] || ''
+      const d = m[2] || m[4] || m[6] || ''
+      if (d) {
+        activeDelim = d
+        activeQuoted = q.length > 0
+      }
+      out.push(line)
+      continue
+    }
+    out.push(line)
+  }
+  return out.join('\n')
+}
+
+/**
+ * Returns true if the entire command consists strictly of trivial version/help/mkdir/ls/which probes
+ * (e.g. `mkdir -p work && g++ --version | head -n 1 && make --version | head -n 1`).
+ */
+function isTrivialProbeCommand(cmd: string): boolean {
+  if (!cmd || cmd.length > 512 || cmd.includes('\n') || cmd.includes('`') || cmd.includes('$(')) {
+    return false
+  }
+  const parts = cmd.split(/&&|\|\||;|\|/)
+  if (parts.length === 0 || parts.length > 12) return false
+  for (const part of parts) {
+    if (!part.trim()) continue
+    if (!TRIVIAL_PROBE_SUBCMD_RE.test(part)) return false
+  }
+  return true
+}
+
+/**
+ * Returns true for trivial inline Python import/version probes like
+ * `mkdir -p w && python3 -c "import sqlite3, sklearn; print('SEARCH_STACK_OK')"` with zero heavy numeric compute.
+ */
+function isTrivialPythonImportProbe(cmd: string): boolean {
+  if (!cmd || cmd.length > 480 || cmd.includes('\n') || cmd.includes('`') || cmd.includes('$(')) return false
+  if (HEAVY_NUMERIC_OPS_RE.test(cmd)) return false
+  const parts = cmd.split(/&&|\|\|/)
+  if (parts.length === 0 || parts.length > 6) return false
+  let sawPyProbe = false
+  for (const part of parts) {
+    const trimmed = part.trim()
+    if (!trimmed) continue
+    if (PYTHON_INLINE_IMPORT_PROBE_DQ_RE.test(trimmed) || PYTHON_INLINE_IMPORT_PROBE_SQ_RE.test(trimmed)) {
+      sawPyProbe = true
+      continue
+    }
+    if (TRIVIAL_PROBE_SUBCMD_RE.test(trimmed)) continue
+    return false
+  }
+  return sawPyProbe
+}
+
 export interface ClassifySandboxProfileOptions {
   mode?: 'read-only' | 'workspace-write' | string
   forceProfile?: string
 }
 
 /**
- * Classifies a confined command argv into `'light'` or `'heavy'`.
- *
- * Conservative toward correctness: if a command touches any heavy toolchain,
- * scientific Python package, SWE-bench mirror, bare interactive PTY shell (whose
- * future STDIN commands are unknown), or large fixture unpacking script, it is
- * routed to `'heavy'` so it never fails with missing binary/package errors.
+ * Classifies a confined command argv into `'light'` or `'heavy'` by genuine compute cost (`INV-S3`).
  */
 export function classifySandboxProfile(
   argv: readonly string[],
@@ -129,14 +238,24 @@ export function classifySandboxProfile(
     return 'heavy'
   }
 
-  // Fast-path: pure single-binary probes or read-only metadata checks without heavy invocations
-  const joined = argv.join(' ')
-  if (joined.length >= HEAVY_SCRIPT_BYTES_THRESHOLD) {
+  const body = extractCommandBody(argv)
+  // Hard safety ceiling for enormous payloads (e.g. >512 KiB) to guarantee bounded scan latency
+  if (body.length >= 512 * 1024) {
+    return 'heavy'
+  }
+
+  // Fast-path: trivial version/help/mkdir probes and non-compute Python import probes ALWAYS stay light!
+  if (isTrivialProbeCommand(body) || isTrivialPythonImportProbe(body)) {
+    return 'light'
+  }
+
+  const scanTarget = stripPassiveFileWriteHeredocs(body)
+  if (scanTarget.length >= HEAVY_SCRIPT_BYTES_THRESHOLD) {
     return 'heavy'
   }
 
   for (const re of HEAVY_COMMAND_PATTERNS) {
-    if (re.test(joined)) {
+    if (re.test(scanTarget)) {
       return 'heavy'
     }
   }

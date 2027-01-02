@@ -211,7 +211,7 @@ services:
       PG_POOL_MAX: ${PG_POOL_MAX:-12}
       UV_THREADPOOL_SIZE: ${UV_THREADPOOL_SIZE:-16}
       MALLOC_ARENA_MAX: "2"
-      NODE_OPTIONS: "--max-old-space-size=1280"
+      NODE_OPTIONS: "--max-old-space-size=1280 --expose-gc"
     volumes:
       - dsh_data:/var/lib/dsh-server
     healthcheck:
@@ -257,7 +257,7 @@ services:
       PG_POOL_MAX: ${PG_POOL_MAX:-12}
       UV_THREADPOOL_SIZE: ${UV_THREADPOOL_SIZE:-16}
       MALLOC_ARENA_MAX: "2"
-      NODE_OPTIONS: "--max-old-space-size=1280"
+      NODE_OPTIONS: "--max-old-space-size=1280 --expose-gc"
     volumes:
       - dsh_data:/var/lib/dsh-server
     healthcheck:

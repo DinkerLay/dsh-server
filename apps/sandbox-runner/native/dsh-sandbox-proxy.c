@@ -69,6 +69,16 @@ static int get_handshake_timeout_ms(void) {
   return 2500;
 }
 
+static int get_retry_budget_ms(void) {
+  const char *env = getenv("DSH_SANDBOX_RETRY_BUDGET_MS");
+  if (env && *env) {
+    char *endp = NULL;
+    long v = strtol(env, &endp, 10);
+    if (endp != env && v >= 0 && v <= 120000) return (int)v;
+  }
+  return 25000;
+}
+
 static void handle_signal(int sig) {
   unsigned char b = (sig == SIGINT) ? 2 : 15;
   int saved = errno;
@@ -93,6 +103,40 @@ static int check_sigpipe(int *out_sig) {
     return 1;
   }
   return 0;
+}
+
+/* Signal-interruptible sleep used during bounded 429/503 backoff retry (INV-S3). Returns 0 on normal wakeup, -2 on signal. */
+static int sleep_interruptible_ms(int ms, int *out_sig) {
+  if (ms <= 0) return check_sigpipe(out_sig) ? -2 : 0;
+  int64_t deadline = monotonic_ms() + ms;
+  for (;;) {
+    if (check_sigpipe(out_sig)) return -2;
+    int64_t rem = deadline - monotonic_ms();
+    if (rem <= 0) return 0;
+    if (g_sigpipe[0] >= 0) {
+      struct pollfd sp;
+      sp.fd = g_sigpipe[0];
+      sp.events = POLLIN;
+      sp.revents = 0;
+      int pr = poll(&sp, 1, (int)(rem > 5000 ? 5000 : rem));
+      if (pr < 0) {
+        if (errno == EINTR) continue;
+        return 0;
+      }
+      if (pr > 0 && (sp.revents & POLLIN)) {
+        unsigned char b = 15;
+        ssize_t rn = read(g_sigpipe[0], &b, 1);
+        if (rn > 0 && out_sig) *out_sig = (int)b;
+        else if (out_sig) *out_sig = 15;
+        return -2;
+      }
+    } else {
+      struct timespec req;
+      req.tv_sec = rem / 1000;
+      req.tv_nsec = (rem % 1000) * 1000000L;
+      nanosleep(&req, NULL);
+    }
+  }
 }
 
 static int wait_fd_event(int fd, short events, int64_t deadline_ms, int *out_sig) {
@@ -382,6 +426,38 @@ static int has_retryable_header(const unsigned char *buf, size_t header_end) {
   return 0;
 }
 
+static int parse_retry_after_ms(const unsigned char *buf, size_t header_end) {
+  int from_ms = 0;
+  int from_sec = 0;
+  size_t pos = 0;
+  while (pos < header_end && buf[pos] != '\n') pos++;
+  if (pos < header_end) pos++;
+  while (pos < header_end) {
+    size_t line_start = pos;
+    while (pos < header_end && buf[pos] != '\n') pos++;
+    size_t line_end = pos;
+    if (pos < header_end) pos++;
+    if (line_end > line_start && buf[line_end - 1] == '\r') line_end--;
+    size_t line_len = line_end - line_start;
+    if (line_len == 0) break;
+    if (line_len >= 21 && strncasecmp((const char *)(buf + line_start), "x-dsh-retry-after-ms:", 21) == 0) {
+      size_t v = line_start + 21;
+      while (v < line_end && (buf[v] == ' ' || buf[v] == '\t')) v++;
+      long parsed = strtol((const char *)(buf + v), NULL, 10);
+      if (parsed >= 50) from_ms = (parsed > 5000) ? 5000 : (int)parsed;
+    } else if (line_len >= 12 && strncasecmp((const char *)(buf + line_start), "retry-after:", 12) == 0) {
+      size_t v = line_start + 12;
+      while (v < line_end && (buf[v] == ' ' || buf[v] == '\t')) v++;
+      long parsed = strtol((const char *)(buf + v), NULL, 10);
+      if (parsed > 0) {
+        long ms = parsed * 1000L;
+        from_sec = (ms > 5000) ? 5000 : (int)ms;
+      }
+    }
+  }
+  return from_ms > 0 ? from_ms : from_sec;
+}
+
 /*
  * Attempts TCP connect + HTTP/1.1 Upgrade handshake against one sandbox endpoint
  * within `timeout_ms` while remaining cancellable by SIGINT/SIGTERM via g_sigpipe.
@@ -404,8 +480,12 @@ static int try_upgrade_endpoint(
     size_t *out_rx_cap,
     size_t *out_rx_len,
     int *out_sig,
+    int *out_status_code,
+    int *out_retry_after_ms,
     char *last_err,
     size_t last_err_cap) {
+  if (out_status_code) *out_status_code = 0;
+  if (out_retry_after_ms) *out_retry_after_ms = 0;
   int64_t deadline_ms = monotonic_ms() + timeout_ms;
   int sock = connect_tcp_timeout(ep->host, ep->port, deadline_ms, out_sig);
   if (sock < 0) {
@@ -550,6 +630,8 @@ static int try_upgrade_endpoint(
   if (line_len >= 12 && memcmp(rx_buf, "HTTP/1.", 7) == 0) {
     status_code = atoi((const char *)rx_buf + 9);
   }
+  if (out_status_code) *out_status_code = status_code;
+  if (out_retry_after_ms) *out_retry_after_ms = parse_retry_after_ms(rx_buf, header_end);
   int retryable = (status_code == 503 || status_code == 429 || status_code == 409) ? 1 : 0;
   if (!retryable && has_retryable_header(rx_buf, header_end)) {
     retryable = 1;
@@ -668,44 +750,83 @@ int main(int argc, char **argv) {
   size_t rx_len = 0;
   int sig_received = 0;
   int hs_timeout_ms = get_handshake_timeout_ms();
+  int retry_budget_ms = get_retry_budget_ms();
+  int64_t retry_deadline_ms = monotonic_ms() + retry_budget_ms;
+  uint32_t jitter_state = (uint32_t)getpid() ^ (uint32_t)monotonic_ms() ^ 0x9e3779b9u;
   char last_err[512];
   last_err[0] = '\0';
 
-  /* Pass 1 (Fast Work-Stealing Probe): when multiple candidates exist, grab any immediately free slot first. */
-  if (num_endpoints > 1) {
-    for (int i = 0; i < num_endpoints; i++) {
-      int r = try_upgrade_endpoint(
-          &endpoints[i], spec_b64, cwd_b64, auth_ts, auth_sig, 1, hs_timeout_ms,
-          &sock, &rx_buf, &rx_cap, &rx_len, &sig_received, last_err, sizeof(last_err));
-      if (r == 0) break;
-      if (r == -2) {
-        free(cwd_b64);
-        return 128 + (sig_received > 0 ? sig_received : 15);
-      }
-      if (r < 0) {
-        fprintf(stderr, "dsh-sandbox-proxy: %s\n", last_err);
-        free(cwd_b64);
-        return 126;
+  for (int round = 0; round < 20 && sock < 0; round++) {
+    int saw_transient = 0;
+    int min_retry_after_ms = 0;
+
+    /* Pass 1 (Fast Work-Stealing Probe): when multiple candidates exist, grab any immediately free slot first. */
+    if (num_endpoints > 1) {
+      for (int i = 0; i < num_endpoints; i++) {
+        int st_code = 0;
+        int ra_ms = 0;
+        int r = try_upgrade_endpoint(
+            &endpoints[i], spec_b64, cwd_b64, auth_ts, auth_sig, 1, hs_timeout_ms,
+            &sock, &rx_buf, &rx_cap, &rx_len, &sig_received, &st_code, &ra_ms, last_err, sizeof(last_err));
+        if (r == 0) break;
+        if (r == -2) {
+          free(cwd_b64);
+          return 128 + (sig_received > 0 ? sig_received : 15);
+        }
+        if (r < 0) {
+          fprintf(stderr, "dsh-sandbox-proxy: %s\n", last_err);
+          free(cwd_b64);
+          return 126;
+        }
       }
     }
-  }
 
-  /* Pass 2 (Global Fair Queue Admission): if all candidates were busy, queue fairly on the least-loaded non-full node. */
-  if (sock < 0) {
-    for (int i = 0; i < num_endpoints; i++) {
-      int r = try_upgrade_endpoint(
-          &endpoints[i], spec_b64, cwd_b64, auth_ts, auth_sig, 0, hs_timeout_ms,
-          &sock, &rx_buf, &rx_cap, &rx_len, &sig_received, last_err, sizeof(last_err));
-      if (r == 0) break;
-      if (r == -2) {
-        free(cwd_b64);
-        return 128 + (sig_received > 0 ? sig_received : 15);
+    /* Pass 2 (Global Fair Queue Admission): if all candidates were busy, queue fairly on the least-loaded non-full node. */
+    if (sock < 0) {
+      for (int i = 0; i < num_endpoints; i++) {
+        int st_code = 0;
+        int ra_ms = 0;
+        int r = try_upgrade_endpoint(
+            &endpoints[i], spec_b64, cwd_b64, auth_ts, auth_sig, 0, hs_timeout_ms,
+            &sock, &rx_buf, &rx_cap, &rx_len, &sig_received, &st_code, &ra_ms, last_err, sizeof(last_err));
+        if (r == 0) break;
+        if (r == -2) {
+          free(cwd_b64);
+          return 128 + (sig_received > 0 ? sig_received : 15);
+        }
+        if (r < 0) {
+          fprintf(stderr, "dsh-sandbox-proxy: %s\n", last_err);
+          free(cwd_b64);
+          return 126;
+        }
+        if (st_code != 409) {
+          saw_transient = 1;
+          if (ra_ms > 0 && (min_retry_after_ms == 0 || ra_ms < min_retry_after_ms)) {
+            min_retry_after_ms = ra_ms;
+          }
+        }
       }
-      if (r < 0) {
-        fprintf(stderr, "dsh-sandbox-proxy: %s\n", last_err);
-        free(cwd_b64);
-        return 126;
-      }
+    }
+
+    if (sock >= 0) break;
+    int64_t rem_ms = retry_deadline_ms - monotonic_ms();
+    if (!saw_transient || retry_budget_ms <= 0 || rem_ms <= 50) {
+      break;
+    }
+
+    int shift = round < 3 ? round : 3;
+    int exp_ms = 300 << shift;
+    if (exp_ms > 3500) exp_ms = 3500;
+    int base_ms = (min_retry_after_ms > exp_ms) ? min_retry_after_ms : exp_ms;
+    jitter_state = jitter_state * 1664525u + 1013904223u;
+    int jitter_cap = (base_ms * 3) / 10;
+    if (jitter_cap < 50) jitter_cap = 50;
+    int jitter_ms = (int)(jitter_state % (uint32_t)jitter_cap);
+    int delay_ms = base_ms + jitter_ms;
+    if ((int64_t)delay_ms > rem_ms) delay_ms = (int)rem_ms;
+    if (sleep_interruptible_ms(delay_ms, &sig_received) == -2) {
+      free(cwd_b64);
+      return 128 + (sig_received > 0 ? sig_received : 15);
     }
   }
   free(cwd_b64);

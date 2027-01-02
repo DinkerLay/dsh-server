@@ -16,6 +16,7 @@ export interface LiveNodeHeartbeat {
   cpuPct: number
   containerCpuPct?: number
   containerCpuCores?: number
+  containerCpuLimitCores?: number
   load1m: number
   memTotalMb: number
   memUsedMb: number
@@ -87,6 +88,8 @@ export interface SandboxPoolTierSummary {
   totalCompleted: number
   totalExitedNonZero: number
   totalInfraFailed: number
+  /** Genuine execution/container/bwrap/OOM failures strictly excluding queue timeouts & 429 rejections (INV-S4). */
+  totalExecInfraFailed: number
 }
 
 export interface SandboxPoolsSummary {
@@ -102,6 +105,7 @@ export interface SandboxPoolsSummary {
   totalCompleted: number
   totalExitedNonZero: number
   totalInfraFailed: number
+  totalExecInfraFailed: number
 }
 
 export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): SandboxPoolsSummary {
@@ -120,6 +124,7 @@ export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): Sand
     totalCompleted: 0,
     totalExitedNonZero: 0,
     totalInfraFailed: 0,
+    totalExecInfraFailed: 0,
   })
   const light = emptyTier('light')
   const heavy = emptyTier('heavy')
@@ -141,6 +146,7 @@ export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): Sand
           totalCompleted?: unknown
           totalExitedNonZero?: unknown
           totalInfraFailed?: unknown
+          totalExecInfraFailed?: unknown
         }
       | undefined
     const rawCap =
@@ -149,14 +155,14 @@ export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): Sand
         : typeof meta?.maxConcurrentGlobal === 'number'
           ? meta.maxConcurrentGlobal
           : NaN
-    const cap = Number.isFinite(rawCap) && rawCap >= 1 ? rawCap : prof === 'light' ? 24 : 10
+    const cap = Number.isFinite(rawCap) && rawCap >= 1 ? rawCap : prof === 'light' ? 16 : 6
     const rawMaxQ =
       typeof meta?.limits?.maxQueuedGlobal === 'number'
         ? meta.limits.maxQueuedGlobal
         : typeof meta?.maxQueuedGlobal === 'number'
           ? meta.maxQueuedGlobal
           : NaN
-    const maxQ = Number.isFinite(rawMaxQ) && rawMaxQ >= 0 ? rawMaxQ : 64
+    const maxQ = Number.isFinite(rawMaxQ) && rawMaxQ >= 0 ? rawMaxQ : prof === 'light' ? 64 : 48
     const w95 = typeof meta?.queueWaitP95Ms === 'number' && Number.isFinite(meta.queueWaitP95Ms) ? meta.queueWaitP95Ms : 0
     const admitted =
       typeof meta?.totalAdmitted === 'number' && Number.isFinite(meta.totalAdmitted) ? meta.totalAdmitted : 0
@@ -173,6 +179,10 @@ export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): Sand
         : 0
     const infraFailed =
       typeof meta?.totalInfraFailed === 'number' && Number.isFinite(meta.totalInfraFailed) ? meta.totalInfraFailed : 0
+    const execInfraFailed =
+      typeof meta?.totalExecInfraFailed === 'number' && Number.isFinite(meta.totalExecInfraFailed)
+        ? meta.totalExecInfraFailed
+        : Math.max(0, infraFailed - timedOut)
 
     bucket.onlineNodes += 1
     bucket.running += Math.max(0, Number(n.activeSandboxes) || 0)
@@ -187,6 +197,7 @@ export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): Sand
     bucket.totalCompleted += completed
     bucket.totalExitedNonZero += exitedNonZero
     bucket.totalInfraFailed += infraFailed
+    bucket.totalExecInfraFailed += execInfraFailed
   }
 
   return {
@@ -202,6 +213,7 @@ export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): Sand
     totalCompleted: light.totalCompleted + heavy.totalCompleted,
     totalExitedNonZero: light.totalExitedNonZero + heavy.totalExitedNonZero,
     totalInfraFailed: light.totalInfraFailed + heavy.totalInfraFailed,
+    totalExecInfraFailed: light.totalExecInfraFailed + heavy.totalExecInfraFailed,
   }
 }
 
@@ -928,10 +940,13 @@ export class RedisClusterBus {
       ordered = orderGroup(eligible.filter((n) => readNodeSandboxProfile(n) === 'heavy'))
     } else if (requested === 'light') {
       const lightNodes = orderGroup(eligible.filter((n) => readNodeSandboxProfile(n) === 'light'))
-      const heavyFallback =
-        opts?.allowLightFallbackToHeavy === false
-          ? []
-          : orderGroup(eligible.filter((n) => readNodeSandboxProfile(n) === 'heavy'))
+      // INV-S3: When dedicated online `light` nodes exist, keep light traffic strictly isolated on
+      // `light` cores so light bursts never steal scarce Heavy slots; only fall back to Heavy if
+      // zero `light` nodes are online (single-pool backward compatibility) or caller explicitly opts in.
+      const shouldAppendHeavy = lightNodes.length === 0 || opts?.allowLightFallbackToHeavy === true
+      const heavyFallback = shouldAppendHeavy
+        ? orderGroup(eligible.filter((n) => readNodeSandboxProfile(n) === 'heavy'))
+        : []
       ordered = [...lightNodes, ...heavyFallback]
     } else {
       ordered = orderGroup(eligible)

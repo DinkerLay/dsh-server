@@ -41,7 +41,7 @@ describe('Adaptive Per-Turn Timeout & Baseline Slowdown Analytics', () => {
     expect(resolveTurnTimeoutMs(900, fixedPolicy)).toBe(480_000)
   })
 
-  it('classifies failures accurately into turn_timeout, stall_timeout, http_503, and server_error', () => {
+  it('classifies failures accurately into turn_timeout, stall_timeout, sandbox_infra_error, http_503, and server_error', () => {
     expect(classifyFailureKind(true)).toBe('passed')
     expect(classifyFailureKind(false, 'Turn 1/1 timeout after 480000ms (frames=28000, tools=120, turnEnd=none)')).toBe(
       'turn_timeout',
@@ -49,6 +49,12 @@ describe('Adaptive Per-Turn Timeout & Baseline Slowdown Analytics', () => {
     expect(classifyFailureKind(false, 'Turn 1/2 stalled (no frames for 210000ms, frames=4624, tools=18)')).toBe(
       'stall_timeout',
     )
+    expect(
+      classifyFailureKind(
+        false,
+        'sandbox_infra_error: [MOCK_LLM_TOOL_INFRA_FAILURE] Trace "x" aborted due to Sandbox execution queue full',
+      ),
+    ).toBe('sandbox_infra_error')
     expect(classifyFailureKind(false, 'session/prompt rejected: HTTP_503 overloaded')).toBe('http_503')
     expect(classifyFailureKind(false, 'Turn 1/1: turn/end error: MISSING_CREDENTIAL')).toBe('server_error')
     expect(classifyFailureKind(false, 'unexpected parse mismatch')).toBe('other')
@@ -108,6 +114,7 @@ describe('Adaptive Per-Turn Timeout & Baseline Slowdown Analytics', () => {
     expect(fixedStats.failureBreakdown).toEqual({
       turn_timeout: 1,
       stall_timeout: 1,
+      sandbox_infra_error: 0,
       http_503: 0,
       server_error: 0,
       other: 0,

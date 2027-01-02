@@ -373,6 +373,10 @@ export function buildUserHostPatches(opts: {
     disablePlugin('ui-agent-preset'),
     disablePlugin('ui-settings-session-log'),
     disablePlugin('ui-settings-shell'),
+    // INV-S5: Disable per-UserHost 100ms fs.watchFile ancestor polling over shared NFS paths
+    // (eliminates StatWatcher MaxListenersExceededWarning and thousands of redundant stat() calls/s;
+    // skills are still discovered on demand).
+    patchPluginConfig('skill-filesystem', { watch: false }),
     disablePlugin('ui-settings-agent-loop'),
     disablePlugin('ui-settings-subagent'),
     disablePlugin('ui-settings-web-search'),
@@ -1288,6 +1292,16 @@ export class UserHostManager {
       console.log(
         `[user-host-manager] ${this.opts.nodeId} memory-pressure reap evicted=${evicted} idle host(s) (mem=${Math.round(mem.usedMb)}MB / limit=${Math.round(mem.limitMb ?? 0)}MB [${mem.pct.toFixed(1)}%], remaining=${this.hosts.size})`,
       )
+    }
+    if (evicted > 0 && (this.hosts.size === 0 || underMemoryPressure)) {
+      const maybeGc = (globalThis as { gc?: () => void }).gc
+      if (typeof maybeGc === 'function') {
+        try {
+          maybeGc()
+        } catch {
+          // ignore GC errors
+        }
+      }
     }
     return evicted
   }

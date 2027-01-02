@@ -462,9 +462,18 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
         },
       })
 
-      // Light prefers light FIRST, then appends heavy peers ordered by load for overflow spillover
-      const lightCandidates = bus.rankSandboxNodes([heavyNode1, lightNode, heavyNode2], { profile: 'light' })
+      // INV-S3: By default, Light stays strictly inside online Light pool (zero spillover into Heavy)
+      const lightIsolated = bus.rankSandboxNodes([heavyNode1, lightNode, heavyNode2], { profile: 'light' })
+      expect(lightIsolated.map((n) => n.nodeId)).toEqual(['sandbox-light-1'])
+      // Explicit allowLightFallbackToHeavy: true appends heavy peers ordered by load for opt-in spillover
+      const lightCandidates = bus.rankSandboxNodes([heavyNode1, lightNode, heavyNode2], {
+        profile: 'light',
+        allowLightFallbackToHeavy: true,
+      })
       expect(lightCandidates.map((n) => n.nodeId)).toEqual(['sandbox-light-1', 'sandbox-heavy-2', 'sandbox-heavy-1'])
+      // When ZERO light nodes exist, light automatically falls back to heavy peers
+      const lightNoLightNodes = bus.rankSandboxNodes([heavyNode1, heavyNode2], { profile: 'light' })
+      expect(lightNoLightNodes.map((n) => n.nodeId)).toEqual(['sandbox-heavy-2', 'sandbox-heavy-1'])
 
       // Heavy strictly filters to heavy nodes ONLY (NEVER includes sandbox-light-1)
       const heavyCandidates = bus.rankSandboxNodes([lightNode, heavyNode1, heavyNode2], { profile: 'heavy' })
@@ -713,6 +722,7 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
     const rejected429 = await runNativeProxy({
       endpoints: [`127.0.0.1:${fullPort}`],
       cwd: wsB,
+      env: { DSH_SANDBOX_RETRY_BUDGET_MS: '0' },
       spec: {
         userId: 'userB',
         workspaceRoot: wsB,
@@ -811,7 +821,7 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
           sandboxProfile: 'light',
           activeSandboxes: 3,
           sandboxQueued: 0,
-          metadata: { sandboxProfile: 'light', limits: { maxConcurrentGlobal: 24, maxConcurrentPerUser: 10 } },
+          metadata: { sandboxProfile: 'light', limits: { maxConcurrentGlobal: 16, maxConcurrentPerUser: 6 } },
         }),
         makeHb({
           nodeId: 'sandbox-heavy-1',
@@ -819,7 +829,7 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
           sandboxProfile: 'heavy',
           activeSandboxes: 6,
           sandboxQueued: 3,
-          metadata: { sandboxProfile: 'heavy', limits: { maxConcurrentGlobal: 6, maxConcurrentPerUser: 3 } },
+          metadata: { sandboxProfile: 'heavy', limits: { maxConcurrentGlobal: 6, maxConcurrentPerUser: 2 } },
         }),
       ],
     })
@@ -827,7 +837,7 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
     expect(heavyBusyDec.sandboxTargetGlobal).toBe(8)
     expect(heavyBusyDec.lightSandboxTargetGlobal ?? null).toBeNull()
 
-    // 5B. Balanced idle cluster -> NEVER clamps sandbox-light-1 (24) down to heavy's base (6)!
+    // 5B. Balanced idle cluster -> NEVER clamps sandbox-light-1 (16) down to heavy's base (6)!
     const idleDec = evaluateResourcePolicy({
       now: 2_000_000,
       config: cfg,
@@ -841,7 +851,7 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
           sandboxProfile: 'light',
           activeSandboxes: 0,
           sandboxQueued: 0,
-          metadata: { sandboxProfile: 'light', limits: { maxConcurrentGlobal: 24, maxConcurrentPerUser: 10 } },
+          metadata: { sandboxProfile: 'light', limits: { maxConcurrentGlobal: 16, maxConcurrentPerUser: 6 } },
         }),
         makeHb({
           nodeId: 'sandbox-heavy-1',
@@ -849,7 +859,7 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
           sandboxProfile: 'heavy',
           activeSandboxes: 0,
           sandboxQueued: 0,
-          metadata: { sandboxProfile: 'heavy', limits: { maxConcurrentGlobal: 6, maxConcurrentPerUser: 3 } },
+          metadata: { sandboxProfile: 'heavy', limits: { maxConcurrentGlobal: 6, maxConcurrentPerUser: 2 } },
         }),
       ],
     })
@@ -857,7 +867,7 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
     expect(idleDec.sandboxTargetGlobal).toBeNull()
     expect(idleDec.lightSandboxTargetGlobal ?? null).toBeNull()
 
-    // 5C. Light under pressure while Heavy is idle -> scales ONLY light up (24 -> 28)
+    // 5C. Light under pressure while Heavy is idle -> scales ONLY light up (16 -> 20)
     const lightBusyDec = evaluateResourcePolicy({
       now: 3_000_000,
       config: cfg,
@@ -869,9 +879,9 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
           nodeId: 'sandbox-light-1',
           nodeRole: 'sandbox',
           sandboxProfile: 'light',
-          activeSandboxes: 24,
+          activeSandboxes: 16,
           sandboxQueued: 6,
-          metadata: { sandboxProfile: 'light', limits: { maxConcurrentGlobal: 24, maxConcurrentPerUser: 10 } },
+          metadata: { sandboxProfile: 'light', limits: { maxConcurrentGlobal: 16, maxConcurrentPerUser: 6 } },
         }),
         makeHb({
           nodeId: 'sandbox-heavy-1',
@@ -879,12 +889,12 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
           sandboxProfile: 'heavy',
           activeSandboxes: 1,
           sandboxQueued: 0,
-          metadata: { sandboxProfile: 'heavy', limits: { maxConcurrentGlobal: 6, maxConcurrentPerUser: 3 } },
+          metadata: { sandboxProfile: 'heavy', limits: { maxConcurrentGlobal: 6, maxConcurrentPerUser: 2 } },
         }),
       ],
     })
     expect(lightBusyDec.regime).toBe('sandbox_pressure')
-    expect(lightBusyDec.lightSandboxTargetGlobal).toBe(28)
+    expect(lightBusyDec.lightSandboxTargetGlobal).toBe(20)
     expect(lightBusyDec.sandboxTargetGlobal).toBeNull()
   })
 
@@ -1188,25 +1198,26 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
   it('8. Round-1 C5 Regressions (P1-1, P2-1, P2-2): classifier completeness, omitted-profile 409 defense, per-user cap RR & empty userId, and NaN/0 pool summary', async () => {
     const wsA = path.join(usersRoot, 'userA', 'workspace')
 
-    // P1-1: Heavy-only Python packages, path/env-prefixed binaries, and opaque .py/.sh scripts route HEAVY
+    // P1-1 & INV-S3: Genuine compute-heavy compilers, test suites, pip installs, and opaque .py/.sh scripts route HEAVY;
+    // trivial inline version/import probes route LIGHT because Light & Heavy share the identical unified image!
     const heavyCmds: string[][] = [
-      ['bash', '-lc', 'python3 -c "from bs4 import BeautifulSoup; print(BeautifulSoup)"'],
-      ['bash', '-lc', 'python3 -c "import requests; print(requests.__version__)"'],
-      ['bash', '-lc', 'python3 -c "import pytz; print(pytz.UTC)"'],
       ['bash', '-lc', '/usr/bin/g++ -O2 main.cpp -o main'],
       ['bash', '-lc', '/usr/bin/pytest -q'],
       ['bash', '-lc', './node_modules/.bin/tsc --noEmit'],
       ['bash', '-lc', 'CC=gcc ./configure'],
       ['bash', '-lc', 'cc -O2 main.c -o main'],
-      ['bash', '-lc', 'python3 -m pip list'],
+      ['bash', '-lc', 'python3 -m pip install -q requests'],
       ['bash', '-lc', 'python3 solution.py'],
       ['bash', '-lc', 'bash solve_task.sh'],
     ]
     for (const argv of heavyCmds) {
       expect(classifySandboxProfile(argv), `Expected heavy for ${argv.join(' ')}`).toBe('heavy')
     }
-    // Inline stdlib python3 -c / python3 - <<'EOF' remains light
+    // Inline stdlib python3 -c / python3 - <<'EOF' and import probes remain light
     expect(classifySandboxProfile(['bash', '-lc', "python3 - report.md <<'EOF'\nimport json\nEOF"])).toBe('light')
+    expect(
+      classifySandboxProfile(['bash', '-lc', 'python3 -c "import bs4, requests, pytz; print(requests.__version__)"']),
+    ).toBe('light')
 
     // P1-R2-1 C5: O(N) ReDoS immunity on slash-heavy commands (<20ms instead of 326ms quadratic stall)
     const tRedos = Date.now()
@@ -1214,7 +1225,7 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
     expect(classifySandboxProfile(['bash', '-lc', 'a/'.repeat(2_950)])).toBe('light')
     expect(Date.now() - tRedos).toBeLessThan(20)
 
-    // P1-1: Light runner rejects heavy argv with 409 even when `spec.profile` is OMITTED!
+    // P1-1: Light runner rejects genuine heavy argv with 409 even when `spec.profile` is OMITTED!
     const omittedProfile409 = await runNativeProxy({
       endpoints: [`127.0.0.1:${lightPort}`],
       cwd: wsA,
@@ -1223,7 +1234,7 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
         workspaceRoot: wsA,
         cwd: wsA,
         mode: 'read-only',
-        argv: ['bash', '-lc', 'echo BYPASS && g++ --version'],
+        argv: ['bash', '-lc', 'echo BYPASS && g++ -O2 main.cpp -o main'],
         allowNetwork: false,
       },
     })
@@ -1285,7 +1296,7 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
       }),
     ])
     expect(Number.isFinite(poolsEdge.light.capacity)).toBe(true)
-    expect(poolsEdge.light.capacity).toBe(24)
+    expect(poolsEdge.light.capacity).toBe(16)
     expect(poolsEdge.light.maxQueued).toBe(0)
   })
 
@@ -1410,7 +1421,7 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
     expect(clamped.lightSandboxMaxSlots).toBe(24)
     expect(clamped.lightSandboxPerUserMax).toBe(12)
 
-    // P1-2(2): Shared-host worker_pressure reclaims excess light slots (28 -> 24) instead of expanding upward!
+    // P1-2(2): Shared-host worker_pressure reclaims excess light slots (20 -> 16) instead of expanding upward!
     const sharedWp = evaluateResourcePolicy({
       now: 1_000_000,
       config: { ...baseCfg, separateSandboxHost: false },
@@ -1422,11 +1433,11 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
           nodeId: 'sandbox-light-1',
           nodeRole: 'sandbox',
           sandboxProfile: 'light',
-          activeSandboxes: 28,
+          activeSandboxes: 20,
           sandboxQueued: 5,
           cpuPct: 50,
           memPct: 40,
-          metadata: { sandboxProfile: 'light', limits: { maxConcurrentGlobal: 28, maxConcurrentPerUser: 10 } },
+          metadata: { sandboxProfile: 'light', limits: { maxConcurrentGlobal: 20, maxConcurrentPerUser: 8 } },
         }),
         makeHb({
           nodeId: 'sandbox-heavy-1',
@@ -1436,13 +1447,13 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
           sandboxQueued: 0,
           cpuPct: 50,
           memPct: 40,
-          metadata: { sandboxProfile: 'heavy', limits: { maxConcurrentGlobal: 10, maxConcurrentPerUser: 4 } },
+          metadata: { sandboxProfile: 'heavy', limits: { maxConcurrentGlobal: 8, maxConcurrentPerUser: 2 } },
         }),
       ],
     })
     expect(sharedWp.regime).toBe('worker_pressure')
     expect(sharedWp.sandboxTargetGlobal).toBe(6)
-    expect(sharedWp.lightSandboxTargetGlobal).toBe(24)
+    expect(sharedWp.lightSandboxTargetGlobal).toBe(16)
 
     // P1-2(3): High light queueWaitP95Ms (800ms) MUST NOT contaminate idle heavy tier
     const isolatedWait = evaluateResourcePolicy({
@@ -1458,7 +1469,7 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
           sandboxProfile: 'light',
           activeSandboxes: 10,
           sandboxQueued: 0,
-          metadata: { sandboxProfile: 'light', queueWaitP95Ms: 800, limits: { maxConcurrentGlobal: 24 } },
+          metadata: { sandboxProfile: 'light', queueWaitP95Ms: 800, limits: { maxConcurrentGlobal: 16 } },
         }),
         makeHb({
           nodeId: 'sandbox-heavy-1',
@@ -1471,7 +1482,7 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
       ],
     })
     expect(isolatedWait.sandboxTargetGlobal).toBeNull()
-    expect(isolatedWait.lightSandboxTargetGlobal).toBe(28)
+    expect(isolatedWait.lightSandboxTargetGlobal).toBe(20)
 
     // P1-2(4): Saturated light at lightMax still reports sandbox_pressure, light-only split-VM contention reports sandbox_pressure, and perUser <= global
     const satLight = evaluateResourcePolicy({
@@ -1485,9 +1496,9 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
           nodeId: 'sandbox-light-1',
           nodeRole: 'sandbox',
           sandboxProfile: 'light',
-          activeSandboxes: 32,
+          activeSandboxes: 24,
           sandboxQueued: 20,
-          metadata: { sandboxProfile: 'light', limits: { maxConcurrentGlobal: 32 } },
+          metadata: { sandboxProfile: 'light', limits: { maxConcurrentGlobal: 24 } },
         }),
       ],
     })
@@ -1539,7 +1550,7 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
         recentActions: [],
       },
     )
-    expect(prom).toContain('dsh_sandbox_limit_global{node="sandbox-light-1",profile="light"} 24')
+    expect(prom).toContain('dsh_sandbox_limit_global{node="sandbox-light-1",profile="light"} 16')
     expect(prom).toContain('dsh_sandbox_limit_global{node="sandbox-heavy-1",profile="heavy"} 6')
   })
 })

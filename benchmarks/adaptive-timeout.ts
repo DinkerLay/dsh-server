@@ -52,11 +52,21 @@ export function resolveTurnTimeoutMs(
   return Math.max(minMs, Math.min(maxMs, raw))
 }
 
-export type FailureKind = 'passed' | 'turn_timeout' | 'stall_timeout' | 'http_503' | 'server_error' | 'other'
+export type FailureKind =
+  | 'passed'
+  | 'turn_timeout'
+  | 'stall_timeout'
+  | 'sandbox_infra_error'
+  | 'http_503'
+  | 'server_error'
+  | 'other'
 
 export function classifyFailureKind(passed: boolean, error?: string): FailureKind {
   if (passed) return 'passed'
   const msg = (error ?? '').toLowerCase()
+  if (msg.includes('mock_llm_tool_infra_failure') || msg.includes('sandbox_infra_error')) {
+    return 'sandbox_infra_error'
+  }
   if (msg.includes('stalled (no frames for') || msg.includes('stalled')) return 'stall_timeout'
   if (msg.includes('timeout after')) return 'turn_timeout'
   if (msg.includes('http_503') || msg.includes(' 503')) return 'http_503'
@@ -144,6 +154,7 @@ export function computeBaselineSummary(
   const failureBreakdown: Record<Exclude<FailureKind, 'passed'>, number> = {
     turn_timeout: 0,
     stall_timeout: 0,
+    sandbox_infra_error: 0,
     http_503: 0,
     server_error: 0,
     other: 0,
