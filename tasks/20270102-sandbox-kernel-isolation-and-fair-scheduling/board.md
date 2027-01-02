@@ -34,12 +34,24 @@
   - `DinkerLay/mock-llm/src/session-store.ts`：新增 `toolErrorPolicy: 'aware' | 'blind'`（默认 `aware`）：检测到沙盒基础设施失败（`429` / `queue timeout` / `all sandbox candidates unavailable` / `exit 126` / `bwrap:`）时最多重试当前步 1 次，仍失败则立即以 `[MOCK_LLM_TOOL_INFRA_FAILURE]` 诚实收束，不再盲播；
   - `benchmarks/cluster-e2e-load.ts`：将 `[MOCK_LLM_TOOL_INFRA_FAILURE]` 明确计为失败（`sandbox_infra_error`），确保压测通过率 100% 真实无水分。
 
-## 3. 执行进度
+## 3. 执行进度（Status: **CLOSED — ALL INVARIANTS VERIFIED LIVE**）
 - [x] 建立 L2/L3 task board 与全链路源码审计
-- [ ] 实现 `INV-S2`（per-exec cgroup v2 子树隔离、Light 2s MLFQ 降权、`cgroup.kill` 原子清理、容器根 CPU/RAM 遥测修正）
-- [ ] 实现 `INV-S1`（VM-2 `docker-compose.sandbox-vm.yml` 收敛为 `1 light (0-1)` + `1 heavy (2-6, 6槽, perUser=1, Q=48)` + `mock-llm (7)`）
-- [ ] 实现 `INV-S3`（真成本轻重分类、禁止 Light 溢出 Heavy、C/JS 代理 `429 Retry-After` 有界抖动退避重入）
-- [ ] 实现 `INV-S4` & `INV-S5`（控制面按容器自身 CPU% 独立调度 Tier、`/ops` 五口径拆解、Worker `StatWatcher` 根治与 30min 空闲 TTL）
-- [ ] 实现 `INV-S6`（`DinkerLay/mock-llm` 工具失败/429 感知策略 + `cluster-e2e-load.ts` 真实失败判定）
-- [ ] 新增真实 cgroup v2 / 分类 / 代理退避 / 协调器 / `mock-llm` 单测，全量编译测试通过 + 独立 L2/L3 对抗评审（0 P0 / 0 P1）
-- [ ] 部署到 GCP 双 8C16G 集群实测对比（90s 冒烟 + 满载压测对比）+ 恢复干净生产态 + 落盘前后对比证据并关闭 task
+- [x] 实现 `INV-S2`（per-exec cgroup v2 子树隔离、Linux 7.0 `mountinfo` RO 重挂检测、Light MLFQ 降权、`cgroup.kill` 原子清理、容器根 CPU/RAM 遥测修正）
+- [x] 实现 `INV-S1`（VM-2 `docker-compose.sandbox-vm.yml` 收敛为 `1 light (0-1, 2G, 1024 pids)` + `1 heavy (2-6, 10G, 6槽, perUser=1, Q=96)` + 压测期 `mock-llm (7, 0.75C)`）
+- [x] 实现 `INV-S3`（VM-2 单核实测标定真成本轻重分类、禁止 Light 溢出 Heavy、C/JS 代理 `429 Retry-After` 有界抖动退避重入）
+- [x] 实现 `INV-S4` & `INV-S5`（控制面按容器自身 CPU% 独立调度 Tier、`/ops` 五口径拆解、Worker 嵌套 preset `StatWatcher` 根治与空闲/高压冷却异步 GC）
+- [x] 实现 `INV-S6`（`DinkerLay/mock-llm` 工具失败/429 感知策略 `toolErrorPolicy=aware` + `cluster-e2e-load.ts` 真实失败判定）
+- [x] 新增真实 cgroup v2 / 分类 / 代理退避 / 协调器 / `mock-llm` 单测，全量编译测试通过 + 独立 L2/L3 对抗评审三轮清零（`0 P0 / 0 P1 / 0 P2`）
+- [x] 部署到 GCP 双 8C16G 集群实测对比（实机内核 cgroup v2 三项硬证 + 90s 冒烟 + 15m `500U/250在线` 满载 + 180s `200U/80在线` 包络实测）+ 恢复干净生产态 + 落盘前后对比证据并关闭 task
+
+## 4. 结案摘要
+- **核心提交**：
+  - `DinkerLay/dsh-server`：`c96eb5d`、`1eaea2d`、`d6ecd79`、`251e247`（Linux 7.0 `mountinfo` RO cgroup2 检测）、`ce69b2f`（VM-2 单核实测分类校准与队列调优）
+  - `DinkerLay/mock-llm`：`ab3466e`、`9f06c88`（28/28 单测全绿）
+- **独立 L2/L3 对抗评审**：`history/findings/round-1.md`（清零 2 P0 / 8 P1 / 5 P2）、`history/findings/round-2.md`（清零 1 P1 / 1 P2）、Round-3 终审 **PASS（0 P0 / 0 P1 / 0 P2）**。
+- **双 8C16G 实测证据**：[`history/evidence/kernel-isolation-before-after.md`](history/evidence/kernel-isolation-before-after.md)
+  - 实机 cgroup v2 验证：Heavy 2-proc 硬限 `0.98C`、Light MLFQ 降权 `0.41C`（`1.320s` vs 理论 `1.300s`）、Light `512M` 组 OOM `exit 137` 守护零伤；
+  - `500U / 250在线` 满载对比：`LIGHT w95` **`18,501ms -> 0ms`（峰值 `338ms`）**、`LIGHT exit 0` **`68.2% -> 99.84%`**、`HEAVY exit 0` **`83.3% -> 96.5%`**、`HEAVY timeout` **`2,216 -> 1`**、`VM-2 load` **`22.8 -> 8.53`**、Worker `StatWatcher` **`0`**；
+  - `200U / 80在线`（116 路并发）诚实容量包络：**`230/232 PASSED (99.14%)`**、`LIGHT 900/900 (100%)`、`HEAVY 927/944 (98.2%)`、`429=0`、`timeout=0`、`sandbox_infra_error=0`；
+  - 干净生产态已恢复核验（VM-1 7 容器 `DSH_MOCK_LLM_URL=<UNSET>`、VM-2 2 容器 `NONE_AIRGAPPED` + `cgroupV2.enabled=true`、`PG=12 / QUOTAS=12 / NFS=12 / KEYS=2`、公网 HTTPS `200`）。
+
