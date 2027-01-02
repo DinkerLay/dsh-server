@@ -104,35 +104,93 @@ function readJsonBody<T>(req: IncomingMessage, maxBytes = 1024 * 1024): Promise<
   })
 }
 
-async function computeDirSizeMb(rootDir: string, maxEntries = 30_000): Promise<number> {
-  let bytes = 0
-  let visited = 0
-  const stack: string[] = [rootDir]
-  while (stack.length > 0 && visited < maxEntries) {
-    const cur = stack.pop()!
-    let entries
-    try {
-      entries = await fsp.readdir(cur, { withFileTypes: true })
-    } catch {
-      continue
+const dirSizeCache = new Map<string, { mb: number; expiresAt: number }>()
+const dirSizeInFlight = new Map<string, Promise<number>>()
+const MAX_DIR_SIZE_CACHE_KEYS = 64
+
+export async function computeDirSizeMb(rootDir: string, maxEntries = 30_000): Promise<number> {
+  const rawTtl = process.env.DSH_CP_INVENTORY_CACHE_TTL_MS?.trim()
+  const ttlMs =
+    rawTtl !== undefined && rawTtl !== '' && Number.isFinite(Number(rawTtl))
+      ? Math.max(0, Math.min(600_000, Math.floor(Number(rawTtl))))
+      : 60_000
+  const cacheKey = `${rootDir}::${maxEntries}`
+  const now = Date.now()
+  const existing = dirSizeCache.get(cacheKey)
+  if (ttlMs > 0) {
+    if (existing && existing.expiresAt > now) {
+      return existing.mb
     }
-    for (const e of entries) {
-      visited++
-      if (visited > maxEntries) break
-      const full = path.join(cur, e.name)
-      if (e.isSymbolicLink()) continue
-      if (e.isDirectory()) stack.push(full)
-      else if (e.isFile()) {
-        try {
-          const st = await fsp.lstat(full)
-          bytes += st.size
-        } catch {
-          // ignore
+    const pending = dirSizeInFlight.get(cacheKey)
+    if (pending) {
+      return pending
+    }
+  }
+
+  const scanPromise = (async (): Promise<number> => {
+    let bytes = 0
+    let visited = 0
+    let rootReadOk = false
+    const stack: string[] = [rootDir]
+    while (stack.length > 0 && visited < maxEntries) {
+      const cur = stack.pop()!
+      let entries
+      try {
+        entries = await fsp.readdir(cur, { withFileTypes: true })
+        if (cur === rootDir) rootReadOk = true
+      } catch {
+        continue
+      }
+      for (const e of entries) {
+        visited++
+        if (visited > maxEntries) break
+        if (visited % 200 === 0) {
+          await new Promise<void>((r) => setImmediate(r))
+        }
+        const full = path.join(cur, e.name)
+        if (e.isSymbolicLink()) continue
+        if (e.isDirectory()) stack.push(full)
+        else if (e.isFile()) {
+          try {
+            const st = await fsp.lstat(full)
+            bytes += st.size
+          } catch {
+            // ignore
+          }
         }
       }
     }
+    if (!rootReadOk) {
+      // Transient NFS/mount failure on rootDir: never poison the cache with 0 MB (P2-2)
+      return existing ? existing.mb : 0
+    }
+    const mb = Math.round((bytes / (1024 * 1024)) * 100) / 100
+    if (ttlMs > 0) {
+      const tNow = Date.now()
+      if (dirSizeCache.size >= MAX_DIR_SIZE_CACHE_KEYS) {
+        for (const [k, v] of dirSizeCache.entries()) {
+          if (v.expiresAt <= tNow) dirSizeCache.delete(k)
+        }
+        while (dirSizeCache.size >= MAX_DIR_SIZE_CACHE_KEYS) {
+          const oldest = dirSizeCache.keys().next().value
+          if (oldest === undefined) break
+          dirSizeCache.delete(oldest)
+        }
+      }
+      dirSizeCache.set(cacheKey, { mb, expiresAt: tNow + ttlMs })
+    }
+    return mb
+  })()
+
+  if (ttlMs > 0) {
+    dirSizeInFlight.set(cacheKey, scanPromise)
+    try {
+      return await scanPromise
+    } finally {
+      dirSizeInFlight.delete(cacheKey)
+    }
   }
-  return Math.round((bytes / (1024 * 1024)) * 100) / 100
+  return scanPromise
 }
 
 async function probeHttpEndpoint(url: string, timeoutMs = 4000): Promise<{ ok: boolean; status?: number; latencyMs: number; error?: string }> {

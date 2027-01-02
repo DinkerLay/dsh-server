@@ -578,3 +578,87 @@ export function shouldRecordSteadyStateConcurrencySample(opts: {
       : opts.mode === 'fixed' || opts.mode === 'long-horizon' || opts.drainCursor < opts.drainQueueLen
   return pastRamp && stillSteady
 }
+
+export interface SandboxCounterSnapshot {
+  admitted: number
+  completed: number
+  exitedNonZero: number
+  execInfraFailed: number
+  infraFailed: number
+  timedOut: number
+  rejectedFull: number
+  rejectedPressure?: number
+}
+
+export interface SandboxHealthSummary {
+  admitted: number
+  completed: number
+  exitedNonZero: number
+  execInfraFailed: number
+  infraFailed: number
+  timedOut: number
+  rejectedFull: number
+  rejectedPressure: number
+  rejected429: number
+  infraBadTotal: number
+  execFinishedTotal: number
+  finishedTotal: number
+  execInfraHealthPct: number
+  infraHealthPct: number
+  admissionHealthPct: number
+  backpressureRatePct: number
+  commandExitZeroPct: number
+}
+
+/**
+ * Computes 5-dimensional sandbox delta health aligned with `/ops` Panel 5 (P1-1 + P2-3).
+ *
+ * Clamps atomic leaf deltas first and derives `infraFailed = execInfraFailed + timedOut`,
+ * `rejected429 = rejectedFull + rejectedPressure`, and `infraBadTotal = infraFailed + rejected429`
+ * so counter resets across runner restarts NEVER violate `admissionHealthPct <= execInfraHealthPct`
+ * or `0 <= backpressureRatePct <= 100`.
+ */
+export function computeSandboxHealthDelta(
+  before: SandboxCounterSnapshot,
+  after: SandboxCounterSnapshot,
+): SandboxHealthSummary {
+  const admitted = Math.max(0, after.admitted - before.admitted)
+  const completed = Math.max(0, after.completed - before.completed)
+  const exitedNonZero = Math.max(0, after.exitedNonZero - before.exitedNonZero)
+  const execInfraFailed = Math.max(0, after.execInfraFailed - before.execInfraFailed)
+  const timedOut = Math.max(0, after.timedOut - before.timedOut)
+  const rejectedFull = Math.max(0, after.rejectedFull - before.rejectedFull)
+  const rejectedPressure = Math.max(0, (after.rejectedPressure ?? 0) - (before.rejectedPressure ?? 0))
+  const rejected429 = rejectedFull + rejectedPressure
+  const infraFailed = execInfraFailed + timedOut
+
+  const sbxNormalTotal = completed + exitedNonZero
+  const execFinishedTotal = sbxNormalTotal + execInfraFailed
+  const infraBadTotal = infraFailed + rejected429
+  const finishedTotal = sbxNormalTotal + infraBadTotal
+
+  const execInfraHealthPct = execFinishedTotal > 0 ? round2((sbxNormalTotal / execFinishedTotal) * 100) : 100
+  const admissionHealthPct = finishedTotal > 0 ? round2((sbxNormalTotal / finishedTotal) * 100) : 100
+  const backpressureRatePct = finishedTotal > 0 ? round2(((rejected429 + timedOut) / finishedTotal) * 100) : 0
+  const commandExitZeroPct = sbxNormalTotal > 0 ? round2((completed / sbxNormalTotal) * 100) : 100
+
+  return {
+    admitted,
+    completed,
+    exitedNonZero,
+    execInfraFailed,
+    infraFailed,
+    timedOut,
+    rejectedFull,
+    rejectedPressure,
+    rejected429,
+    infraBadTotal,
+    execFinishedTotal,
+    finishedTotal,
+    execInfraHealthPct,
+    infraHealthPct: execInfraHealthPct,
+    admissionHealthPct,
+    backpressureRatePct,
+    commandExitZeroPct,
+  }
+}

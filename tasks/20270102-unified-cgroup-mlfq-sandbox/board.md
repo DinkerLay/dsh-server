@@ -23,21 +23,27 @@
     - `web-fetch-http` 收紧至 `2 MiB / 100k chars / 15s / 3 redirects`；
     - `packages/server-plugin/src/ssrf-guard.ts` 新增进程级 + 单用户公平 `WebFetchConcurrencyLimiter`（默认 `32/Worker`、`4/user`、单用户队列上限 `8`、全局队列 `64`、`10s` 超时、`AbortSignal` 取消），SSRF 校验先于排队且与 `allowPrivate` 解耦。
 
+  - **`INV-U8`（基于 `main` 2 小时真机压测 `soak_2h_v2` 的 5 项实测缺口补齐，同步合入 PR #5）**：
+    1. **429 过载与真故障错误语义分离 + 防重试风暴退避**：原生 C 代理 `apps/sandbox-runner/native/dsh-sandbox-proxy.c` 与 JS 代理 `apps/sandbox-runner/src/proxy-client.ts` 将纯 `429/503` 排队过载分离为 `dsh-sandbox-busy: Sandbox runner queue full / overloaded (...)` + `exit 75`（`EX_TEMPFAIL`），彻底消除 DSH 把 429 误报为 `SandboxUnavailableError("...Install bubblewrap...")` 且不误触发 `denialSignatures`；真宕机及混合 `[429, down]` 故障仍保留致命 `dsh-sandbox-proxy:` + `exit 126`；服务端 `computeRetryAfterMs` 随排队深度与 `w95` 动态上调至 `600..5000ms`（压力 429 下限 `2500ms`），客户端退避 `500..6000ms`（`Retry-After` 上限 `10s`）；`remote-sandbox-plugin.ts` 的 `unified` 无节点报错对齐 `mock-llm` 正则 `No online sandbox nodes available (profile=unified, ...)`。
+    2. **槽位锯齿震荡根治 + 宿主机单帧毛刺防抖 + 回滚与时钟安全**：`apps/control-plane/src/resource-coordinator.ts` 启用主池/Light 独立非对称冷却（降槽 `30s` / 升槽 `60s`）+ 宽滞回死区（CPU `14%` 死区 `82% -> <68%`、RAM `10%` 死区 `80% -> <70%`、容器工作集动态 `expandContainerMemCap = Math.min(72, expandMemCap)`）、`cooldownElapsed` 防 NTP 时钟回拨假死、AppVM 中等争用 `hostContentionConsecutiveTicks=2` 连续防抖（极端 `>=90% CPU / >=92% RAM` 仍首帧即刻响应且共享主机容器本地争用与主机级争用彻底解耦）、以及 `tickOnceInner()` 对主池/Light/`set_worker_boot_limit` 各自独立 `try/catch` 并在发布失败时自动回滚冷却时间戳。
+    3. **Control Plane `/api/ops/inventory` 目录扫描防 CPU 尖刺**：`apps/control-plane/src/server.ts` 的 `computeDirSizeMb` 增加 `60s` TTL 缓存（`DSH_CP_INVENTORY_CACHE_TTL_MS`）、单飞去重（`dirSizeInFlight`）、每 `200` 条 `setImmediate` 让出事件循环、根目录读取失败防 `0 MB` 缓存投毒与 `64` 键有界淘汰。
+    4. **Benchmark `unified` 池观测与 `/ops` Panel 5 五维健康口径全对齐**：`packages/cluster-core/src/redis-bus.ts` 新增 `totalRejectedPressure` 并贯通 `/ops` Panel 5（`apps/control-plane/src/ui.ts`）与 `benchmarks/cluster-e2e-load.ts`；`benchmarks/long-horizon-metrics.ts` 新增严格可加、抗重启计数归零的 `computeSandboxHealthDelta`（保证 `admissionHealthPct <= execInfraHealthPct` 与 `0 <= backpressureRatePct <= 100`）；实时 `[soak]`/`[progress]` 与最终 `Sandbox Tiers` 支持 `UNIFIED` / `CLASSES[fast, batch, background]` 并在末尾节点失联时保留已观测累计计数。
+
 ## 2. 等用户拍板
-- 全部架构拍板、实现、全量测试与最终干净上下文审计均已完成，准备提交 PR 供用户审阅与合入 `main`。
+- 全部架构拍板、实现、5 项真机压测缺口补齐、全量 15 套件测试与独立盲审终审（`VERDICT: PASS — 0 P0 | 0 P1`）均已完成，已推送至 PR [`DinkerLay/dsh-server#5`](https://github.com/DinkerLay/dsh-server/pull/5) 供用户审阅与合入 `main`。
 
 ## 3. 进行中
-- 提交 `feat/unified-cgroup-mlfq-sandbox` 分支、推送远端并创建 PR（`Closes #4`）。
+- 无（等待用户评审并合并 PR #5）。
 
 ## 4. 遗留与已知问题
-- 实机 Linux cgroup v2 容器内 250 并发双 8C16G 压测（验证真实 `memory.stat` / `cpu.stat` / `cpu.pressure` 在生产容器中的收益对比）将在合入后于目标两台 8C16G VM 上执行；本机已使用真实 `bubblewrap 0.9.0`、PostgreSQL 16、Redis 与模拟 cgroupfs 跑通全量 15/15 套件、136/136 用例。
+- 实机 Linux cgroup v2 容器内 250 并发双 8C16G 压测（验证真实 `memory.stat` / `cpu.stat` / `cpu.pressure` 与 5 项压测缺口修复在生产双机中的收益对比）将在合入 PR #5 后于目标两台 8C16G VM 上执行；本机已使用真实 `bubblewrap 0.9.0`、PostgreSQL 16、Redis 与模拟 cgroupfs 跑通全量 15/15 套件、137/137 用例。
 
 ## 5. 完成
-- 创建跟踪 Issue [`DinkerLay/dsh-server#4`](https://github.com/DinkerLay/dsh-server/issues/4) 与独立分支 `feat/unified-cgroup-mlfq-sandbox`。
-- 完成 C1 改前必败基线（`history/evidence/pre-fail-baseline.log`）与全五链路实现及方案 B 架构收敛。
-- 完成最终独立干净上下文对抗审计（`VERDICT: PASS — 0 P0 / 0 P1 / 4 P2`），并将 4 项 P2 建议全部顺手收口（见 `history/findings/clean-context-audit-summary.md`）。
-- 完成 C5 全仓构建（12 包 + C proxy）、类型检查与全量 15/15 套件（136/136 用例，含真实 `bwrap` / PG 16 / Redis）全绿回归（`history/evidence/post-fix-tests.log`）。
+- 创建跟踪 Issue [`DinkerLay/dsh-server#4`](https://github.com/DinkerLay/dsh-server/issues/4)、开发分支 `feat/unified-cgroup-mlfq-sandbox` 与 PR [`DinkerLay/dsh-server#5`](https://github.com/DinkerLay/dsh-server/pull/5)。
+- 完成 C1 改前必败基线（`history/evidence/pre-fail-baseline.log`）与全五链路实现及方案 B 架构收敛（初版干净上下文审计 `VERDICT: PASS — 0 P0 / 0 P1 / 4 P2`，4 项 P2 已全部收口）。
+- 对照 `main` 2 小时真机压测报告（`soak_2h_v2`）补齐 5 项实测缺口（`INV-U8`），并完成 3 轮全新干净上下文独立盲审（`Round 1: 0 P0 / 4 P1 / 5 P2` -> `Round 2: 0 P0 / 1 P1 / 2 P2` -> `Round 3: VERDICT: PASS — 0 P0 / 0 P1 / 3 P2`），且将 Round 3 的 3 项 P2 建议全部顺手收口（见 `history/findings/clean-context-audit-summary.md`）。
+- 完成 C5 全仓构建（12 包 + C proxy）、类型检查、benchmark 严格 `tsc` 与全量 15/15 套件（137/137 用例，含真实 `bwrap` / PG 16 / Redis）全绿回归（`history/evidence/post-fix-tests.log`）。
 
 ## 6. 执行规则与安全红线
-- 严格遵循 `dev-rules-v2.md`（独立 task、C1 改前必败、C5 全绿回归、独立干净上下文对抗审计最多 3 轮、三轮熔断架构重思、绝不直接推送 `main`）。
-- 零修改上游 `@deepseek-ai/dsh-*` 源码；零破坏多租户隔离、allowlist `bwrap`、SSRF 防护与既有 `light`/`heavy` 向后兼容契约。
+- 严格遵循 `dev-rules-v2.md`（独立 task、C1 改前必败、C5 全绿回归、独立干净上下文对抗盲审最多 3 轮、三轮熔断架构重思、绝不直接推送 `main`）。
+- 零修改上游 `@deepseek-ai/dsh-*` 源码与 `mock-llm` 仓库；零破坏多租户隔离、allowlist `bwrap`、SSRF 防护与既有 `light`/`heavy` 向后兼容契约。

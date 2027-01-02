@@ -107,8 +107,11 @@ export class TenantRemoteSandboxProvider extends SandboxProvider {
           allSandboxes.length > 0
             ? allSandboxes.map((s) => `${s.nodeId}:${readNodeSandboxProfile(s)}(${s.status})`).join(',')
             : 'none'
-        if (profile === 'heavy' || profile === 'unified') {
-          throw new Error(`No online ${profile} sandbox nodes available (online sandboxes=${desc})`)
+        if (profile === 'heavy') {
+          throw new Error(`No online heavy sandbox nodes available (online sandboxes=${desc})`)
+        }
+        if (profile === 'unified') {
+          throw new Error(`No online sandbox nodes available (profile=unified, online sandboxes=${desc})`)
         }
         if (explicitStatic.length === 0) {
           throw new Error(`No online sandbox nodes available (online sandboxes=${desc})`)
@@ -118,7 +121,6 @@ export class TenantRemoteSandboxProvider extends SandboxProvider {
         if (
           err instanceof Error &&
           (err.message.startsWith('No online heavy sandbox nodes') ||
-            err.message.startsWith('No online unified sandbox nodes') ||
             err.message.startsWith('No online sandbox nodes'))
         ) {
           throw err

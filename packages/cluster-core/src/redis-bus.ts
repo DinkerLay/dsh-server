@@ -87,6 +87,8 @@ export interface SandboxPoolTierSummary {
   totalQueued: number
   totalTimedOut: number
   totalRejectedFull: number
+  /** HTTP 429 rejections from Gate 2/3 container working-set pressure guards (memory/pids/CPU PSI). */
+  totalRejectedPressure: number
   totalCompleted: number
   totalExitedNonZero: number
   totalInfraFailed: number
@@ -122,6 +124,7 @@ export interface SandboxPoolsSummary {
   totalMaxQueued: number
   totalTimedOut: number
   totalRejectedFull: number
+  totalRejectedPressure: number
   totalCompleted: number
   totalExitedNonZero: number
   totalInfraFailed: number
@@ -141,6 +144,7 @@ export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): Sand
     totalQueued: 0,
     totalTimedOut: 0,
     totalRejectedFull: 0,
+    totalRejectedPressure: 0,
     totalCompleted: 0,
     totalExitedNonZero: 0,
     totalInfraFailed: 0,
@@ -186,6 +190,7 @@ export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): Sand
           totalExitedNonZero?: unknown
           totalInfraFailed?: unknown
           totalExecInfraFailed?: unknown
+          poolPressure?: { rejectedPressure?: unknown }
           execClasses?: Record<
             string,
             {
@@ -247,6 +252,7 @@ export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): Sand
     const queuedTotal = numOr0(meta?.totalQueued)
     const timedOut = numOr0(meta?.totalTimedOut)
     const rejFull = numOr0(meta?.totalRejectedFull)
+    const rejPressure = numOr0(meta?.poolPressure?.rejectedPressure)
     const completed = numOr0(meta?.totalCompleted)
     const exitedNonZero = numOr0(meta?.totalExitedNonZero)
     const infraFailed = numOr0(meta?.totalInfraFailed)
@@ -265,6 +271,7 @@ export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): Sand
     bucket.totalQueued += queuedTotal
     bucket.totalTimedOut += timedOut
     bucket.totalRejectedFull += rejFull
+    bucket.totalRejectedPressure += rejPressure
     bucket.totalCompleted += completed
     bucket.totalExitedNonZero += exitedNonZero
     bucket.totalInfraFailed += infraFailed
@@ -283,6 +290,8 @@ export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): Sand
     totalMaxQueued: light.maxQueued + heavy.maxQueued + unified.maxQueued,
     totalTimedOut: light.totalTimedOut + heavy.totalTimedOut + unified.totalTimedOut,
     totalRejectedFull: light.totalRejectedFull + heavy.totalRejectedFull + unified.totalRejectedFull,
+    totalRejectedPressure:
+      light.totalRejectedPressure + heavy.totalRejectedPressure + unified.totalRejectedPressure,
     totalCompleted: light.totalCompleted + heavy.totalCompleted + unified.totalCompleted,
     totalExitedNonZero: light.totalExitedNonZero + heavy.totalExitedNonZero + unified.totalExitedNonZero,
     totalInfraFailed: light.totalInfraFailed + heavy.totalInfraFailed + unified.totalInfraFailed,

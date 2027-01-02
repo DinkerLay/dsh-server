@@ -997,7 +997,7 @@ async function loadCockpit() {
   const pools = sbx.pools || s.sandboxPools;
   const sbxNormalTotal = pools ? ((pools.totalCompleted || 0) + (pools.totalExitedNonZero || 0)) : 0;
   const sbxQueueTo = pools ? (pools.totalTimedOut || 0) : 0;
-  const sbxRejFull = pools ? (pools.totalRejectedFull || 0) : 0;
+  const sbxRejFull = pools ? ((pools.totalRejectedFull || 0) + (pools.totalRejectedPressure || 0)) : 0;
   // INV-S4: Separate genuine bwrap/container/OOM infra failures from queue backpressure (429 full & 60s queue T/O)
   const sbxRealInfraErr = pools
     ? (pools.totalExecInfraFailed != null

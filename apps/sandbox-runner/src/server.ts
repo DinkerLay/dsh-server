@@ -383,10 +383,13 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
 
   const computeRetryAfterMs = (cls?: SandboxExecClass): number => {
     const w95 = cls && isUnified ? getClassWaitP95Ms(cls) : getQueueWaitP95Ms()
-    if (w95 >= 10_000) return 2_000
-    if (w95 >= 2_500) return 1_200
-    if (w95 >= 500) return 700
-    return 400
+    const q = cls ? queueForClass(cls) : primaryQueue
+    const qDepth = q.getSnapshot().queued
+    if (w95 >= 15_000 || (qDepth >= 32 && w95 >= 5_000)) return 5_000
+    if (w95 >= 8_000 || (qDepth >= 16 && w95 >= 2_000)) return 3_500
+    if (w95 >= 2_500 || qDepth >= 16) return 2_500
+    if (w95 >= 500 || qDepth >= 4) return 1_200
+    return 600
   }
 
   const buildAggregatedQueueView = () => {
@@ -784,7 +787,7 @@ export async function startSandboxRunnerServer(opts: SandboxRunnerServerOptions)
       }
       if (pressureReason) {
         rejectedPressure++
-        const retryAfterMs = Math.max(1_000, computeRetryAfterMs(initialExecClass))
+        const retryAfterMs = Math.max(2_500, computeRetryAfterMs(initialExecClass))
         const retryAfterSec = Math.max(1, Math.ceil(retryAfterMs / 1000))
         socket.end(
           `HTTP/1.1 429 Too Many Requests\r\nX-Dsh-Retryable: 1\r\nX-Dsh-Queue-Reason: ${pressureReason}\r\nRetry-After: ${retryAfterSec}\r\nX-Dsh-Retry-After-Ms: ${retryAfterMs}\r\nConnection: close\r\n\r\n`,

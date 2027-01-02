@@ -118,8 +118,11 @@ async function resolveSandboxEndpoints(
         (process.env.DSH_SANDBOX_LIGHT_SPILLOVER_HEAVY ?? 'false').trim().toLowerCase() === 'true'
       const nodes = await bus.pickSandboxCandidates({ profile, execClass, allowLightFallbackToHeavy })
       if (nodes.length > 0) return nodes.map((n) => n.endpointUrl)
-      if (profile === 'heavy' || profile === 'unified') {
-        throw new Error(`No online ${profile} sandbox nodes available in Redis cluster bus`)
+      if (profile === 'heavy') {
+        throw new Error('No online heavy sandbox nodes available in Redis cluster bus')
+      }
+      if (profile === 'unified') {
+        throw new Error('No online sandbox nodes available in Redis cluster bus (profile=unified)')
       }
     } finally {
       await bus.close()
@@ -150,12 +153,12 @@ function parseRetryAfterHeaderMs(headers: http.IncomingHttpHeaders): number | un
   const rawMs = headers['x-dsh-retry-after-ms']
   if (typeof rawMs === 'string' && rawMs.trim()) {
     const n = Number(rawMs.trim())
-    if (Number.isFinite(n) && n >= 50) return Math.min(5_000, Math.round(n))
+    if (Number.isFinite(n) && n >= 50) return Math.min(10_000, Math.round(n))
   }
   const rawSec = headers['retry-after']
   if (typeof rawSec === 'string' && rawSec.trim()) {
     const s = Number(rawSec.trim())
-    if (Number.isFinite(s) && s > 0) return Math.min(5_000, Math.round(s * 1_000))
+    if (Number.isFinite(s) && s > 0) return Math.min(10_000, Math.round(s * 1_000))
   }
   return undefined
 }
@@ -440,8 +443,11 @@ export async function runSandboxProxy(rawArgv: string[]): Promise<number> {
       process.once('SIGTERM', onSig)
     })
 
+  let lastRoundAllBusy = false
   for (let round = 0; round < 100; round++) {
     let sawTransientBackpressure = false
+    let roundSawBusy = false
+    let roundSawNonBusy = false
     let minRetryAfterMs = 0
 
     // Pass 1 (Fast Work-Stealing Probe): when multiple candidates exist, probe for an immediately free slot first.
@@ -466,6 +472,11 @@ export async function runSandboxProxy(rawArgv: string[]): Promise<number> {
         return res.code
       }
       lastErr = `${ep}: ${res.reason}`
+      if (res.status === 429 || res.status === 503) {
+        roundSawBusy = true
+      } else {
+        roundSawNonBusy = true
+      }
       if (res.status !== 409) {
         sawTransientBackpressure = true
         if (res.retryAfterMs && (minRetryAfterMs === 0 || res.retryAfterMs < minRetryAfterMs)) {
@@ -474,11 +485,12 @@ export async function runSandboxProxy(rawArgv: string[]): Promise<number> {
       }
     }
 
+    lastRoundAllBusy = roundSawBusy && !roundSawNonBusy
     const remMs = retryDeadlineMs - Date.now()
     if (!sawTransientBackpressure || retryBudgetMs <= 0 || remMs <= 50) {
       break
     }
-    const expMs = Math.min(3_500, 300 * 2 ** Math.min(round, 4))
+    const expMs = Math.min(6_000, 500 * 2 ** Math.min(round, 4))
     const baseMs = Math.max(expMs, minRetryAfterMs)
     const jitterMs = Math.floor(Math.random() * Math.max(50, Math.floor(baseMs * 0.3)))
     const delayMs = Math.min(remMs, baseMs + jitterMs)
@@ -488,7 +500,13 @@ export async function runSandboxProxy(rawArgv: string[]): Promise<number> {
     }
   }
 
-  process.stderr.write(`dsh-sandbox-proxy: all sandbox candidates (${endpoints.length}) busy/unavailable (${lastErr})\n`)
+  if (lastRoundAllBusy) {
+    process.stderr.write(
+      `dsh-sandbox-busy: Sandbox runner queue full / overloaded (${endpoints.length} candidate(s) busy; ${lastErr})\n`,
+    )
+    return 75
+  }
+  process.stderr.write(`dsh-sandbox-proxy: all sandbox candidates (${endpoints.length}) unavailable (${lastErr})\n`)
   return 126
 }
 

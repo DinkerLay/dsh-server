@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import fs from 'node:fs/promises'
 import http from 'node:http'
 import net from 'node:net'
@@ -22,7 +23,10 @@ import {
   createInitialPolicyState,
   evaluateResourcePolicy,
   readDefaultAutoscaleConfig,
+  renderPrometheusMetrics,
 } from '../apps/control-plane/src/resource-coordinator.js'
+import { computeDirSizeMb } from '../apps/control-plane/src/server.js'
+import { computeSandboxHealthDelta } from '../benchmarks/long-horizon-metrics.js'
 import { buildUserHostPatches, DEFAULT_USER_HOST_IDLE_MS } from '../apps/worker/src/user-host-manager.js'
 import { mountTenantBridge } from '../apps/worker/src/seams/tenant-bridge-plugin.js'
 import { QuotaConcurrencyManager } from '@dsh-server/quota'
@@ -37,6 +41,14 @@ const workerRequire = createRequire(new URL('../apps/worker/package.json', impor
 type WorkerCordisContext = Parameters<typeof mountTenantBridge>[0]
 const { Context } = workerRequire('@deepseek-ai/cordis') as {
   Context: new () => WorkerCordisContext
+}
+const { classifyRunnerFailure, matchesSignature } = workerRequire('@deepseek-ai/dsh-sandbox') as {
+  classifyRunnerFailure: (
+    exitCode: number | null,
+    stderr: string,
+    rules: ReadonlyArray<{ fatalSignatures: readonly string[]; allowedExitCodes?: readonly number[] }>,
+  ) => { detail: string } | undefined
+  matchesSignature: (exitCode: number | null, stderr: string, signatures: readonly string[]) => boolean
 }
 
 const tempDirs: string[] = []
@@ -1282,4 +1294,682 @@ sleep 20
     expect(rejected.headers['x-dsh-queue-reason']).toBe('profile-mismatch')
     rejected.socket.destroy()
   })
+
+  it('10. Real-Soak Gap Fixes: 429 emits non-fatal dsh-sandbox-busy (exit 75) without Install-bubblewrap misdiagnosis, slot adjust cooldown + 14% CPU hysteresis kills sawtooth, AppVM RAM blip debounce, per-class Prometheus & unified benchmark metrics', async () => {
+    // 10A. Native C proxy AND JS proxy emit `dsh-sandbox-busy: Sandbox runner queue full` (exit 75, NOT fatal `dsh-sandbox-proxy:`)
+    // on pure 429/503 overload exhaustion, while keeping `dsh-sandbox-proxy:` (exit 126) on genuine ECONNREFUSED outage!
+    process.env.DSH_INTERNAL_SECRET = 'test-secret-soak-429-semantics'
+    const nativeProxyBin = path.resolve(process.cwd(), 'apps/sandbox-runner/dist/dsh-sandbox-proxy')
+    const jsProxyBin = path.resolve(process.cwd(), 'apps/sandbox-runner/dist/proxy-client.js')
+    const tmpHome = await makeTempDir('dsh-soak-429-')
+    const wsDir = path.join(tmpHome, 'users', 'u1', 'workspace')
+    await fs.mkdir(wsDir, { recursive: true })
+
+    let busyAttempts = 0
+    const busySrv = net.createServer((sock) => {
+      busyAttempts++
+      sock.once('data', () => {
+        sock.end(
+          'HTTP/1.1 429 Too Many Requests\r\nX-Dsh-Retryable: 1\r\nX-Dsh-Queue-Reason: full\r\nRetry-After: 1\r\nX-Dsh-Retry-After-Ms: 400\r\nConnection: close\r\n\r\n',
+        )
+      })
+    })
+    await new Promise<void>((resolve) => busySrv.listen(0, '127.0.0.1', () => resolve()))
+    const busyPort = (busySrv.address() as net.AddressInfo).port
+
+    // Find a guaranteed-closed port for ECONNREFUSED test
+    const closedSrv = net.createServer()
+    await new Promise<void>((resolve) => closedSrv.listen(0, '127.0.0.1', () => resolve()))
+    const closedPort = (closedSrv.address() as net.AddressInfo).port
+    await new Promise<void>((resolve) => closedSrv.close(() => resolve()))
+
+    const spawnCapture = (bin: string, argv: string[], extraEnv: Record<string, string>) =>
+      new Promise<{ code: number | null; stderr: string }>((resolve) => {
+        const child = spawn(bin, argv, {
+          cwd: wsDir,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: { ...process.env, ...extraEnv },
+        })
+        let stderr = ''
+        child.stderr.on('data', (d: Buffer) => {
+          stderr += d.toString('utf8')
+        })
+        child.on('close', (code) => resolve({ code, stderr }))
+      })
+
+    try {
+      const auth = buildServiceAuthHeaders()
+      const specB64 = Buffer.from(
+        JSON.stringify({
+          userId: 'u1',
+          mode: 'read-only',
+          profile: 'unified',
+          execClass: 'batch',
+          workspaceRoot: wsDir,
+          cwd: wsDir,
+          allowNetwork: false,
+          argv: ['echo', 'hi'],
+        }),
+        'utf8',
+      ).toString('base64')
+
+      busyAttempts = 0
+      const nativeBusy = await spawnCapture(
+        nativeProxyBin,
+        [
+          '--host',
+          '127.0.0.1',
+          '--port',
+          String(busyPort),
+          '--endpoints',
+          `127.0.0.1:${busyPort}`,
+          '--auth-ts',
+          auth['x-dsh-service-ts']!,
+          '--auth-sig',
+          auth['x-dsh-service-sig']!,
+          '--spec-b64',
+          specB64,
+        ],
+        { DSH_SANDBOX_RETRY_BUDGET_MS: '1200' },
+      )
+      expect(nativeBusy.code).toBe(75)
+      expect(nativeBusy.stderr).toContain('dsh-sandbox-busy:')
+      expect(nativeBusy.stderr).toContain('Sandbox runner queue full')
+      expect(nativeBusy.stderr).not.toContain('dsh-sandbox-proxy:')
+      expect(busyAttempts).toBeGreaterThanOrEqual(2)
+
+      busyAttempts = 0
+      const jsBusy = await spawnCapture(
+        process.execPath,
+        [
+          jsProxyBin,
+          '--user',
+          'u1',
+          '--mode',
+          'read-only',
+          '--profile',
+          'unified',
+          '--exec-class',
+          'batch',
+          '--workspace',
+          wsDir,
+          '--sandbox-urls',
+          `http://127.0.0.1:${busyPort}`,
+          '--',
+          'echo',
+          'hi',
+        ],
+        {
+          DSH_INTERNAL_SECRET: 'test-secret-soak-429-semantics',
+          DSH_USERS_ROOT: path.join(tmpHome, 'users'),
+          DSH_SANDBOX_RETRY_BUDGET_MS: '1200',
+        },
+      )
+      expect(jsBusy.code).toBe(75)
+      expect(jsBusy.stderr).toContain('dsh-sandbox-busy:')
+      expect(jsBusy.stderr).toContain('Sandbox runner queue full')
+      expect(jsBusy.stderr).not.toContain('dsh-sandbox-proxy:')
+      expect(busyAttempts).toBeGreaterThanOrEqual(2)
+
+      // Genuine ECONNREFUSED outage MUST still emit fatal `dsh-sandbox-proxy:` + exit 126
+      const nativeDown = await spawnCapture(
+        nativeProxyBin,
+        [
+          '--host',
+          '127.0.0.1',
+          '--port',
+          String(closedPort),
+          '--endpoints',
+          `127.0.0.1:${closedPort}`,
+          '--auth-ts',
+          auth['x-dsh-service-ts']!,
+          '--auth-sig',
+          auth['x-dsh-service-sig']!,
+          '--spec-b64',
+          specB64,
+        ],
+        { DSH_SANDBOX_RETRY_BUDGET_MS: '150' },
+      )
+      expect(nativeDown.code).toBe(126)
+      expect(nativeDown.stderr).toContain('dsh-sandbox-proxy:')
+
+      // Upstream @deepseek-ai/dsh-sandbox classifyRunnerFailure MUST NOT classify exit 75 / dsh-sandbox-busy as fatal
+      // (eliminates false "no sandbox backend is usable... Install bubblewrap" on 429 overload),
+      // while genuine exit 126 / dsh-sandbox-proxy outage MUST still classify as fatal!
+      const remoteRunnerRules = [{ fatalSignatures: ['bwrap:', 'dsh-sandbox-proxy:'] }]
+      const remoteDenialSignatures = ['read-only file system', 'permission denied', 'dsh-sandbox:']
+      expect(classifyRunnerFailure(nativeBusy.code, nativeBusy.stderr, remoteRunnerRules)).toBeUndefined()
+      expect(classifyRunnerFailure(jsBusy.code, jsBusy.stderr, remoteRunnerRules)).toBeUndefined()
+      expect(matchesSignature(nativeBusy.code, nativeBusy.stderr, remoteDenialSignatures)).toBe(false)
+      expect(matchesSignature(jsBusy.code, jsBusy.stderr, remoteDenialSignatures)).toBe(false)
+      expect(classifyRunnerFailure(nativeDown.code, nativeDown.stderr, remoteRunnerRules)?.detail).toContain(
+        'dsh-sandbox-proxy:',
+      )
+
+      // Mixed multi-endpoint [429 busy, ECONNREFUSED down] MUST classify as fatal (exit 126 + dsh-sandbox-proxy:)
+      const nativeMixed = await spawnCapture(
+        nativeProxyBin,
+        [
+          '--host',
+          '127.0.0.1',
+          '--port',
+          String(busyPort),
+          '--endpoints',
+          `127.0.0.1:${busyPort},127.0.0.1:${closedPort}`,
+          '--auth-ts',
+          auth['x-dsh-service-ts']!,
+          '--auth-sig',
+          auth['x-dsh-service-sig']!,
+          '--spec-b64',
+          specB64,
+        ],
+        { DSH_SANDBOX_RETRY_BUDGET_MS: '150' },
+      )
+      expect(nativeMixed.code).toBe(126)
+      expect(nativeMixed.stderr).toContain('dsh-sandbox-proxy:')
+
+      const jsMixed = await spawnCapture(
+        process.execPath,
+        [
+          jsProxyBin,
+          '--user',
+          'u1',
+          '--mode',
+          'read-only',
+          '--profile',
+          'unified',
+          '--exec-class',
+          'batch',
+          '--workspace',
+          wsDir,
+          '--sandbox-urls',
+          `http://127.0.0.1:${busyPort},http://127.0.0.1:${closedPort}`,
+          '--',
+          'echo',
+          'hi',
+        ],
+        {
+          DSH_INTERNAL_SECRET: 'test-secret-soak-429-semantics',
+          DSH_USERS_ROOT: path.join(tmpHome, 'users'),
+          DSH_SANDBOX_RETRY_BUDGET_MS: '150',
+        },
+      )
+      expect(jsMixed.code).toBe(126)
+      expect(jsMixed.stderr).toContain('dsh-sandbox-proxy:')
+
+      // Verify mock-llm SANDBOX_INFRA_ERROR_RE compatibility for unified profile outage message (P2-4)
+      const mockLlmInfraRe = /No online(?: heavy)? sandbox nodes available|Sandbox runner queue full/i
+      expect(mockLlmInfraRe.test(nativeBusy.stderr)).toBe(true)
+      expect(mockLlmInfraRe.test('No online sandbox nodes available (profile=unified, online sandboxes=0)')).toBe(true)
+      const remotePluginSrc = await fs.readFile(
+        path.resolve(process.cwd(), 'apps/worker/src/seams/remote-sandbox-plugin.ts'),
+        'utf8',
+      )
+      expect(remotePluginSrc).not.toContain('No online unified sandbox nodes available')
+    } finally {
+      await new Promise<void>((resolve) => busySrv.close(() => resolve()))
+    }
+
+    // 10B. Slot oscillation fixed: asymmetric cooldown (30s down / 60s up), 14% CPU wide hysteresis (82% down / <68% up),
+    // backwards clock-skew safety (P2-1), shared-host contention guard (P1-3), updateConfig clamping, and tickOnce rollback (P1-4)
+    const splitCfg = readDefaultAutoscaleConfig({ DSH_AUTOSCALE_SEPARATE_SANDBOX_HOST: 'true' })
+    expect(splitCfg.sandboxAdjustUpCooldownMs).toBe(60_000)
+    expect(splitCfg.sandboxAdjustDownCooldownMs).toBe(30_000)
+    expect(splitCfg.hostContentionConsecutiveTicks).toBe(2)
+
+    const makeUnifiedNodes = (sbxCpu: number, slots: number, queued = 10, appMemPct = 40, running = slots) => [
+      makeHb({ nodeId: 'worker-1', nodeRole: 'worker', cpuPct: 30, memPct: appMemPct, eventLoopP99Ms: 12 }),
+      makeHb({
+        nodeId: 'sandbox-runner-1',
+        nodeRole: 'sandbox',
+        sandboxProfile: 'unified',
+        cpuCores: 8,
+        cpuPct: sbxCpu,
+        containerCpuPct: sbxCpu,
+        containerCpuLimitCores: 7,
+        memPct: 35,
+        containerMemUsedMb: 3000,
+        containerMemLimitMb: 13312,
+        activeSandboxes: running,
+        sandboxQueued: queued,
+        metadata: {
+          sandboxProfile: 'unified',
+          limits: { maxConcurrentGlobal: slots, maxConcurrentPerUser: 1, maxQueuedGlobal: 48 },
+          execClasses: {
+            fast: { running: 2, capacity: 32, queued: 0 },
+            batch: { running, capacity: slots, queued },
+            background: { running: 0, capacity: 16, queued: 0 },
+          },
+          poolPressure: {
+            rejectedPressure: 7,
+          },
+        },
+      }),
+    ]
+
+    let st = createInitialPolicyState()
+    // 3 consecutive ticks of VM-2 contention (85% CPU) -> contracts 8 -> 6 on tick 3
+    for (let i = 0; i < 3; i++) {
+      const dec = evaluateResourcePolicy({
+        now: 1_000_000 + i * 5_000,
+        config: splitCfg,
+        state: st,
+        autoscaledWorkerIds: [],
+        nodes: makeUnifiedNodes(85, 8, 12),
+      })
+      st = dec.nextState
+      if (i < 2) expect(dec.sandboxTargetGlobal).toBeNull()
+      else expect(dec.sandboxTargetGlobal).toBe(6)
+    }
+
+    // 10s later, CPU drops to 74% (inside 68%..82% deadband) -> MUST NOT snap back up!
+    const decDeadband = evaluateResourcePolicy({
+      now: 1_020_000,
+      config: splitCfg,
+      state: st,
+      autoscaledWorkerIds: [],
+      nodes: makeUnifiedNodes(74, 6, 12),
+    })
+    expect(decDeadband.sandboxTargetGlobal).toBeNull()
+    st = decDeadband.nextState
+
+    // 25s after contraction, CPU drops to 55% (<68%) -> STILL blocked by 60s up-cooldown!
+    const decCooldown = evaluateResourcePolicy({
+      now: 1_035_000,
+      config: splitCfg,
+      state: st,
+      autoscaledWorkerIds: [],
+      nodes: makeUnifiedNodes(55, 6, 12),
+    })
+    expect(decCooldown.sandboxTargetGlobal).toBeNull()
+    st = decCooldown.nextState
+
+    // Backwards wall-clock jump (now < lastSandboxAdjustAt) MUST NOT freeze recovery (P2-1)
+    const decClockSkew = evaluateResourcePolicy({
+      now: 500_000,
+      config: splitCfg,
+      state: st,
+      autoscaledWorkerIds: [],
+      nodes: makeUnifiedNodes(55, 6, 12),
+    })
+    expect(decClockSkew.sandboxTargetGlobal).toBe(8)
+
+    // 65s after contraction, CPU 55% (<68%) -> NOW cleanly recovers 6 -> 8!
+    const decRecover = evaluateResourcePolicy({
+      now: 1_075_000,
+      config: splitCfg,
+      state: st,
+      autoscaledWorkerIds: [],
+      nodes: makeUnifiedNodes(55, 6, 12),
+    })
+    expect(decRecover.sandboxTargetGlobal).toBe(8)
+
+    // Shared-host mode (separateSandboxHost=false): when containers have calm containerCpuPct (20%/40%)
+    // with dedicated CPU caps while host CPU spikes to 86%, tick 1 MUST block Light/Heavy expansion,
+    // tick 2 enters sustained contention and steps down, and tick 3 respects the 30s step-down cooldown (P1-3)
+    const sharedCfg = readDefaultAutoscaleConfig({ DSH_AUTOSCALE_SEPARATE_SANDBOX_HOST: 'false' })
+    const makeSharedNodes = (hostCpu: number, heavySlots: number, lightSlots = 16, lightQueued = 12) => [
+      makeHb({ nodeId: 'worker-1', nodeRole: 'worker', cpuCores: 8, cpuPct: hostCpu, memPct: 45, eventLoopP99Ms: 12 }),
+      makeHb({
+        nodeId: 'sandbox-heavy-1',
+        nodeRole: 'sandbox',
+        sandboxProfile: 'heavy',
+        cpuCores: 8,
+        cpuPct: hostCpu,
+        containerCpuPct: 40,
+        containerCpuLimitCores: 4,
+        memPct: 45,
+        containerMemUsedMb: 1000,
+        containerMemLimitMb: 8192,
+        activeSandboxes: heavySlots,
+        sandboxQueued: 8,
+        metadata: {
+          sandboxProfile: 'heavy',
+          limits: { maxConcurrentGlobal: heavySlots, maxConcurrentPerUser: 2, maxQueuedGlobal: 48 },
+        },
+      }),
+      makeHb({
+        nodeId: 'sandbox-light-1',
+        nodeRole: 'sandbox',
+        sandboxProfile: 'light',
+        cpuCores: 8,
+        cpuPct: hostCpu,
+        containerCpuPct: 20,
+        containerCpuLimitCores: 2,
+        memPct: 45,
+        containerMemUsedMb: 400,
+        containerMemLimitMb: 2048,
+        activeSandboxes: lightSlots,
+        sandboxQueued: lightQueued,
+        metadata: {
+          sandboxProfile: 'light',
+          limits: { maxConcurrentGlobal: lightSlots, maxConcurrentPerUser: 4, maxQueuedGlobal: 48 },
+        },
+      }),
+    ]
+    const sharedTick1 = evaluateResourcePolicy({
+      now: 3_000_000,
+      config: sharedCfg,
+      state: createInitialPolicyState(),
+      autoscaledWorkerIds: [],
+      nodes: makeSharedNodes(86, 8, 16, 12),
+    })
+    expect(sharedTick1.lightSandboxTargetGlobal).toBeNull()
+    expect(sharedTick1.sandboxTargetGlobal).toBeNull()
+
+    const sharedTick2 = evaluateResourcePolicy({
+      now: 3_005_000,
+      config: sharedCfg,
+      state: sharedTick1.nextState,
+      autoscaledWorkerIds: [],
+      nodes: makeSharedNodes(86, 8, 16, 12),
+    })
+    expect(sharedTick2.regime).toBe('contention')
+    expect(sharedTick2.sandboxTargetGlobal).toBe(6)
+    expect(sharedTick2.lightSandboxTargetGlobal).toBe(12)
+    expect(sharedTick2.nextState.lastSandboxAdjustAt).toBe(3_005_000)
+    expect(sharedTick2.nextState.lastLightSandboxAdjustAt).toBe(3_005_000)
+
+    // 10s later under continued contention -> MUST respect 30s step-down cooldown (no rapid 6 -> 4 or 16 -> 12)
+    const sharedTick3 = evaluateResourcePolicy({
+      now: 3_015_000,
+      config: sharedCfg,
+      state: sharedTick2.nextState,
+      autoscaledWorkerIds: [],
+      nodes: makeSharedNodes(86, 6, 16, 0),
+    })
+    expect(sharedTick3.sandboxTargetGlobal).toBeNull()
+    expect(sharedTick3.lightSandboxTargetGlobal).toBeNull()
+
+    // Round-2 P1 regression: Shared-Host tick-1 moderate host RAM (85%) or host CPU (86% WITHOUT dedicated container CPU cap)
+    // MUST NOT bypass hostContentionConsecutiveTicks debounce via REGIME 2.5 or computeLightTarget, nor un-throttle bootLimit!
+    const makeSharedUnpinnedNodes = (hostCpu: number, hostMem: number, containerMemMb = 1000) => [
+      makeHb({
+        nodeId: 'worker-1',
+        nodeRole: 'worker',
+        cpuCores: 8,
+        cpuPct: hostCpu,
+        memPct: hostMem,
+        eventLoopP99Ms: 12,
+        metadata: { maxConcurrentBoots: 1 },
+      }),
+      makeHb({
+        nodeId: 'sandbox-heavy-1',
+        nodeRole: 'sandbox',
+        sandboxProfile: 'heavy',
+        cpuCores: 8,
+        cpuPct: hostCpu,
+        memPct: hostMem,
+        containerMemUsedMb: containerMemMb,
+        containerMemLimitMb: 8192,
+        activeSandboxes: 8,
+        sandboxQueued: 8,
+        metadata: {
+          sandboxProfile: 'heavy',
+          limits: { maxConcurrentGlobal: 8, maxConcurrentPerUser: 2, maxQueuedGlobal: 48 },
+        },
+      }),
+      makeHb({
+        nodeId: 'sandbox-light-1',
+        nodeRole: 'sandbox',
+        sandboxProfile: 'light',
+        cpuCores: 8,
+        cpuPct: hostCpu,
+        memPct: hostMem,
+        containerMemUsedMb: 200,
+        containerMemLimitMb: 2048,
+        activeSandboxes: 16,
+        sandboxQueued: 8,
+        metadata: {
+          sandboxProfile: 'light',
+          limits: { maxConcurrentGlobal: 16, maxConcurrentPerUser: 4, maxQueuedGlobal: 48 },
+        },
+      }),
+    ]
+    const sharedRamTick1 = evaluateResourcePolicy({
+      now: 3_100_000,
+      config: sharedCfg,
+      state: createInitialPolicyState(),
+      autoscaledWorkerIds: [],
+      nodes: makeSharedUnpinnedNodes(30, 85, 1000),
+    })
+    expect(sharedRamTick1.regime).toBe('balanced')
+    expect(sharedRamTick1.sandboxTargetGlobal).toBeNull()
+    expect(sharedRamTick1.lightSandboxTargetGlobal).toBeNull()
+    expect(sharedRamTick1.workerBootLimit).toBeNull()
+    expect(sharedRamTick1.nextState.hostContentionTicks).toBe(1)
+
+    const sharedCpuNoCapTick1 = evaluateResourcePolicy({
+      now: 3_110_000,
+      config: sharedCfg,
+      state: createInitialPolicyState(),
+      autoscaledWorkerIds: [],
+      nodes: makeSharedUnpinnedNodes(86, 40, 1000),
+    })
+    expect(sharedCpuNoCapTick1.regime).toBe('balanced')
+    expect(sharedCpuNoCapTick1.sandboxTargetGlobal).toBeNull()
+    expect(sharedCpuNoCapTick1.lightSandboxTargetGlobal).toBeNull()
+    expect(sharedCpuNoCapTick1.workerBootLimit).toBeNull()
+
+    // Tick 2 sustained unpinned host CPU=86% -> now enters contention and contracts cleanly
+    const sharedCpuNoCapTick2 = evaluateResourcePolicy({
+      now: 3_115_000,
+      config: sharedCfg,
+      state: sharedCpuNoCapTick1.nextState,
+      autoscaledWorkerIds: [],
+      nodes: makeSharedUnpinnedNodes(86, 40, 1000),
+    })
+    expect(sharedCpuNoCapTick2.regime).toBe('contention')
+    expect(sharedCpuNoCapTick2.sandboxTargetGlobal).toBe(6)
+    expect(sharedCpuNoCapTick2.lightSandboxTargetGlobal).toBe(12)
+
+    // Genuine container-local working-set RAM overload (85.4%) with calm host RAM (40%) STILL contracts immediately via REGIME 2.5
+    const sharedContainerRamHot = evaluateResourcePolicy({
+      now: 3_120_000,
+      config: sharedCfg,
+      state: createInitialPolicyState(),
+      autoscaledWorkerIds: [],
+      nodes: makeSharedUnpinnedNodes(30, 40, 7000),
+    })
+    expect(sharedContainerRamHot.regime).toBe('sandbox_pressure')
+    expect(sharedContainerRamHot.sandboxTargetGlobal).toBe(6)
+
+    // Round-3 P2-1 regression: Shared-Host REGIME 2 (busy worker elP99=95ms) STILL contracts primary sandbox on container-local RAM overload
+    const sharedRegime2Hot = makeSharedUnpinnedNodes(30, 40, 7000)
+    sharedRegime2Hot[0]!.eventLoopP99Ms = 95
+    const sharedRegime2Dec = evaluateResourcePolicy({
+      now: 3_125_000,
+      config: sharedCfg,
+      state: createInitialPolicyState(),
+      autoscaledWorkerIds: [],
+      nodes: sharedRegime2Hot,
+    })
+    expect(sharedRegime2Dec.regime).toBe('worker_pressure')
+    expect(sharedRegime2Dec.sandboxTargetGlobal).toBe(6)
+
+    // Round-2 P2 regression: Custom low hostContentionMemPct=65 -> expandContainerMemCap=55 blocks expansion at 60% container RAM
+    const lowMemCfg = { ...splitCfg, hostContentionMemPct: 65 }
+    const lowMemNodes = makeUnifiedNodes(40, 8, 12, 35, 8)
+    lowMemNodes[1]!.containerMemUsedMb = 8000 // 8000 / 13312 = 60.1% (> 55% deadband, < 65% threshold)
+    const lowMemDec = evaluateResourcePolicy({
+      now: 3_200_000,
+      config: lowMemCfg,
+      state: createInitialPolicyState(),
+      autoscaledWorkerIds: [],
+      nodes: lowMemNodes,
+    })
+    expect(lowMemDec.sandboxTargetGlobal).toBeNull()
+
+    // ClusterResourceCoordinator: updateConfig clamping + tickOnce() rollback on publishControl failure (P1-4)
+    let publishCalls = 0
+    const mockNodes = makeUnifiedNodes(85, 8, 12)
+    const mockBus = {
+      listLiveNodes: async () => mockNodes,
+      publishControl: async () => {
+        publishCalls++
+        if (publishCalls === 1) throw new Error('redis transient disconnect')
+      },
+      removeNode: async () => {},
+    } as unknown as RedisClusterBus
+    const mockScaler = {
+      isAvailable: async () => ({ available: false, socketPath: '/var/run/docker.sock', reason: 'mock' }),
+      listAutoscaledWorkers: async () => [],
+      detectDriftedWorkers: async () => [],
+    }
+    const coord = new ClusterResourceCoordinator({
+      bus: mockBus,
+      store: { recordAudit: async () => {} } as never,
+      scaler: mockScaler as never,
+      controlPlaneNodeId: 'cp-test',
+      initialConfig: { separateSandboxHost: true },
+    })
+    const clamped = coord.updateConfig({
+      hostContentionConsecutiveTicks: 99,
+      sandboxAdjustUpCooldownMs: 100,
+      sandboxAdjustDownCooldownMs: 9_999_999,
+    })
+    expect(clamped.hostContentionConsecutiveTicks).toBe(10)
+    expect(clamped.sandboxAdjustUpCooldownMs).toBe(5_000)
+    expect(clamped.sandboxAdjustDownCooldownMs).toBe(600_000)
+    coord.updateConfig({
+      hostContentionConsecutiveTicks: 2,
+      sandboxContentionConsecutiveTicks: 3,
+      sandboxAdjustUpCooldownMs: 60_000,
+      sandboxAdjustDownCooldownMs: 30_000,
+    })
+    await coord.tickOnce()
+    await coord.tickOnce()
+    const tick3 = await coord.tickOnce()
+    expect(tick3.sandboxTargetGlobal).toBe(6)
+    expect(publishCalls).toBe(1)
+    const statusAfterFail = await coord.getStatus(false)
+    expect(statusAfterFail.recentActions[0]?.ok).toBe(false)
+    // Because tick 3 rolled back lastSandboxAdjustAt, tick 4 immediately retries instead of stalling 30s!
+    const tick4 = await coord.tickOnce()
+    expect(tick4.sandboxTargetGlobal).toBe(6)
+    expect(publishCalls).toBe(2)
+    const statusAfterRetry = await coord.getStatus(false)
+    expect(statusAfterRetry.recentActions[0]?.ok).toBe(true)
+
+    // 10C. AppVM single-frame RAM blip (86.9%) MUST NOT clamp bootLimit=1; 2 consecutive ticks OR >=92% acute DOES!
+    const blip1 = evaluateResourcePolicy({
+      now: 2_000_000,
+      config: splitCfg,
+      state: createInitialPolicyState(),
+      autoscaledWorkerIds: [],
+      nodes: makeUnifiedNodes(40, 8, 0, 86.9, 0),
+    })
+    expect(blip1.regime).toBe('balanced')
+    expect(blip1.workerBootLimit).toBeNull()
+    expect(blip1.nextState.hostContentionTicks).toBe(1)
+
+    // Tick 2: sustained 86.9% RAM -> now enters contention and clamps bootLimit=1
+    const sustainedRam = evaluateResourcePolicy({
+      now: 2_005_000,
+      config: splitCfg,
+      state: blip1.nextState,
+      autoscaledWorkerIds: [],
+      nodes: makeUnifiedNodes(40, 8, 0, 86.9, 0),
+    })
+    expect(sustainedRam.regime).toBe('contention')
+    expect(sustainedRam.workerBootLimit).toBe(1)
+
+    // Acute 94% RAM -> enters contention IMMEDIATELY on tick 1
+    const acuteRam = evaluateResourcePolicy({
+      now: 2_010_000,
+      config: splitCfg,
+      state: createInitialPolicyState(),
+      autoscaledWorkerIds: [],
+      nodes: makeUnifiedNodes(40, 8, 0, 94, 0),
+    })
+    expect(acuteRam.regime).toBe('contention')
+    expect(acuteRam.workerBootLimit).toBe(1)
+
+    // 10D. computeDirSizeMb TTL cache + non-poisoning on root ENOENT (P2-2),
+    // summarizeSandboxPools.totalRejectedPressure (P2-3), computeSandboxHealthDelta counter-reset invariants (P1-1),
+    // and per-class Prometheus gauges + unified benchmark wiring (P1-2)
+    const dirProbe = await makeTempDir('dsh-dirsize-cache-')
+    const dirProbeExpire = await makeTempDir('dsh-dirsize-expire-')
+    await fs.writeFile(path.join(dirProbe, 'a.bin'), Buffer.alloc(256 * 1024, 1))
+    await fs.writeFile(path.join(dirProbeExpire, 'c.bin'), Buffer.alloc(512 * 1024, 3))
+    const prevTtlEnv = process.env.DSH_CP_INVENTORY_CACHE_TTL_MS
+    try {
+      process.env.DSH_CP_INVENTORY_CACHE_TTL_MS = '60000'
+      const firstMb = await computeDirSizeMb(dirProbe)
+      expect(firstMb).toBe(0.25)
+      // Add another 256 KiB while TTL is active -> cached value returned without re-walking
+      await fs.writeFile(path.join(dirProbe, 'b.bin'), Buffer.alloc(256 * 1024, 2))
+      expect(await computeDirSizeMb(dirProbe)).toBe(0.25)
+      // TTL=0 bypasses cache -> sees updated 0.5 MB
+      process.env.DSH_CP_INVENTORY_CACHE_TTL_MS = '0'
+      expect(await computeDirSizeMb(dirProbe)).toBe(0.5)
+      // Prime a fresh dir with short 25ms TTL, let TTL expire, delete rootDir -> root ENOENT MUST NOT poison cache with 0 MB!
+      process.env.DSH_CP_INVENTORY_CACHE_TTL_MS = '25'
+      expect(await computeDirSizeMb(dirProbeExpire)).toBe(0.5)
+      await new Promise((r) => setTimeout(r, 45))
+      await fs.rm(dirProbeExpire, { recursive: true, force: true })
+      process.env.DSH_CP_INVENTORY_CACHE_TTL_MS = '60000'
+      expect(await computeDirSizeMb(dirProbeExpire)).toBe(0.5)
+      // Brand-new missing dir returns 0 and does not throw
+      expect(await computeDirSizeMb(path.join(dirProbeExpire, 'never-existed'))).toBe(0)
+    } finally {
+      if (prevTtlEnv === undefined) delete process.env.DSH_CP_INVENTORY_CACHE_TTL_MS
+      else process.env.DSH_CP_INVENTORY_CACHE_TTL_MS = prevTtlEnv
+    }
+
+    const poolSummary = summarizeSandboxPools(makeUnifiedNodes(45, 8, 4))
+    expect(poolSummary.unified.totalRejectedPressure).toBe(7)
+    expect(poolSummary.totalRejectedPressure).toBe(7)
+
+    // computeSandboxHealthDelta: normal monotonic run including rejectedPressure
+    const monotonicHealth = computeSandboxHealthDelta(
+      { admitted: 10, completed: 8, exitedNonZero: 2, execInfraFailed: 0, infraFailed: 1, timedOut: 1, rejectedFull: 5, rejectedPressure: 2 },
+      { admitted: 110, completed: 88, exitedNonZero: 22, execInfraFailed: 2, infraFailed: 13, timedOut: 11, rejectedFull: 25, rejectedPressure: 12 },
+    )
+    expect(monotonicHealth.rejectedFull).toBe(20)
+    expect(monotonicHealth.rejectedPressure).toBe(10)
+    expect(monotonicHealth.rejected429).toBe(30)
+    expect(monotonicHealth.timedOut).toBe(10)
+    expect(monotonicHealth.execInfraFailed).toBe(2)
+    expect(monotonicHealth.infraFailed).toBe(12)
+    expect(monotonicHealth.execInfraHealthPct).toBe(98.04)
+    expect(monotonicHealth.admissionHealthPct).toBe(70.42)
+    expect(monotonicHealth.backpressureRatePct).toBe(28.17)
+    expect(monotonicHealth.admissionHealthPct).toBeLessThanOrEqual(monotonicHealth.execInfraHealthPct)
+
+    // computeSandboxHealthDelta: counter reset across runner restart MUST preserve invariants (P1-1)
+    const resetHealth = computeSandboxHealthDelta(
+      { admitted: 500, completed: 400, exitedNonZero: 40, execInfraFailed: 50, infraFailed: 60, timedOut: 10, rejectedFull: 100, rejectedPressure: 20 },
+      { admitted: 30, completed: 10, exitedNonZero: 5, execInfraFailed: 5, infraFailed: 25, timedOut: 20, rejectedFull: 5, rejectedPressure: 25 },
+    )
+    expect(resetHealth.infraFailed).toBe(resetHealth.execInfraFailed + resetHealth.timedOut)
+    expect(resetHealth.rejected429).toBe(resetHealth.rejectedFull + resetHealth.rejectedPressure)
+    expect(resetHealth.admissionHealthPct).toBeLessThanOrEqual(resetHealth.execInfraHealthPct)
+    expect(resetHealth.backpressureRatePct).toBeGreaterThanOrEqual(0)
+    expect(resetHealth.backpressureRatePct).toBeLessThanOrEqual(100)
+
+    const promText = renderPrometheusMetrics(makeUnifiedNodes(45, 8, 4), {
+      config: splitCfg,
+      regime: 'balanced',
+      dockerScaler: { available: false, socketPath: '/var/run/docker.sock', reason: 'test' },
+      autoscaledWorkers: [],
+      lastTickAt: new Date().toISOString(),
+      lastDecision: null,
+      inFlightScaleOp: null,
+      recentActions: [],
+    })
+    expect(promText).toContain('dsh_sandbox_class_running{node="sandbox-runner-1",class="fast"} 2')
+    expect(promText).toContain('dsh_sandbox_class_capacity{node="sandbox-runner-1",class="fast"} 32')
+    expect(promText).toContain('dsh_sandbox_class_running{node="sandbox-runner-1",class="batch"} 8')
+    expect(promText).toContain('dsh_sandbox_class_queued{node="sandbox-runner-1",class="batch"} 4')
+    expect(promText).toContain('dsh_sandbox_class_capacity{node="sandbox-runner-1",class="background"} 16')
+
+    const benchSrc = await fs.readFile(path.resolve(process.cwd(), 'benchmarks/cluster-e2e-load.ts'), 'utf8')
+    expect(benchSrc).toContain('sbx.pools?.unified')
+    expect(benchSrc).toContain('sbx.pools?.execClasses')
+    expect(benchSrc).toContain('computeSandboxHealthDelta(')
+    expect(benchSrc).toContain('totalRejectedPressure')
+    expect(benchSrc).toContain('UNIFIED')
+    expect(benchSrc).toContain('execInfraErr=')
+  }, 30_000)
 })

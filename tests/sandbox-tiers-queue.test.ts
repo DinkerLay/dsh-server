@@ -733,8 +733,10 @@ describe('Sandbox Light/Heavy Tiers, Per-User RR Fair Queue, Spillover & Legacy 
         allowNetwork: false,
       },
     })
-    expect(rejected429.code).toBe(126)
+    expect(rejected429.code).toBe(75)
     expect(rejected429.stderr).toContain('429')
+    expect(rejected429.stderr).toContain('dsh-sandbox-busy:')
+    expect(rejected429.stderr).not.toContain('dsh-sandbox-proxy:')
     const fullAfter = await fetchRunnerHealth(fullPort)
     expect(fullAfter.totalRejectedFull).toBe(fullBefore.totalRejectedFull + 1)
     await holdFull

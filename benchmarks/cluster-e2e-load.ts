@@ -34,6 +34,7 @@ import {
   type TimeoutMode,
 } from './adaptive-timeout.js'
 import {
+  computeSandboxHealthDelta,
   computeTurnBucketDegradation,
   createStateStreamGuard,
   createTailWindowBuffer,
@@ -45,6 +46,7 @@ import {
   resolveSseIntegrityPreflight,
   shouldRecordSteadyStateConcurrencySample,
   verifyTurnSseIntegrity,
+  type SandboxCounterSnapshot,
   type TailWindowBuffer,
   type TurnLatencySample,
 } from './long-horizon-metrics.js'
@@ -1732,53 +1734,55 @@ async function main() {
   let polling = false
   let pollLoop: Promise<void> = Promise.resolve()
 
-  interface SandboxCounterSnapshot {
-    admitted: number
-    completed: number
-    exitedNonZero: number
-    infraFailed: number
-    timedOut: number
-    rejectedFull: number
-  }
   const zeroSbxSnapshot = (): SandboxCounterSnapshot => ({
     admitted: 0,
     completed: 0,
     exitedNonZero: 0,
+    execInfraFailed: 0,
     infraFailed: 0,
     timedOut: 0,
     rejectedFull: 0,
+    rejectedPressure: 0,
   })
   const readSandboxOutcomeSnapshot = async (): Promise<SandboxCounterSnapshot> => {
     try {
+      interface PoolCounterShape {
+        totalAdmitted?: number
+        totalCompleted?: number
+        totalExitedNonZero?: number
+        totalExecInfraFailed?: number
+        totalInfraFailed?: number
+        totalTimedOut?: number
+        totalRejectedFull?: number
+        totalRejectedPressure?: number
+      }
       const sbx = await opsApi<{
         pools?: {
-          light?: {
-            totalAdmitted?: number
-            totalCompleted?: number
-            totalExitedNonZero?: number
-            totalInfraFailed?: number
-            totalTimedOut?: number
-            totalRejectedFull?: number
-          }
-          heavy?: {
-            totalAdmitted?: number
-            totalCompleted?: number
-            totalExitedNonZero?: number
-            totalInfraFailed?: number
-            totalTimedOut?: number
-            totalRejectedFull?: number
-          }
+          light?: PoolCounterShape
+          heavy?: PoolCounterShape
+          unified?: PoolCounterShape
         }
       }>(args.opsUrl, adminToken, 'sandboxes')
-      const l = sbx.pools?.light
-      const h = sbx.pools?.heavy
+      const tiers = [sbx.pools?.light, sbx.pools?.heavy, sbx.pools?.unified].filter(
+        (t): t is PoolCounterShape => Boolean(t),
+      )
+      const sum = (pick: (t: PoolCounterShape) => number | undefined): number =>
+        tiers.reduce((acc, t) => acc + (pick(t) ?? 0), 0)
+      const timedOut = sum((t) => t.totalTimedOut)
+      const infraFailed = sum((t) => t.totalInfraFailed)
+      const execInfraFailed = tiers.reduce(
+        (acc, t) => acc + (t.totalExecInfraFailed ?? Math.max(0, (t.totalInfraFailed ?? 0) - (t.totalTimedOut ?? 0))),
+        0,
+      )
       return {
-        admitted: (l?.totalAdmitted ?? 0) + (h?.totalAdmitted ?? 0),
-        completed: (l?.totalCompleted ?? 0) + (h?.totalCompleted ?? 0),
-        exitedNonZero: (l?.totalExitedNonZero ?? 0) + (h?.totalExitedNonZero ?? 0),
-        infraFailed: (l?.totalInfraFailed ?? 0) + (h?.totalInfraFailed ?? 0),
-        timedOut: (l?.totalTimedOut ?? 0) + (h?.totalTimedOut ?? 0),
-        rejectedFull: (l?.totalRejectedFull ?? 0) + (h?.totalRejectedFull ?? 0),
+        admitted: sum((t) => t.totalAdmitted),
+        completed: sum((t) => t.totalCompleted),
+        exitedNonZero: sum((t) => t.totalExitedNonZero),
+        execInfraFailed,
+        infraFailed,
+        timedOut,
+        rejectedFull: sum((t) => t.totalRejectedFull),
+        rejectedPressure: sum((t) => t.totalRejectedPressure),
       }
     } catch {
       return zeroSbxSnapshot()
@@ -1786,6 +1790,29 @@ async function main() {
   }
   let sbxCountersBefore = zeroSbxSnapshot()
   let sbxCountersAfter = zeroSbxSnapshot()
+
+  const emptyPoolTotal = () => ({
+    nodes: 0,
+    capacity: 0,
+    admitted: 0,
+    completed: 0,
+    exitedNonZero: 0,
+    execInfraFailed: 0,
+    infraFailed: 0,
+    queuedTotal: 0,
+    timedOut: 0,
+    rejectedFull: 0,
+    rejectedPressure: 0,
+  })
+  const emptyExecClassTotal = () => ({
+    capacity: 0,
+    peakRunning: 0,
+    peakQueued: 0,
+    peakQueueWaitP95Ms: 0,
+    admitted: 0,
+    timedOut: 0,
+    rejectedFull: 0,
+  })
 
   const telemetry = {
     samples: 0,
@@ -1813,31 +1840,21 @@ async function main() {
     peakLightQueued: 0,
     peakHeavyRunning: 0,
     peakHeavyQueued: 0,
+    seenUnifiedPool: false,
+    peakUnifiedRunning: 0,
+    peakUnifiedQueued: 0,
     peakLightQueueWaitP95Ms: 0,
     peakHeavyQueueWaitP95Ms: 0,
+    peakUnifiedQueueWaitP95Ms: 0,
     sandboxPoolTotals: {
-      light: {
-        nodes: 0,
-        capacity: 0,
-        admitted: 0,
-        completed: 0,
-        exitedNonZero: 0,
-        infraFailed: 0,
-        queuedTotal: 0,
-        timedOut: 0,
-        rejectedFull: 0,
-      },
-      heavy: {
-        nodes: 0,
-        capacity: 0,
-        admitted: 0,
-        completed: 0,
-        exitedNonZero: 0,
-        infraFailed: 0,
-        queuedTotal: 0,
-        timedOut: 0,
-        rejectedFull: 0,
-      },
+      light: emptyPoolTotal(),
+      heavy: emptyPoolTotal(),
+      unified: emptyPoolTotal(),
+    },
+    sandboxExecClassTotals: {
+      fast: emptyExecClassTotal(),
+      batch: emptyExecClassTotal(),
+      background: emptyExecClassTotal(),
     },
     peakMockActiveStreams: 0,
     workerRssByNode: {} as Record<string, number>,
@@ -2100,10 +2117,12 @@ async function main() {
                   totalAdmitted?: number
                   totalCompleted?: number
                   totalExitedNonZero?: number
+                  totalExecInfraFailed?: number
                   totalInfraFailed?: number
                   totalQueued?: number
                   totalTimedOut: number
                   totalRejectedFull: number
+                  totalRejectedPressure?: number
                 }
                 heavy?: {
                   onlineNodes: number
@@ -2114,11 +2133,41 @@ async function main() {
                   totalAdmitted?: number
                   totalCompleted?: number
                   totalExitedNonZero?: number
+                  totalExecInfraFailed?: number
                   totalInfraFailed?: number
                   totalQueued?: number
                   totalTimedOut: number
                   totalRejectedFull: number
+                  totalRejectedPressure?: number
                 }
+                unified?: {
+                  onlineNodes: number
+                  running: number
+                  capacity: number
+                  queued: number
+                  queueWaitP95Ms: number
+                  totalAdmitted?: number
+                  totalCompleted?: number
+                  totalExitedNonZero?: number
+                  totalExecInfraFailed?: number
+                  totalInfraFailed?: number
+                  totalQueued?: number
+                  totalTimedOut: number
+                  totalRejectedFull: number
+                  totalRejectedPressure?: number
+                }
+                execClasses?: Record<
+                  'fast' | 'batch' | 'background',
+                  {
+                    running: number
+                    capacity: number
+                    queued: number
+                    queueWaitP95Ms: number
+                    totalAdmitted?: number
+                    totalTimedOut?: number
+                    totalRejectedFull?: number
+                  }
+                >
               }
               nodes: Array<{ activeSandboxes: number; sandboxQueued: number; sandboxProfile?: string }>
             }>(
@@ -2169,6 +2218,11 @@ async function main() {
           let curLightQ = 0
           let curHeavyRun = 0
           let curHeavyQ = 0
+          let curUnifiedRun = 0
+          let curUnifiedQ = 0
+          let curFastRun = 0
+          let curBatchRun = 0
+          let curBgRun = 0
           for (const n of cl.nodes) {
             const hostCpu = Number(n.cpuPct) || 0
             const hostMem = Number(n.memPct) || 0
@@ -2238,17 +2292,25 @@ async function main() {
               telemetry.peakLightQueueWaitP95Ms,
               sbx.pools.light.queueWaitP95Ms || 0,
             )
-            telemetry.sandboxPoolTotals.light = {
-              nodes: sbx.pools.light.onlineNodes,
-              capacity: sbx.pools.light.capacity,
-              admitted: sbx.pools.light.totalAdmitted ?? 0,
-              completed: sbx.pools.light.totalCompleted ?? 0,
-              exitedNonZero: sbx.pools.light.totalExitedNonZero ?? 0,
-              infraFailed: sbx.pools.light.totalInfraFailed ?? 0,
-              queuedTotal: sbx.pools.light.totalQueued ?? 0,
-              timedOut: sbx.pools.light.totalTimedOut,
-              rejectedFull: sbx.pools.light.totalRejectedFull,
-            }
+            const prevLight = telemetry.sandboxPoolTotals.light
+            telemetry.sandboxPoolTotals.light =
+              sbx.pools.light.onlineNodes > 0
+                ? {
+                    nodes: sbx.pools.light.onlineNodes,
+                    capacity: sbx.pools.light.capacity,
+                    admitted: sbx.pools.light.totalAdmitted ?? 0,
+                    completed: sbx.pools.light.totalCompleted ?? 0,
+                    exitedNonZero: sbx.pools.light.totalExitedNonZero ?? 0,
+                    execInfraFailed:
+                      sbx.pools.light.totalExecInfraFailed ??
+                      Math.max(0, (sbx.pools.light.totalInfraFailed ?? 0) - sbx.pools.light.totalTimedOut),
+                    infraFailed: sbx.pools.light.totalInfraFailed ?? 0,
+                    queuedTotal: sbx.pools.light.totalQueued ?? 0,
+                    timedOut: sbx.pools.light.totalTimedOut,
+                    rejectedFull: sbx.pools.light.totalRejectedFull,
+                    rejectedPressure: sbx.pools.light.totalRejectedPressure ?? 0,
+                  }
+                : { ...prevLight, nodes: 0, capacity: 0 }
           }
           if (sbx.pools?.heavy) {
             curHeavyRun = sbx.pools.heavy.running
@@ -2259,16 +2321,76 @@ async function main() {
               telemetry.peakHeavyQueueWaitP95Ms,
               sbx.pools.heavy.queueWaitP95Ms || 0,
             )
-            telemetry.sandboxPoolTotals.heavy = {
-              nodes: sbx.pools.heavy.onlineNodes,
-              capacity: sbx.pools.heavy.capacity,
-              admitted: sbx.pools.heavy.totalAdmitted ?? 0,
-              completed: sbx.pools.heavy.totalCompleted ?? 0,
-              exitedNonZero: sbx.pools.heavy.totalExitedNonZero ?? 0,
-              infraFailed: sbx.pools.heavy.totalInfraFailed ?? 0,
-              queuedTotal: sbx.pools.heavy.totalQueued ?? 0,
-              timedOut: sbx.pools.heavy.totalTimedOut,
-              rejectedFull: sbx.pools.heavy.totalRejectedFull,
+            const prevHeavy = telemetry.sandboxPoolTotals.heavy
+            telemetry.sandboxPoolTotals.heavy =
+              sbx.pools.heavy.onlineNodes > 0
+                ? {
+                    nodes: sbx.pools.heavy.onlineNodes,
+                    capacity: sbx.pools.heavy.capacity,
+                    admitted: sbx.pools.heavy.totalAdmitted ?? 0,
+                    completed: sbx.pools.heavy.totalCompleted ?? 0,
+                    exitedNonZero: sbx.pools.heavy.totalExitedNonZero ?? 0,
+                    execInfraFailed:
+                      sbx.pools.heavy.totalExecInfraFailed ??
+                      Math.max(0, (sbx.pools.heavy.totalInfraFailed ?? 0) - sbx.pools.heavy.totalTimedOut),
+                    infraFailed: sbx.pools.heavy.totalInfraFailed ?? 0,
+                    queuedTotal: sbx.pools.heavy.totalQueued ?? 0,
+                    timedOut: sbx.pools.heavy.totalTimedOut,
+                    rejectedFull: sbx.pools.heavy.totalRejectedFull,
+                    rejectedPressure: sbx.pools.heavy.totalRejectedPressure ?? 0,
+                  }
+                : { ...prevHeavy, nodes: 0, capacity: 0 }
+          }
+          if (sbx.pools?.unified) {
+            curUnifiedRun = sbx.pools.unified.running
+            curUnifiedQ = sbx.pools.unified.queued
+            if (sbx.pools.unified.onlineNodes > 0 || (sbx.pools.unified.totalAdmitted ?? 0) > 0 || curUnifiedRun > 0) {
+              telemetry.seenUnifiedPool = true
+            }
+            telemetry.peakUnifiedRunning = Math.max(telemetry.peakUnifiedRunning, curUnifiedRun)
+            telemetry.peakUnifiedQueued = Math.max(telemetry.peakUnifiedQueued, curUnifiedQ)
+            telemetry.peakUnifiedQueueWaitP95Ms = Math.max(
+              telemetry.peakUnifiedQueueWaitP95Ms,
+              sbx.pools.unified.queueWaitP95Ms || 0,
+            )
+            const prevUnified = telemetry.sandboxPoolTotals.unified
+            telemetry.sandboxPoolTotals.unified =
+              sbx.pools.unified.onlineNodes > 0
+                ? {
+                    nodes: sbx.pools.unified.onlineNodes,
+                    capacity: sbx.pools.unified.capacity,
+                    admitted: sbx.pools.unified.totalAdmitted ?? 0,
+                    completed: sbx.pools.unified.totalCompleted ?? 0,
+                    exitedNonZero: sbx.pools.unified.totalExitedNonZero ?? 0,
+                    execInfraFailed:
+                      sbx.pools.unified.totalExecInfraFailed ??
+                      Math.max(0, (sbx.pools.unified.totalInfraFailed ?? 0) - sbx.pools.unified.totalTimedOut),
+                    infraFailed: sbx.pools.unified.totalInfraFailed ?? 0,
+                    queuedTotal: sbx.pools.unified.totalQueued ?? 0,
+                    timedOut: sbx.pools.unified.totalTimedOut,
+                    rejectedFull: sbx.pools.unified.totalRejectedFull,
+                    rejectedPressure: sbx.pools.unified.totalRejectedPressure ?? 0,
+                  }
+                : { ...prevUnified, nodes: 0, capacity: 0 }
+          }
+          if (sbx.pools?.execClasses) {
+            curFastRun = sbx.pools.execClasses.fast?.running ?? 0
+            curBatchRun = sbx.pools.execClasses.batch?.running ?? 0
+            curBgRun = sbx.pools.execClasses.background?.running ?? 0
+            const unifiedOnline = (sbx.pools.unified?.onlineNodes ?? 0) > 0
+            for (const cls of ['fast', 'batch', 'background'] as const) {
+              const lane = sbx.pools.execClasses[cls]
+              if (!lane) continue
+              const dst = telemetry.sandboxExecClassTotals[cls]
+              dst.capacity = lane.capacity
+              dst.peakRunning = Math.max(dst.peakRunning, lane.running)
+              dst.peakQueued = Math.max(dst.peakQueued, lane.queued)
+              dst.peakQueueWaitP95Ms = Math.max(dst.peakQueueWaitP95Ms, lane.queueWaitP95Ms || 0)
+              if (unifiedOnline) {
+                dst.admitted = lane.totalAdmitted ?? 0
+                dst.timedOut = lane.totalTimedOut ?? 0
+                dst.rejectedFull = lane.totalRejectedFull ?? 0
+              }
             }
           }
           if (mh) {
@@ -2309,16 +2431,35 @@ async function main() {
             lastProgressLogAt = nowMs
             const passNow = allResults.filter((r) => r.passed).length
             const pctNow = allResults.length > 0 ? Math.round((passNow / allResults.length) * 1000) / 10 : 100
+            const hasUnified =
+              telemetry.seenUnifiedPool ||
+              telemetry.sandboxPoolTotals.unified.nodes > 0 ||
+              telemetry.sandboxPoolTotals.unified.admitted > 0 ||
+              telemetry.peakUnifiedRunning > 0
+            const sbxPoolParts: string[] = []
+            if (hasUnified) {
+              sbxPoolParts.push(`U:${curUnifiedRun}q${curUnifiedQ}[F:${curFastRun} B:${curBatchRun} BG:${curBgRun}]`)
+              if (telemetry.sandboxPoolTotals.light.nodes > 0) sbxPoolParts.push(`L:${curLightRun}q${curLightQ}`)
+              if (telemetry.sandboxPoolTotals.heavy.nodes > 0) sbxPoolParts.push(`H:${curHeavyRun}q${curHeavyQ}`)
+            } else {
+              sbxPoolParts.push(`L:${curLightRun}q${curLightQ}`, `H:${curHeavyRun}q${curHeavyQ}`)
+            }
+            const sbxPoolSummary = sbxPoolParts.join(' ')
             if (isSoak) {
               const elSec = Math.round(elapsedMs / 1000)
-              const infraErrDelta =
-                Math.max(0, telemetry.sandboxPoolTotals.light.infraFailed + telemetry.sandboxPoolTotals.heavy.infraFailed - sbxCountersBefore.infraFailed)
+              const execInfraErrDelta = Math.max(
+                0,
+                telemetry.sandboxPoolTotals.light.execInfraFailed +
+                  telemetry.sandboxPoolTotals.heavy.execInfraFailed +
+                  telemetry.sandboxPoolTotals.unified.execInfraFailed -
+                  sbxCountersBefore.execInfraFailed,
+              )
               console.log(
-                `[soak] t=${elSec}/${soakDurationSec}s | done=${allResults.length} (pass=${passNow}/${pctNow}%, 503s=${totalGateway503Events}) | online=${activeOnlineUsersNow}/${soakOnlineUsers} rot=${totalUserRotations} | live=${liveRunning} turns=${activeTurnsCluster} (backoff=${inBackoffSessions}) | wRss=${curWorkerRssTotal}MB wEL99=${curWorkerEl99}ms | gwEL99=${curGwEl99}ms | appVM=${curAppHostCpu}%/${curAppHostMem}% | sbxVM=${curSbxHostCpu}%/${curSbxHostMem}% (L:${curLightRun}q${curLightQ} H:${curHeavyRun}q${curHeavyQ} infraErr=${infraErrDelta})`,
+                `[soak] t=${elSec}/${soakDurationSec}s | done=${allResults.length} (pass=${passNow}/${pctNow}%, 503s=${totalGateway503Events}) | online=${activeOnlineUsersNow}/${soakOnlineUsers} rot=${totalUserRotations} | live=${liveRunning} turns=${activeTurnsCluster} (backoff=${inBackoffSessions}) | wRss=${curWorkerRssTotal}MB wEL99=${curWorkerEl99}ms | gwEL99=${curGwEl99}ms | appVM=${curAppHostCpu}%/${curAppHostMem}% | sbxVM=${curSbxHostCpu}%/${curSbxHostMem}% (${sbxPoolSummary} execInfraErr=${execInfraErrDelta})`,
               )
             } else {
               console.log(
-                `[progress] done=${allResults.length}/${totalScheduledTasks} (pass=${passNow}, 503s=${totalGateway503Events}) | live=${liveRunning} turns=${activeTurnsCluster} (backoff=${inBackoffSessions}) | gwCpu=${curGwCpu}% gwEL99=${curGwEl99}ms | appVM=${curAppHostCpu}%/${curAppHostMem}% | sbxVM=${curSbxHostCpu}%/${curSbxHostMem}% (L:${curLightRun}q${curLightQ} H:${curHeavyRun}q${curHeavyQ})`,
+                `[progress] done=${allResults.length}/${totalScheduledTasks} (pass=${passNow}, 503s=${totalGateway503Events}) | live=${liveRunning} turns=${activeTurnsCluster} (backoff=${inBackoffSessions}) | gwCpu=${curGwCpu}% gwEL99=${curGwEl99}ms | appVM=${curAppHostCpu}%/${curAppHostMem}% | sbxVM=${curSbxHostCpu}%/${curSbxHostMem}% (${sbxPoolSummary})`,
               )
             }
           }
@@ -2851,25 +2992,11 @@ async function main() {
     timeoutPolicy,
   )
 
-  const sbxDelta = {
-    admitted: Math.max(0, sbxCountersAfter.admitted - sbxCountersBefore.admitted),
-    completed: Math.max(0, sbxCountersAfter.completed - sbxCountersBefore.completed),
-    exitedNonZero: Math.max(0, sbxCountersAfter.exitedNonZero - sbxCountersBefore.exitedNonZero),
-    infraFailed: Math.max(0, sbxCountersAfter.infraFailed - sbxCountersBefore.infraFailed),
-    timedOut: Math.max(0, sbxCountersAfter.timedOut - sbxCountersBefore.timedOut),
-    rejectedFull: Math.max(0, sbxCountersAfter.rejectedFull - sbxCountersBefore.rejectedFull),
-  }
-  const sbxNormalTotal = sbxDelta.completed + sbxDelta.exitedNonZero
-  // Note: infraFailed already counts queue timeouts; rejectedFull (HTTP 429) is disjoint (R2-P1-4)
-  const sbxInfraBad = sbxDelta.infraFailed + sbxDelta.rejectedFull
-  const sbxAllFinished = sbxNormalTotal + sbxInfraBad
-  const sandboxHealth = {
-    ...sbxDelta,
-    infraBadTotal: sbxInfraBad,
-    finishedTotal: sbxAllFinished,
-    infraHealthPct: sbxAllFinished > 0 ? Math.round((sbxNormalTotal / sbxAllFinished) * 10_000) / 100 : 100,
-    commandExitZeroPct: sbxNormalTotal > 0 ? Math.round((sbxDelta.completed / sbxNormalTotal) * 10_000) / 100 : 100,
-  }
+  // 5-dimensional sandbox outcome separation aligned with /ops Panel 5 (P1-1 + P2-3):
+  //   - `execInfraHealthPct` (`infraHealthPct`): genuine sandbox execution reliability (excludes 429 & queue timeouts)
+  //   - `backpressureRatePct`: fraction of admission attempts rejected with HTTP 429 (queue full or pressure) or timed out in queue
+  //   - `admissionHealthPct`: end-to-end strict ratio including 429 backpressure and queue timeouts
+  const sandboxHealth = computeSandboxHealthDelta(sbxCountersBefore, sbxCountersAfter)
 
   const summary = {
     generatedAt: new Date().toISOString(),
@@ -3039,7 +3166,7 @@ async function main() {
     `Result [mock-llm/${args.mode}]: ${summary.outcome.passedTasks}/${summary.outcome.totalTasks} PASSED (${summary.outcome.passRatePct}%, vsAchievable=${baselineSummary.passRateVsAchievablePct}% of ${baselineSummary.theoreticalAchievableTasks}) | Turns=${totalTurnsCompleted}/${totalTurnsScheduled} | First-Attempt=${summary.outcome.firstAttemptPassedTasks}/${summary.outcome.totalTasks} (${summary.outcome.firstAttemptPassRatePct}%) | 503Backoffs=${summary.outcome.gateway503Events} (${summary.outcome.tasksRetriedOn503} sessions) | Wall=${summary.outcome.wallTimeSec}s | Concurrency p50/p95/Peak=${summary.outcome.steadyStateConcurrencyP50}/${summary.outcome.steadyStateConcurrencyP95}/${summary.outcome.peakConcurrentSessions} (target=${targetConcurrentSessions})${isSoak ? ` | Users=${summary.outcome.distinctUsersParticipated}/${args.users} Rotations=${totalUserRotations}` : ''}`,
   )
   console.log(
-    `Sandbox Health (delta): infraHealth=${sandboxHealth.infraHealthPct}% (infraFailed=${sandboxHealth.infraFailed}, queueTimeout=${sandboxHealth.timedOut}, rejectedFull=${sandboxHealth.rejectedFull}) | commandExitZero=${sandboxHealth.commandExitZeroPct}% (exit0=${sandboxHealth.completed}, exitNonZero=${sandboxHealth.exitedNonZero}, admitted=${sandboxHealth.admitted})`,
+    `Sandbox Health (delta): execInfraHealth=${sandboxHealth.execInfraHealthPct}% (execInfraFailed=${sandboxHealth.execInfraFailed}, queueTimeout=${sandboxHealth.timedOut}, rejected429=${sandboxHealth.rejected429} [full=${sandboxHealth.rejectedFull}, pressure=${sandboxHealth.rejectedPressure}], backpressure=${sandboxHealth.backpressureRatePct}%, admissionHealth=${sandboxHealth.admissionHealthPct}%) | commandExitZero=${sandboxHealth.commandExitZeroPct}% (exit0=${sandboxHealth.completed}, exitNonZero=${sandboxHealth.exitedNonZero}, admitted=${sandboxHealth.admitted})`,
   )
   console.log(
     `Baseline & Failure Breakdown: idleSec p50/p95/max=${baselineSummary.baselineIdleSecP50}/${baselineSummary.baselineIdleSecP95}/${baselineSummary.baselineIdleSecMax}s | slowdown(actual/idle) p50/p95=${baselineSummary.slowdownRatioP50}x/${baselineSummary.slowdownRatioP95}x | failures=${JSON.stringify(baselineSummary.failureBreakdown)}`,
@@ -3080,9 +3207,76 @@ async function main() {
   console.log(
     `Cluster Peak: AppVM=${telemetry.peakAppHostCpuPct}%/${telemetry.peakAppHostMemPct}% | SandboxVM=${telemetry.peakSandboxHostCpuPct}%/${telemetry.peakSandboxHostMemPct}% | ProtectedTier(GW Cpu=${telemetry.peakGatewayContainerCpuPct}%/${telemetry.peakGatewayContainerCpuCores}c EL99=${telemetry.peakGatewayElP99Ms}ms RSS=${telemetry.peakGatewayRssMb}MB; CP Cpu=${telemetry.peakControlPlaneContainerCpuPct}% EL99=${telemetry.peakControlPlaneElP99Ms}ms) | WorkerRSS=${telemetry.peakWorkerRssMb}MB/total=${telemetry.peakWorkerRssTotalMb}MB (${JSON.stringify(telemetry.workerRssByNode)}) | WorkerEL99=${telemetry.peakEventLoopP99Ms}ms | ActiveTurns=${telemetry.peakActiveTurns} | SandboxRSS=${telemetry.peakSandboxRssMb}MB | WS=${telemetry.peakActiveWs} | SbxRun=${telemetry.peakRunningSandboxes} Q=${telemetry.peakQueuedSandboxes} | Workers=${JSON.stringify(workerDist)}`,
   )
-  console.log(
-    `Sandbox Tiers: LIGHT(nodes=${telemetry.sandboxPoolTotals.light.nodes}, cap=${telemetry.sandboxPoolTotals.light.capacity}, peakRun=${telemetry.peakLightRunning}, peakQ=${telemetry.peakLightQueued}, w95=${telemetry.peakLightQueueWaitP95Ms}ms, admitted=${telemetry.sandboxPoolTotals.light.admitted}, ok=${telemetry.sandboxPoolTotals.light.completed}, exitNZ=${telemetry.sandboxPoolTotals.light.exitedNonZero}, infraErr=${telemetry.sandboxPoolTotals.light.infraFailed}, queued=${telemetry.sandboxPoolTotals.light.queuedTotal}, to=${telemetry.sandboxPoolTotals.light.timedOut}, full=${telemetry.sandboxPoolTotals.light.rejectedFull}) | HEAVY(nodes=${telemetry.sandboxPoolTotals.heavy.nodes}, cap=${telemetry.sandboxPoolTotals.heavy.capacity}, peakRun=${telemetry.peakHeavyRunning}, peakQ=${telemetry.peakHeavyQueued}, w95=${telemetry.peakHeavyQueueWaitP95Ms}ms, admitted=${telemetry.sandboxPoolTotals.heavy.admitted}, ok=${telemetry.sandboxPoolTotals.heavy.completed}, exitNZ=${telemetry.sandboxPoolTotals.heavy.exitedNonZero}, infraErr=${telemetry.sandboxPoolTotals.heavy.infraFailed}, queued=${telemetry.sandboxPoolTotals.heavy.queuedTotal}, to=${telemetry.sandboxPoolTotals.heavy.timedOut}, full=${telemetry.sandboxPoolTotals.heavy.rejectedFull})`,
-  )
+  const formatPoolLine = (
+    label: string,
+    p: ReturnType<typeof emptyPoolTotal>,
+    peakRun: number,
+    peakQ: number,
+    w95: number,
+  ): string =>
+    `${label}(nodes=${p.nodes}, cap=${p.capacity}, peakRun=${peakRun}, peakQ=${peakQ}, w95=${w95}ms, admitted=${p.admitted}, ok=${p.completed}, exitNZ=${p.exitedNonZero}, execInfraErr=${p.execInfraFailed}, queued=${p.queuedTotal}, to=${p.timedOut}, full=${p.rejectedFull}, pressure=${p.rejectedPressure})`
+  const tierSummaryParts: string[] = []
+  const reportUnifiedPool =
+    telemetry.seenUnifiedPool ||
+    telemetry.sandboxPoolTotals.unified.nodes > 0 ||
+    telemetry.sandboxPoolTotals.unified.admitted > 0 ||
+    telemetry.peakUnifiedRunning > 0
+  if (reportUnifiedPool) {
+    tierSummaryParts.push(
+      formatPoolLine(
+        'UNIFIED',
+        telemetry.sandboxPoolTotals.unified,
+        telemetry.peakUnifiedRunning,
+        telemetry.peakUnifiedQueued,
+        telemetry.peakUnifiedQueueWaitP95Ms,
+      ),
+    )
+    const clsParts = (['fast', 'batch', 'background'] as const).map((cls) => {
+      const c = telemetry.sandboxExecClassTotals[cls]
+      return `${cls}(cap=${c.capacity}, peakRun=${c.peakRunning}, peakQ=${c.peakQueued}, w95=${c.peakQueueWaitP95Ms}ms, admitted=${c.admitted}, to=${c.timedOut}, full=${c.rejectedFull})`
+    })
+    tierSummaryParts.push(`CLASSES[${clsParts.join('; ')}]`)
+    if (telemetry.sandboxPoolTotals.light.nodes > 0) {
+      tierSummaryParts.push(
+        formatPoolLine(
+          'LIGHT',
+          telemetry.sandboxPoolTotals.light,
+          telemetry.peakLightRunning,
+          telemetry.peakLightQueued,
+          telemetry.peakLightQueueWaitP95Ms,
+        ),
+      )
+    }
+    if (telemetry.sandboxPoolTotals.heavy.nodes > 0) {
+      tierSummaryParts.push(
+        formatPoolLine(
+          'HEAVY',
+          telemetry.sandboxPoolTotals.heavy,
+          telemetry.peakHeavyRunning,
+          telemetry.peakHeavyQueued,
+          telemetry.peakHeavyQueueWaitP95Ms,
+        ),
+      )
+    }
+  } else {
+    tierSummaryParts.push(
+      formatPoolLine(
+        'LIGHT',
+        telemetry.sandboxPoolTotals.light,
+        telemetry.peakLightRunning,
+        telemetry.peakLightQueued,
+        telemetry.peakLightQueueWaitP95Ms,
+      ),
+      formatPoolLine(
+        'HEAVY',
+        telemetry.sandboxPoolTotals.heavy,
+        telemetry.peakHeavyRunning,
+        telemetry.peakHeavyQueued,
+        telemetry.peakHeavyQueueWaitP95Ms,
+      ),
+    )
+  }
+  console.log(`Sandbox Tiers: ${tierSummaryParts.join(' | ')}`)
   const sortedUsers = Object.entries(perUserSummary).sort(([a], [b]) => a.localeCompare(b))
   const displayUsers = sortedUsers.length > 60 ? sortedUsers.slice(0, 40) : sortedUsers
   console.log(
