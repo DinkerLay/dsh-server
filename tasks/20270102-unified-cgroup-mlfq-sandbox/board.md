@@ -29,20 +29,22 @@
     3. **Control Plane `/api/ops/inventory` 目录扫描防 CPU 尖刺**：`apps/control-plane/src/server.ts` 的 `computeDirSizeMb` 增加 `60s` TTL 缓存（`DSH_CP_INVENTORY_CACHE_TTL_MS`）、单飞去重（`dirSizeInFlight`）、每 `200` 条 `setImmediate` 让出事件循环、根目录读取失败防 `0 MB` 缓存投毒与 `64` 键有界淘汰。
     4. **Benchmark `unified` 池观测与 `/ops` Panel 5 五维健康口径全对齐**：`packages/cluster-core/src/redis-bus.ts` 新增 `totalRejectedPressure` 并贯通 `/ops` Panel 5（`apps/control-plane/src/ui.ts`）与 `benchmarks/cluster-e2e-load.ts`；`benchmarks/long-horizon-metrics.ts` 新增严格可加、抗重启计数归零的 `computeSandboxHealthDelta`（保证 `admissionHealthPct <= execInfraHealthPct` 与 `0 <= backpressureRatePct <= 100`）；实时 `[soak]`/`[progress]` 与最终 `Sandbox Tiers` 支持 `UNIFIED` / `CLASSES[fast, batch, background]` 并在末尾节点失联时保留已观测累计计数。
 
+    5. **显式 `run_in_background: true` 零改上游透传 + 独立静态服务后台规则**：`apps/worker/src/seams/remote-sandbox-plugin.ts` 通过 `Symbol.for('cordis.original')` 无侵入挂接 `ctx.jobs.start`（`s.kind === 'bash' || s.kind === 'pwsh'` 且 `s.attached !== true`）并经 per-host `AsyncLocalStorage` 透传 `isBackgroundJob: true` 至 `classifySandboxExecClass`（保留调用方 `this.ctx` 与 spec 原型并在卸载时干净还原）；`packages/cluster-core/src/sandbox-profile.ts` 扩展严格线性 $O(N)$ 的 `PURE_BACKGROUND_WAIT_RE` 覆盖独立 `python -m http.server`、`npx http-server/serve` 与 `watch -n 2 df -h`（排除复合命令、`$(...)`/反引号/`<(...)`/`>(...)` 与 help/version 探测）。
+
 ## 2. 等用户拍板
-- 全部架构拍板、实现、5 项真机压测缺口补齐、全量 15 套件测试与独立盲审终审（`VERDICT: PASS — 0 P0 | 0 P1`）均已完成，已推送至 PR [`DinkerLay/dsh-server#5`](https://github.com/DinkerLay/dsh-server/pull/5) 供用户审阅与合入 `main`。
+- 全部架构拍板、实现、5 项真机压测缺口补齐、显式 `run_in_background` 透传、全量 15 套件测试与独立盲审终审（`VERDICT: PASS — 0 P0 | 0 P1`）均已完成，已推送至 PR [`DinkerLay/dsh-server#5`](https://github.com/DinkerLay/dsh-server/pull/5) 供用户审阅与合入 `main`。
 
 ## 3. 进行中
 - 无（等待用户评审并合并 PR #5）。
 
 ## 4. 遗留与已知问题
-- 实机 Linux cgroup v2 容器内 250 并发双 8C16G 压测（验证真实 `memory.stat` / `cpu.stat` / `cpu.pressure` 与 5 项压测缺口修复在生产双机中的收益对比）将在合入 PR #5 后于目标两台 8C16G VM 上执行；本机已使用真实 `bubblewrap 0.9.0`、PostgreSQL 16、Redis 与模拟 cgroupfs 跑通全量 15/15 套件、137/137 用例。
+- 实机 Linux cgroup v2 容器内 250 并发双 8C16G 压测（验证真实 `memory.stat` / `cpu.stat` / `cpu.pressure` 与 5 项压测缺口修复在生产双机中的收益对比）将在合入 PR #5 后于目标两台 8C16G VM 上执行；本机已使用真实 `bubblewrap 0.9.0`、PostgreSQL 16、Redis、Cordis `LocalJobRegistry` 与模拟 cgroupfs 跑通全量 15/15 套件、138/138 用例。
 
 ## 5. 完成
 - 创建跟踪 Issue [`DinkerLay/dsh-server#4`](https://github.com/DinkerLay/dsh-server/issues/4)、开发分支 `feat/unified-cgroup-mlfq-sandbox` 与 PR [`DinkerLay/dsh-server#5`](https://github.com/DinkerLay/dsh-server/pull/5)。
 - 完成 C1 改前必败基线（`history/evidence/pre-fail-baseline.log`）与全五链路实现及方案 B 架构收敛（初版干净上下文审计 `VERDICT: PASS — 0 P0 / 0 P1 / 4 P2`，4 项 P2 已全部收口）。
-- 对照 `main` 2 小时真机压测报告（`soak_2h_v2`）补齐 5 项实测缺口（`INV-U8`），并完成 3 轮全新干净上下文独立盲审（`Round 1: 0 P0 / 4 P1 / 5 P2` -> `Round 2: 0 P0 / 1 P1 / 2 P2` -> `Round 3: VERDICT: PASS — 0 P0 / 0 P1 / 3 P2`），且将 Round 3 的 3 项 P2 建议全部顺手收口（见 `history/findings/clean-context-audit-summary.md`）。
-- 完成 C5 全仓构建（12 包 + C proxy）、类型检查、benchmark 严格 `tsc` 与全量 15/15 套件（137/137 用例，含真实 `bwrap` / PG 16 / Redis）全绿回归（`history/evidence/post-fix-tests.log`）。
+- 对照 `main` 2 小时真机压测报告（`soak_2h_v2`）补齐实测缺口与 `run_in_background` 透传（`INV-U8`），并全部通过独立干净上下文盲审终审（所有 P0/P1 与全部 P2 均已收口并补齐回归单测，见 `history/findings/clean-context-audit-summary.md`）。
+- 完成 C5 全仓构建（12 包 + C proxy）、类型检查、benchmark 严格 `tsc` 与全量 15/15 套件（138/138 用例，含真实 `bwrap` / PG 16 / Redis / `LocalJobRegistry`）全绿回归（`history/evidence/post-fix-tests.log`）。
 
 ## 6. 执行规则与安全红线
 - 严格遵循 `dev-rules-v2.md`（独立 task、C1 改前必败、C5 全绿回归、独立干净上下文对抗盲审最多 3 轮、三轮熔断架构重思、绝不直接推送 `main`）。

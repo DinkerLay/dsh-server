@@ -345,8 +345,32 @@ const HIGH_CONFIDENCE_BATCH_HINT_PATTERNS: readonly RegExp[] = [
   HEAVY_PYTHON_IMPORT_STACKS_RE,
 ]
 
-// Pure wait / tail / watch commands that sleep at ~0% CPU and belong in `/exec/background`
-const PURE_BACKGROUND_WAIT_RE = /^\s*(?:sleep\s+\d+(?:\.\d+)?[smhd]?|tail\s+-[a-zA-Z]*[fF]\b.*|watch\s+.*)\s*$/
+// Pure wait / tail / watch / standalone local static HTTP server commands that idle at ~0% CPU
+// and belong in `/exec/background`. Strictly linear O(N) (no overlapping whitespace quantifiers)
+// and single-command anchored (rejects `;`, `&&`, `||`, `|`, `&`, `\n`, `$(...)`, backticks so
+// compound verification scripts like `python3 -m http.server & sleep 1 && curl ... && kill $!` stay `fast`).
+const PURE_BACKGROUND_WAIT_RE =
+  /^(?:sleep[ \t]+\d+(?:\.\d+)?[smhd]?|tail[ \t]+-[a-zA-Z]*[fF]\b[^;&|\n]*|watch[ \t]+[^\s;&|\n][^;&|\n]*|(?:\/[^\s;&|\n]+\/)?python(?:\d+(?:\.\d+)*)?(?:[ \t]+-[a-zA-Z]+){0,4}[ \t]+-m[ \t]+http\.server(?:[ \t]+[^\s;&|\n][^;&|\n]*)?|(?:\/[^\s;&|\n]+\/)?npx[ \t]+(?:(?:-y|--yes)[ \t]+)?(?:http-server|serve)(?:[ \t]+[^\s;&|\n][^;&|\n]*)?)$/
+const WATCH_HELP_OR_VERSION_RE = /^watch[ \t]+(?:--help|--version|-h|-v)(?=[ \t]|$)/
+const HELP_OR_VERSION_FLAG_RE = /(?:^|[ \t])(?:--help|--version|-h|-V)(?=[ \t]|$)/
+
+function isPureBackgroundWaitCommand(body: string): boolean {
+  const trimmed = body.trim()
+  if (
+    !trimmed ||
+    trimmed.includes('$(') ||
+    trimmed.includes('`') ||
+    trimmed.includes('<(') ||
+    trimmed.includes('>(')
+  ) {
+    return false
+  }
+  if (!PURE_BACKGROUND_WAIT_RE.test(trimmed)) return false
+  if (trimmed.startsWith('watch')) {
+    return !WATCH_HELP_OR_VERSION_RE.test(trimmed)
+  }
+  return !HELP_OR_VERSION_FLAG_RE.test(trimmed)
+}
 
 /**
  * Slim 3-class execution hint classifier for the `unified` 7-core MLFQ sandbox runner (`INV-U4`).
@@ -374,7 +398,7 @@ export function classifySandboxExecClass(
   if (body.length >= 512 * 1024) {
     return 'batch'
   }
-  if (PURE_BACKGROUND_WAIT_RE.test(body)) {
+  if (isPureBackgroundWaitCommand(body)) {
     return 'background'
   }
   if (isTrivialProbeCommand(body) || isTrivialPythonImportProbe(body)) {

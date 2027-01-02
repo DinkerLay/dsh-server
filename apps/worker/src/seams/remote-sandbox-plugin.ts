@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -18,6 +19,10 @@ import {
   type SandboxExecClass,
   type SandboxProfile,
 } from '@dsh-server/cluster-core'
+
+interface JobsServiceLike {
+  start?: (spec: unknown, ...rest: unknown[]) => unknown
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const DEFAULT_NATIVE_PROXY_BIN = path.resolve(__dirname, '../../../sandbox-runner/dist/dsh-sandbox-proxy')
@@ -62,6 +67,9 @@ export interface RemoteSandboxProviderOptions {
  * - Automatically classifies each command into `light` vs `heavy` via `classifySandboxProfile()`.
  * - Resolves an ordered candidate list from Redis (`light` prefers light -> falls back to heavy;
  *   `heavy` strictly selects heavy nodes only, NEVER light!).
+ * - Observes `ctx.jobs.start` (`spec.attached !== true`) via per-host `AsyncLocalStorage` so
+ *   explicit `run_in_background: true` jobs route cleanly to `/exec/background` without modifying
+ *   upstream `@deepseek-ai/dsh-*`.
  * - Passes all ordered candidates to the native POSIX C binary (`dsh-sandbox-proxy --endpoints ...`)
  *   for <1ms pre-upgrade work-stealing spillover + per-user fair queue fallback.
  * - Worker container itself holds ZERO `bwrap` / `SYS_ADMIN` privileges.
@@ -69,6 +77,7 @@ export interface RemoteSandboxProviderOptions {
 export class TenantRemoteSandboxProvider extends SandboxProvider {
   private readonly nativeProxyBin: string
   private readonly jsProxyBin: string
+  private readonly backgroundJobContext = new AsyncLocalStorage<boolean>()
 
   constructor(
     ctx: Context,
@@ -77,6 +86,74 @@ export class TenantRemoteSandboxProvider extends SandboxProvider {
     super(ctx)
     this.nativeProxyBin = opts.nativeProxyBinPath ?? DEFAULT_NATIVE_PROXY_BIN
     this.jsProxyBin = opts.proxyClientPath ?? DEFAULT_JS_PROXY_BIN
+    this.installBackgroundJobTracker(ctx)
+  }
+
+  /**
+   * Non-invasively observes `ctx.jobs.start(spec)` inside this tenant's Cordis host:
+   * upstream `@deepseek-ai/dsh-tool-bash` passes `attached: true` for foreground commands and omits
+   * `attached` for explicit `run_in_background: true` jobs. Running `spec.run` inside
+   * `this.backgroundJobContext` propagates that exact flag down to `this.confine()` across async
+   * awaits without mutating upstream DSH source or leaking across concurrent commands.
+   */
+  private installBackgroundJobTracker(ctx: Context): void {
+    const inject = (ctx as unknown as { inject?: (deps: string[], cb: (c: Context) => void) => void }).inject
+    if (typeof inject !== 'function') return
+    const bgCtx = this.backgroundJobContext
+    const CORDIS_ORIGINAL = Symbol.for('cordis.original')
+    inject.call(ctx, ['jobs'], (jobsCtx: Context) => {
+      const jobs = (jobsCtx as unknown as { jobs?: JobsServiceLike }).jobs
+      if (!jobs) return
+      // Unwrap Cordis `createTraceable` proxy so we patch the raw Service target once and
+      // cleanly restore/delete the own descriptor on disposal (avoids stale shadow proxies & leaks).
+      const rawJobs =
+        ((jobs as unknown as Record<symbol, unknown>)[CORDIS_ORIGINAL] as JobsServiceLike | undefined) ?? jobs
+      if (typeof rawJobs.start !== 'function') return
+      const origDesc = Object.getOwnPropertyDescriptor(rawJobs, 'start')
+      const origStart = rawJobs.start
+      // Regular function + `origStart.apply(this, ...)` preserves Cordis per-caller shadow `this.ctx`.
+      const wrappedStart = function (this: unknown, spec: unknown, ...rest: unknown[]): unknown {
+        if (spec && typeof spec === 'object') {
+          const s = spec as { kind?: unknown; attached?: unknown; run?: unknown }
+          if (typeof s.run === 'function') {
+            const origRun = s.run as (this: unknown, ...runArgs: unknown[]) => unknown
+            // Only unattached shell jobs (`bash`/`pwsh`) mark `isBackground = true`; non-bash jobs
+            // explicitly run with `false` so direct `shell.execute`/`sandbox.confine` calls never inherit true.
+            const isBackground = (s.kind === 'bash' || s.kind === 'pwsh') && s.attached !== true
+            const descriptors = Object.getOwnPropertyDescriptors(s)
+            let wrappedSpec: unknown
+            descriptors.run = {
+              value: function (this: unknown, ...runArgs: unknown[]): unknown {
+                return bgCtx.run(isBackground, () => origRun.apply(this === wrappedSpec ? s : this, runArgs))
+              },
+              writable: true,
+              enumerable: true,
+              configurable: true,
+            }
+            wrappedSpec = Object.create(Object.getPrototypeOf(s), descriptors)
+            return origStart.apply(this, [wrappedSpec, ...rest])
+          }
+        }
+        return origStart.apply(this, [spec, ...rest])
+      }
+      rawJobs.start = wrappedStart
+      const effect = (jobsCtx as unknown as { effect?: (fn: () => () => void, label?: string) => void }).effect
+      if (typeof effect === 'function') {
+        effect.call(
+          jobsCtx,
+          () => () => {
+            if (rawJobs.start === wrappedStart) {
+              if (origDesc) {
+                Object.defineProperty(rawJobs, 'start', origDesc)
+              } else {
+                delete rawJobs.start
+              }
+            }
+          },
+          'remote-sandbox: unwrap jobs.start background-job tracker',
+        )
+      }
+    })
   }
 
   private resolveAllowNetwork(): boolean {
@@ -154,12 +231,14 @@ export class TenantRemoteSandboxProvider extends SandboxProvider {
       }
     }
 
+    const isBackgroundJob = this.backgroundJobContext.getStore() === true
     const profile = classifySandboxProfile(argv, {
       mode,
       forceProfile: process.env.DSH_SANDBOX_FORCE_PROFILE,
     })
     const execClass = classifySandboxExecClass(argv, {
       mode,
+      isBackgroundJob,
       forceClass: process.env.DSH_SANDBOX_FORCE_EXEC_CLASS,
     })
     const endpoints = await this.resolveSandboxEndpoints(profile, execClass)

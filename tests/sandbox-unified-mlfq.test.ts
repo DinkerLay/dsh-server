@@ -33,6 +33,7 @@ import {
   sandboxPoolsToCounterSnapshot,
 } from '../benchmarks/long-horizon-metrics.js'
 import { buildUserHostPatches, DEFAULT_USER_HOST_IDLE_MS } from '../apps/worker/src/user-host-manager.js'
+import { TenantRemoteSandboxProvider } from '../apps/worker/src/seams/remote-sandbox-plugin.js'
 import { mountTenantBridge } from '../apps/worker/src/seams/tenant-bridge-plugin.js'
 import { QuotaConcurrencyManager } from '@dsh-server/quota'
 import { createRequire } from 'node:module'
@@ -2141,4 +2142,266 @@ sleep 20
     expect(benchSrc).toContain('UNIFIED')
     expect(benchSrc).toContain('execInfraErr=')
   }, 30_000)
+
+  it('11. Explicit run_in_background propagation via real Cordis + upstream LocalJobRegistry AsyncLocalStorage & standalone http.server background rules', async () => {
+    // 11A. Standalone local static HTTP servers & pure waits -> background; compound scripts, substitutions & help/version probes -> fast
+    expect(classifySandboxExecClass(['bash', '-c', 'python3 -m http.server 8000'])).toBe('background')
+    expect(classifySandboxExecClass(['bash', '-c', 'python3 -u -m http.server 8000 --bind 127.0.0.1'])).toBe('background')
+    expect(classifySandboxExecClass(['bash', '-c', 'npx http-server -p 8080'])).toBe('background')
+    expect(classifySandboxExecClass(['bash', '-c', 'npx -y serve dist'])).toBe('background')
+    expect(classifySandboxExecClass(['bash', '-c', 'tail -f /tmp/app.log'])).toBe('background')
+    expect(classifySandboxExecClass(['bash', '-c', 'sleep 30'])).toBe('background')
+    expect(classifySandboxExecClass(['bash', '-c', 'watch -n 2 ls -la'])).toBe('background')
+    // `watch` subcommand flags like `-h` (`df -h`, `free -h`) MUST stay background, while `watch --help` / `watch -h` stays fast (P2-2)
+    expect(classifySandboxExecClass(['bash', '-c', 'watch -n 2 df -h'])).toBe('background')
+    expect(classifySandboxExecClass(['bash', '-c', 'watch free -h'])).toBe('background')
+    expect(classifySandboxExecClass(['bash', '-c', 'watch --help'])).toBe('fast')
+    expect(classifySandboxExecClass(['bash', '-c', 'watch -h'])).toBe('fast')
+    expect(classifySandboxExecClass(['bash', '-c', 'watch   '])).toBe('fast')
+
+    // Must NOT misclassify non-follow tail, compound verification scripts, command substitutions, or --help/--version probes
+    expect(classifySandboxExecClass(['bash', '-c', 'tail -n 20 /tmp/app.log'])).toBe('fast')
+    expect(classifySandboxExecClass(['bash', '-c', 'tail -f /tmp/app.log | head -n 5'])).toBe('fast')
+    expect(classifySandboxExecClass(['bash', '-c', 'tail -f $(g++ -O2 main.cpp -o main && echo /tmp/a.log)'])).toBe('batch')
+    expect(classifySandboxExecClass(['bash', '-c', 'tail -f <(g++ -O2 main.cpp -o main)'])).toBe('batch')
+    expect(classifySandboxExecClass(['bash', '-c', 'python3 -m http.server --help'])).toBe('fast')
+    expect(classifySandboxExecClass(['bash', '-c', 'npx http-server --version'])).toBe('fast')
+    expect(classifySandboxExecClass(['bash', '-c', 'tail -f --help'])).toBe('fast')
+    expect(
+      classifySandboxExecClass([
+        'bash',
+        '-c',
+        'python3 -m http.server 8000 & sleep 1 && curl -s http://127.0.0.1:8000 && kill $!',
+      ]),
+    ).toBe('fast')
+
+    // Strict O(N) ReDoS regression guard (P0-1): pathological trailing spaces before rejected `;` MUST complete in <50ms
+    const redosStart = performance.now()
+    expect(classifySandboxExecClass(['bash', '-c', 'python3 -m http.server ' + ' '.repeat(10_000) + ';'])).toBe('fast')
+    expect(classifySandboxExecClass(['bash', '-c', 'watch ' + ' '.repeat(10_000) + ';'])).toBe('fast')
+    expect(classifySandboxExecClass(['bash', '-c', 'npx serve ' + ' '.repeat(10_000) + ';'])).toBe('fast')
+    expect(classifySandboxExecClass(['bash', '-c', 'tail -f ' + ' '.repeat(50_000) + ';'])).toBe('fast')
+    expect(performance.now() - redosStart).toBeLessThan(50)
+
+    // 11B. Real Cordis Context + TenantRemoteSandboxProvider mounted BEFORE real upstream @deepseek-ai/dsh-jobs-local
+    process.env.DSH_INTERNAL_SECRET = 'test-secret-bg-job-propagation'
+    const wsDir = await makeTempDir('dsh-bg-jobs-')
+    const dshPkgDir = await fs.realpath(path.resolve(process.cwd(), 'apps/worker/node_modules/@deepseek-ai/dsh'))
+    const dshRequire = createRequire(path.join(dshPkgDir, 'package.json'))
+    const { LocalJobRegistry } = dshRequire('@deepseek-ai/dsh-jobs-local') as {
+      LocalJobRegistry: {
+        new (ctx: WorkerCordisContext, config: Record<string, unknown>): unknown
+        prototype: { start: unknown }
+      }
+    }
+
+    const rootCtx = new Context() as WorkerCordisContext & {
+      plugin: (plugin: unknown, config?: unknown) => { dispose: () => Promise<void> }
+      fiber: { dispose: () => Promise<void> }
+      jobs?: {
+        attachController: (name: string) => () => void
+        start: (spec: Record<string, unknown>) => string
+      }
+    }
+
+    // Mount TenantRemoteSandboxProvider inside a disposable child plugin BEFORE LocalJobRegistry (exact production boot order)
+    let provider!: TenantRemoteSandboxProvider
+    const providerFiber = rootCtx.plugin({
+      name: 'test-remote-sandbox-mount',
+      apply(pCtx: WorkerCordisContext) {
+        provider = new TenantRemoteSandboxProvider(pCtx as never, {
+          userId: 'u-bg-test',
+          username: 'bguser',
+          workspaceRoot: wsDir,
+          allowNetwork: false,
+          sandboxPoolUrl: 'http://127.0.0.1:4101',
+        })
+      },
+    })
+    rootCtx.plugin(LocalJobRegistry, {})
+    await new Promise((r) => setImmediate(r))
+
+    try {
+      expect(rootCtx.jobs).toBeDefined()
+      rootCtx.jobs!.attachController('test-controller')
+
+      const extractExecClass = (argv: readonly string[]): string => {
+        const specIdx = argv.indexOf('--spec-b64')
+        if (specIdx !== -1 && argv[specIdx + 1]) {
+          const decoded = JSON.parse(Buffer.from(argv[specIdx + 1]!, 'base64').toString('utf8')) as {
+            execClass?: string
+          }
+          return decoded.execClass ?? ''
+        }
+        const clsIdx = argv.indexOf('--exec-class')
+        if (clsIdx !== -1 && argv[clsIdx + 1]) return argv[clsIdx + 1]!
+        return ''
+      }
+
+      let bgExecClass = ''
+      let fgBatchExecClass = ''
+      let fgFastExecClass = ''
+      let nonBashDirectExecClass = ''
+      let protoFgExecClass = ''
+
+      // Launch concurrent background bash job, foreground bash job, non-bash background job, and prototype-inherited spec
+      const bgDone = new Promise<void>((resolve, reject) => {
+        rootCtx.jobs!.start({
+          kind: 'bash',
+          label: 'bg-compile',
+          run: () => ({
+            done: (async () => {
+              await new Promise((r) => setTimeout(r, 20))
+              const confined = await provider.confine(['bash', '-c', 'g++ -O2 main.cpp -o main'], {
+                mode: 'workspace-write',
+                workspaceRoot: wsDir,
+              })
+              bgExecClass = extractExecClass(confined.argv)
+              resolve()
+              return { status: 'completed', detail: 'ok' }
+            })().catch((err) => {
+              reject(err)
+              return { status: 'failed', detail: String(err) }
+            }),
+            cancel: () => {},
+          }),
+        })
+      })
+
+      const fgDone = new Promise<void>((resolve, reject) => {
+        rootCtx.jobs!.start({
+          kind: 'bash',
+          label: 'fg-compile',
+          attached: true,
+          run: () => ({
+            done: (async () => {
+              await new Promise((r) => setTimeout(r, 10))
+              const confinedHeavy = await provider.confine(['bash', '-c', 'g++ -O2 main.cpp -o main'], {
+                mode: 'workspace-write',
+                workspaceRoot: wsDir,
+              })
+              const confinedFast = await provider.confine(['bash', '-c', 'ls -la'], {
+                mode: 'read-only',
+                workspaceRoot: wsDir,
+              })
+              fgBatchExecClass = extractExecClass(confinedHeavy.argv)
+              fgFastExecClass = extractExecClass(confinedFast.argv)
+              resolve()
+              return { status: 'completed', detail: 'ok' }
+            })().catch((err) => {
+              reject(err)
+              return { status: 'failed', detail: String(err) }
+            }),
+            cancel: () => {},
+          }),
+        })
+      })
+
+      // Non-bash background job (`kind: 'subagent'`, attached omitted) calling provider.confine directly MUST NOT leak background (P1-2)
+      const nonBashDone = new Promise<void>((resolve, reject) => {
+        rootCtx.jobs!.start({
+          kind: 'subagent',
+          label: 'subagent-bg',
+          run: () => ({
+            done: (async () => {
+              await new Promise((r) => setTimeout(r, 12))
+              const confined = await provider.confine(['bash', '-c', 'g++ -O2 main.cpp -o main'], {
+                mode: 'workspace-write',
+                workspaceRoot: wsDir,
+              })
+              nonBashDirectExecClass = extractExecClass(confined.argv)
+              resolve()
+              return { status: 'completed', detail: 'ok' }
+            })().catch((err) => {
+              reject(err)
+              return { status: 'failed', detail: String(err) }
+            }),
+            cancel: () => {},
+          }),
+        })
+      })
+
+      // Spec with prototype-inherited fields (`attached: true`, `kind`, `label`, `run`) MUST preserve prototype & stay foreground (P2-1)
+      const protoDone = new Promise<void>((resolve, reject) => {
+        const protoSpec = Object.create({
+          kind: 'bash',
+          label: 'proto-fg',
+          attached: true,
+          run() {
+            return {
+              done: (async () => {
+                const confined = await provider.confine(['bash', '-c', 'g++ -O2 main.cpp -o main'], {
+                  mode: 'workspace-write',
+                  workspaceRoot: wsDir,
+                })
+                protoFgExecClass = extractExecClass(confined.argv)
+                resolve()
+                return { status: 'completed', detail: 'ok' }
+              })().catch((err) => {
+                reject(err)
+                return { status: 'failed', detail: String(err) }
+              }),
+              cancel: () => {},
+            }
+          },
+        }) as Record<string, unknown>
+        rootCtx.jobs!.start(protoSpec)
+      })
+
+      await Promise.all([bgDone, fgDone, nonBashDone, protoDone])
+      expect(bgExecClass).toBe('background')
+      expect(fgBatchExecClass).toBe('batch')
+      expect(fgFastExecClass).toBe('fast')
+      expect(nonBashDirectExecClass).toBe('batch')
+      expect(protoFgExecClass).toBe('batch')
+
+      // Direct call outside any jobs.start MUST also keep normal classification
+      const directConfined = await provider.confine(['bash', '-c', 'g++ -O2 main.cpp -o main'], {
+        mode: 'workspace-write',
+        workspaceRoot: wsDir,
+      })
+      expect(extractExecClass(directConfined.argv)).toBe('batch')
+
+      // Real Cordis consumer plugin fiber (`inject: ['jobs']`, matching dsh-tool-bash's exact `locate()` path) (P2-3)
+      let pluginBgExecClass = ''
+      await new Promise<void>((resolve, reject) => {
+        rootCtx.plugin({
+          name: 'test-bash-consumer-fiber',
+          inject: ['jobs'],
+          apply(consumerCtx: typeof rootCtx) {
+            consumerCtx.jobs!.start({
+              kind: 'bash',
+              label: 'plugin-fiber-bg',
+              run: () => ({
+                done: (async () => {
+                  const confined = await provider.confine(['bash', '-c', 'pytest tests/'], {
+                    mode: 'workspace-write',
+                    workspaceRoot: wsDir,
+                  })
+                  pluginBgExecClass = extractExecClass(confined.argv)
+                  resolve()
+                  return { status: 'completed', detail: 'ok' }
+                })().catch((err) => {
+                  reject(err)
+                  return { status: 'failed', detail: String(err) }
+                }),
+                cancel: () => {},
+              }),
+            })
+          },
+        })
+      })
+      expect(pluginBgExecClass).toBe('background')
+
+      // Disposing providerFiber MUST cleanly unwrap rawJobs.start back to LocalJobRegistry.prototype.start (P1-1)
+      const CORDIS_ORIGINAL = Symbol.for('cordis.original')
+      const rawJobs = (rootCtx.jobs as unknown as Record<symbol, { start?: unknown }>)[CORDIS_ORIGINAL]!
+      expect(Object.prototype.hasOwnProperty.call(rawJobs, 'start')).toBe(true)
+      await providerFiber.dispose()
+      expect(Object.prototype.hasOwnProperty.call(rawJobs, 'start')).toBe(false)
+      expect(rawJobs.start).toBe(LocalJobRegistry.prototype.start)
+    } finally {
+      await rootCtx.fiber.dispose()
+    }
+  })
 })
