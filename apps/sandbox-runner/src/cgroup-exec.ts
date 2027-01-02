@@ -2,7 +2,14 @@ import { execFile as execFileCb } from 'node:child_process'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { logWarn, parseProcSelfCgroupV2Path } from '@dsh-server/cluster-core'
+import {
+  ALL_SANDBOX_EXEC_CLASSES,
+  logWarn,
+  parseCgroupV2CpuStatUsageUsec,
+  parseCgroupV2WorkingSetBytes,
+  parseProcSelfCgroupV2Path,
+  type SandboxExecClass,
+} from '@dsh-server/cluster-core'
 
 const execFile = promisify(execFileCb)
 
@@ -10,21 +17,74 @@ const SAFE_EXEC_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/
 const CPU_PERIOD_US = 100_000
 
 export interface ExecCgroupLimits {
-  /** Per-execution CPU quota as percentage of 1 core (e.g. `100` = 1.0 core, `50` = 0.5 core). */
+  /** Target slice inside `/exec/{fast,batch,background}` when `tieredSlices` is enabled. */
+  slice?: SandboxExecClass
+  /** Per-execution CPU quota as percentage of 1 core (e.g. `200` = 2.0C burst, `100` = 1.0C, `50` = 0.5C). */
   cpuQuotaPct: number
   /** Linux cgroup v2 cpu.weight (`1..10000`, default `100`). */
   cpuWeight?: number
   /** Hard per-execution memory ceiling in MiB (`memory.max`, `memory.swap.max=0`, `memory.oom.group=1`). */
   memoryMaxMb: number
+  /** Optional soft memory reclaim threshold in MiB (`memory.high`; defaults to ~88% of `memoryMaxMb`). */
+  memoryHighMb?: number
   /** Hard per-execution process/thread ceiling (`pids.max`). */
   pidsMax: number
+}
+
+export interface TieredSliceLimits {
+  execParentMemoryHighMb: number
+  execParentMemoryMaxMb: number
+  execParentPidsMax: number
+  fastCpuWeight: number
+  fastPidsMax: number
+  batchCpuWeight: number
+  batchCpuQuotaPct: number
+  batchMemoryHighMb: number
+  batchMemoryMaxMb: number
+  batchPidsMax: number
+  bgCpuWeight: number
+  bgCpuQuotaPct: number
+  bgMemoryHighMb: number
+  bgMemoryMaxMb: number
+  bgPidsMax: number
+}
+
+export const DEFAULT_TIERED_SLICE_LIMITS: TieredSliceLimits = {
+  execParentMemoryHighMb: 11_776, // 11.5 GiB
+  execParentMemoryMaxMb: 12_800, // 12.5 GiB
+  execParentPidsMax: 1800,
+  fastCpuWeight: 1000,
+  fastPidsMax: 768,
+  batchCpuWeight: 150,
+  batchCpuQuotaPct: 600, // 6.0 cores max (always reserves >=1 core on 7-core node for fast lane)
+  batchMemoryHighMb: 10_240, // 10 GiB
+  batchMemoryMaxMb: 11_264, // 11 GiB
+  batchPidsMax: 1024,
+  bgCpuWeight: 25,
+  bgCpuQuotaPct: 150, // 1.5 cores max for entire background subtree
+  bgMemoryHighMb: 1_536, // 1.5 GiB
+  bgMemoryMaxMb: 2_048, // 2 GiB
+  bgPidsMax: 256,
+}
+
+export interface CgroupPoolPressure {
+  memCurrentMb: number
+  memMaxMb: number
+  memRatio: number
+  pidsCurrent: number
+  pidsMax: number
+  pidsRatio: number
+  cpuPsiSomeAvg10: number
 }
 
 export interface ExecCgroupHandle {
   readonly execId: string
   readonly dir: string
+  readonly slice: SandboxExecClass | undefined
   readonly demoted: boolean
-  /** Dynamically throttle & deprioritize a running execution (e.g. Light MLFQ demotion after 2s). */
+  /** Read cumulative real CPU microseconds consumed (`cpu.stat` `usage_usec`). */
+  readCpuUsageUsec(): Promise<number | null>
+  /** Dynamically throttle & deprioritize a running execution in-place (pure kernel CFS weight + quota update). */
   demote(cpuQuotaPct: number, cpuWeight: number): Promise<boolean>
   /** Read whether the kernel OOM-killed this execution cgroup (`oom_kill` / `oom_group_kill > 0`). */
   wasOomKilled(): Promise<boolean>
@@ -41,6 +101,10 @@ export interface CgroupV2ExecManagerOptions {
   manageHierarchy?: boolean
   /** Soft memory protection (`memory.low` in MiB) for `/daemon` so exec children cannot OOM-kill the runner daemon. */
   daemonMemoryLowMb?: number
+  /** Enable 2-level 3-slice hierarchy `/exec/{fast,batch,background}` (default false for legacy nodes, true for `unified`). */
+  tieredSlices?: boolean
+  /** Optional overrides for 3-slice parent & group limits. */
+  sliceLimits?: Partial<TieredSliceLimits>
 }
 
 export function formatCgroupCpuMax(cpuQuotaPct: number, periodUs = CPU_PERIOD_US): string {
@@ -64,6 +128,20 @@ export function parseMemoryEventsOomKill(raw: string): number {
     }
   }
   return maxKills
+}
+
+/**
+ * Parses Linux PSI (`cpu.pressure` / `memory.pressure`) `some avg10=<float>` value.
+ */
+export function parsePsiSomeAvg10(raw: string): number {
+  for (const line of raw.split('\n')) {
+    const m = /^\s*some\s+[^\n]*\bavg10=([0-9]+(?:\.[0-9]+)?)/.exec(line)
+    if (m) {
+      const n = Number(m[1])
+      if (Number.isFinite(n) && n >= 0) return n
+    }
+  }
+  return 0
 }
 
 async function writeFileQuiet(filePath: string, content: string): Promise<boolean> {
@@ -117,25 +195,26 @@ async function isPrivateContainerCgroupV2Namespace(): Promise<boolean> {
   return rel === '/' || rel === '/daemon' || (rel !== null && rel.startsWith('/daemon/'))
 }
 
+async function readIntFile(filePath: string): Promise<number | null> {
+  try {
+    const raw = (await fs.readFile(filePath, 'utf8')).trim()
+    if (!raw || raw === 'max') return null
+    const n = Number(raw)
+    return Number.isFinite(n) && n >= 0 ? n : null
+  } catch {
+    return null
+  }
+}
+
 /**
- * Native Linux cgroup v2 per-execution isolator (`INV-S2`).
+ * Native Linux cgroup v2 per-execution isolator (`INV-S2` & `INV-U1`).
  *
- * Inside a Docker container running on cgroup v2 (`cgroupns=private`), `/sys/fs/cgroup` is the
- * container's own cgroup root (mounted `ro` by default, remounted `rw` inside the private
- * cgroupns using `SYS_ADMIN`). Because Linux cgroup v2 forbids enabling `subtree_control` while
- * live processes sit in the root cgroup ("no internal processes" rule), `init()` migrates the
- * container's daemon PIDs (`docker-init`, `node`) into `/sys/fs/cgroup/daemon`, enables
- * `+cpu +memory +pids` on both root and `/sys/fs/cgroup/exec`, and then places EVERY `bwrap`
- * execution into its own ephemeral `/sys/fs/cgroup/exec/<execId>` leaf cgroup.
- *
- * Guarantees:
- *   - Hard per-command CPU bandwidth cap (`cpu.max`: Light `0.5C`, Heavy `1.0C`).
- *   - Hard per-command RAM + zero-swap + group-OOM kill (`memory.max`, `memory.swap.max=0`, `memory.oom.group=1`).
- *   - Soft `/daemon` RAM protection (`memory.low`) so child exec pressure never kills the runner daemon.
- *   - Hard per-command process/thread cap (`pids.max`).
- *   - Live MLFQ demotion (`cpu.weight` + `cpu.max` tighten) for light commands exceeding their fast slice.
- *   - Atomic kernel process-tree destruction (`cgroup.kill=1`) on cancel/timeout/admin kill.
- *   - Graceful no-op fallback on non-cgroup2 or unprivileged dev/CI environments.
+ * Supports both:
+ *   - Legacy flat mode (`/sys/fs/cgroup/exec/<execId>`) for backward-compatible `light`/`heavy` runners.
+ *   - Unified 2-level 3-slice hierarchy (`/sys/fs/cgroup/exec/{fast,batch,background}/<execId>`) for
+ *     unified 7-core runners: prevents flat-tree `cpu.weight` inflation, allows burstable `cpu.max=200%`
+ *     per exec while capping `batch` at `600%` and `background` at `150% / 2G / 256 pids`, and enables
+ *     pure in-place `cpu.weight`/`cpu.max` MLFQ demotion plus container-wide working-set RAM/PIDs/PSI reads.
  */
 export class CgroupV2ExecManager {
   private readonly rootDir: string
@@ -143,6 +222,8 @@ export class CgroupV2ExecManager {
   private readonly execRootDir: string
   private readonly manageHierarchy: boolean
   private readonly daemonMemoryLowMb: number
+  private readonly tieredSlices: boolean
+  private readonly sliceLimits: TieredSliceLimits
   private enabled = false
   private availableControllers = new Set<string>()
   private readonly liveAllocations = new Set<string>()
@@ -154,25 +235,42 @@ export class CgroupV2ExecManager {
     this.daemonDir = path.join(this.rootDir, 'daemon')
     this.execRootDir = path.join(this.rootDir, 'exec')
     this.manageHierarchy = opts.manageHierarchy !== false
-    const rawLow = opts.daemonMemoryLowMb ?? Number(process.env.DSH_SANDBOX_DAEMON_MEMORY_LOW_MB ?? 256)
+    const rawLow = opts.daemonMemoryLowMb ?? Number(process.env.DSH_SANDBOX_DAEMON_MEMORY_LOW_MB ?? (opts.tieredSlices ? 512 : 256))
     this.daemonMemoryLowMb = Number.isFinite(rawLow) && rawLow >= 32 ? Math.floor(rawLow) : 256
+    this.tieredSlices = Boolean(opts.tieredSlices)
+    this.sliceLimits = { ...DEFAULT_TIERED_SLICE_LIMITS, ...(opts.sliceLimits ?? {}) }
   }
 
   get isEnabled(): boolean {
     return this.enabled
   }
 
+  get isTiered(): boolean {
+    return this.tieredSlices
+  }
+
   get controllers(): readonly string[] {
     return [...this.availableControllers]
   }
 
-  get stats(): { enabled: boolean; controllers: string[]; totalDemotions: number; totalOomKills: number } {
+  get stats(): {
+    enabled: boolean
+    tieredSlices: boolean
+    controllers: string[]
+    totalDemotions: number
+    totalOomKills: number
+  } {
     return {
       enabled: this.enabled,
+      tieredSlices: this.tieredSlices,
       controllers: [...this.availableControllers],
       totalDemotions: this.totalDemotions,
       totalOomKills: this.totalOomKills,
     }
+  }
+
+  private sliceDir(slice: SandboxExecClass): string {
+    return path.join(this.execRootDir, slice)
   }
 
   private async drainRootProcsToDaemon(): Promise<void> {
@@ -184,6 +282,93 @@ export class CgroupV2ExecManager {
     const daemonProcsPath = path.join(this.daemonDir, 'cgroup.procs')
     for (const pid of rootPids) {
       await writeFileQuiet(daemonProcsPath, `${pid}\n`)
+    }
+  }
+
+  private async configureTieredSlices(): Promise<void> {
+    const lim = this.sliceLimits
+    const mib = 1024 * 1024
+
+    // Configure parent `/exec` total ceiling
+    if (this.availableControllers.has('memory')) {
+      await writeFileQuiet(path.join(this.execRootDir, 'memory.high'), `${Math.floor(lim.execParentMemoryHighMb) * mib}\n`)
+      await writeFileQuiet(path.join(this.execRootDir, 'memory.max'), `${Math.floor(lim.execParentMemoryMaxMb) * mib}\n`)
+      await writeFileQuiet(path.join(this.execRootDir, 'memory.swap.max'), '0\n')
+    }
+    if (this.availableControllers.has('pids')) {
+      await writeFileQuiet(path.join(this.execRootDir, 'pids.max'), `${Math.floor(lim.execParentPidsMax)}\n`)
+    }
+
+    for (const slice of ALL_SANDBOX_EXEC_CLASSES) {
+      const sDir = this.sliceDir(slice)
+      await fs.mkdir(sDir, { recursive: true })
+      if (this.manageHierarchy) {
+        for (const ctrl of this.availableControllers) {
+          await writeFileQuiet(path.join(sDir, 'cgroup.subtree_control'), `+${ctrl}\n`)
+        }
+      }
+    }
+
+    // 1. `/exec/fast`: highest interactive weight, no group CPU cap (can burst across all 7 cores)
+    const fastDir = this.sliceDir('fast')
+    if (this.availableControllers.has('cpu')) {
+      await writeFileQuiet(path.join(fastDir, 'cpu.weight'), `${clampCgroupCpuWeight(lim.fastCpuWeight, 1000)}\n`)
+    }
+    if (this.availableControllers.has('pids')) {
+      await writeFileQuiet(path.join(fastDir, 'pids.max'), `${Math.floor(lim.fastPidsMax)}\n`)
+    }
+
+    // 2. `/exec/batch`: group weight 150 + hard 600% cap (always reserves >=1 core for fast lane)
+    const batchDir = this.sliceDir('batch')
+    if (this.availableControllers.has('cpu')) {
+      await writeFileQuiet(path.join(batchDir, 'cpu.weight'), `${clampCgroupCpuWeight(lim.batchCpuWeight, 150)}\n`)
+      await writeFileQuiet(path.join(batchDir, 'cpu.max'), `${formatCgroupCpuMax(lim.batchCpuQuotaPct)}\n`)
+    }
+    if (this.availableControllers.has('memory')) {
+      await writeFileQuiet(path.join(batchDir, 'memory.high'), `${Math.floor(lim.batchMemoryHighMb) * mib}\n`)
+      await writeFileQuiet(path.join(batchDir, 'memory.max'), `${Math.floor(lim.batchMemoryMaxMb) * mib}\n`)
+      await writeFileQuiet(path.join(batchDir, 'memory.swap.max'), '0\n')
+    }
+    if (this.availableControllers.has('pids')) {
+      await writeFileQuiet(path.join(batchDir, 'pids.max'), `${Math.floor(lim.batchPidsMax)}\n`)
+    }
+
+    // 3. `/exec/background`: low weight + hard 1.5C / 2 GiB / 256 PID subtree ceiling
+    const bgDir = this.sliceDir('background')
+    if (this.availableControllers.has('cpu')) {
+      await writeFileQuiet(path.join(bgDir, 'cpu.weight'), `${clampCgroupCpuWeight(lim.bgCpuWeight, 25)}\n`)
+      await writeFileQuiet(path.join(bgDir, 'cpu.max'), `${formatCgroupCpuMax(lim.bgCpuQuotaPct)}\n`)
+    }
+    if (this.availableControllers.has('memory')) {
+      await writeFileQuiet(path.join(bgDir, 'memory.high'), `${Math.floor(lim.bgMemoryHighMb) * mib}\n`)
+      await writeFileQuiet(path.join(bgDir, 'memory.max'), `${Math.floor(lim.bgMemoryMaxMb) * mib}\n`)
+      await writeFileQuiet(path.join(bgDir, 'memory.swap.max'), '0\n')
+    }
+    if (this.availableControllers.has('pids')) {
+      await writeFileQuiet(path.join(bgDir, 'pids.max'), `${Math.floor(lim.bgPidsMax)}\n`)
+    }
+  }
+
+  private async applyLeafLimits(dir: string, limits: Omit<ExecCgroupLimits, 'slice'>): Promise<void> {
+    if (this.availableControllers.has('cpu')) {
+      await writeFileQuiet(path.join(dir, 'cpu.max'), `${formatCgroupCpuMax(limits.cpuQuotaPct)}\n`)
+      await writeFileQuiet(path.join(dir, 'cpu.weight'), `${clampCgroupCpuWeight(limits.cpuWeight, 100)}\n`)
+    }
+    if (this.availableControllers.has('memory')) {
+      const maxMb = Math.max(32, Math.floor(limits.memoryMaxMb))
+      const highMb =
+        limits.memoryHighMb !== undefined && Number.isFinite(limits.memoryHighMb)
+          ? Math.max(24, Math.min(maxMb - 1, Math.floor(limits.memoryHighMb)))
+          : Math.max(24, Math.floor(maxMb * 0.88))
+      const mib = 1024 * 1024
+      await writeFileQuiet(path.join(dir, 'memory.high'), `${highMb * mib}\n`)
+      await writeFileQuiet(path.join(dir, 'memory.max'), `${maxMb * mib}\n`)
+      await writeFileQuiet(path.join(dir, 'memory.swap.max'), '0\n')
+      await writeFileQuiet(path.join(dir, 'memory.oom.group'), '1\n')
+    }
+    if (this.availableControllers.has('pids')) {
+      const pids = Math.max(8, Math.floor(limits.pidsMax))
+      await writeFileQuiet(path.join(dir, 'pids.max'), `${pids}\n`)
     }
   }
 
@@ -219,9 +404,6 @@ export class CgroupV2ExecManager {
         if (this.rootDir === '/sys/fs/cgroup') {
           const mountInfo = await fs.readFile('/proc/self/mountinfo', 'utf8').catch(() => '')
           if (isMountReadOnlyInMountInfo(mountInfo, '/sys/fs/cgroup')) {
-            // Docker `--cgroupns=private` mounts `/sys/fs/cgroup` read-only by default.
-            // Remounting rw inside the container's own private cgroupns (via `cap_add: [SYS_ADMIN]`)
-            // unlocks subtree delegation without touching host cgroups or needing `privileged: true`.
             await execFile('mount', ['-o', 'remount,rw', '/sys/fs/cgroup'])
             remounted = true
           }
@@ -230,8 +412,6 @@ export class CgroupV2ExecManager {
           await fs.mkdir(this.daemonDir, { recursive: true })
         } catch (err) {
           const code = (err as NodeJS.ErrnoException | null)?.code
-          // Fallback: on Linux 7.0 + Node 24, recursive mkdir on a read-only cgroup2 root
-          // can surface ENOENT instead of EROFS; retry once after remounting rw.
           if (
             !remounted &&
             this.rootDir === '/sys/fs/cgroup' &&
@@ -245,11 +425,8 @@ export class CgroupV2ExecManager {
         }
         await fs.mkdir(this.execRootDir, { recursive: true })
 
-        // Move all live root PIDs (docker-init, node runner, etc.) into `<root>/daemon` so the
-        // Linux cgroup v2 "no internal processes" rule permits enabling subtree_control on root.
         await this.drainRootProcsToDaemon()
 
-        // Enable controllers one by one; if a transient PID spawned at root, re-drain once and retry.
         for (const ctrl of ['cpu', 'memory', 'pids']) {
           if (!ctrls.has(ctrl)) continue
           let okRoot = await writeFileQuiet(path.join(this.rootDir, 'cgroup.subtree_control'), `+${ctrl}\n`)
@@ -263,7 +440,6 @@ export class CgroupV2ExecManager {
           }
         }
 
-        // P2-2: Soft memory protection for `/daemon` so exec/* pressure does not OOM-kill the runner itself
         if (this.availableControllers.has('memory')) {
           const lowBytes = this.daemonMemoryLowMb * 1024 * 1024
           await writeFileQuiet(path.join(this.daemonDir, 'memory.low'), `${lowBytes}\n`)
@@ -275,11 +451,15 @@ export class CgroupV2ExecManager {
         }
       }
 
-      // Sweep any stale `sbx_*` directories left behind by a prior crash
+      if (this.tieredSlices) {
+        await this.configureTieredSlices()
+      }
+
       await this.sweepStaleExecDirs()
 
       // Verify leaf creation & controller writability with a self-cleaning probe
-      const probeDir = path.join(this.execRootDir, `_probe_${process.pid}_${Date.now()}`)
+      const probeParent = this.tieredSlices ? this.sliceDir('fast') : this.execRootDir
+      const probeDir = path.join(probeParent, `_probe_${process.pid}_${Date.now()}`)
       await fs.mkdir(probeDir, { recursive: true })
       try {
         const verified = new Set<string>()
@@ -312,15 +492,60 @@ export class CgroupV2ExecManager {
     }
   }
 
-  async sweepStaleExecDirs(activeExecIds?: ReadonlySet<string>): Promise<number> {
+  /**
+   * Samples live pool-wide resource pressure from `/exec/{memory.current,pids.current,cpu.pressure}`.
+   * Designed to be polled on a 500ms interval so HTTP Upgrade admission pays zero per-request syscalls.
+   */
+  async readPoolPressure(): Promise<CgroupPoolPressure> {
+    const fallbackMemMaxBytes = this.sliceLimits.execParentMemoryMaxMb * 1024 * 1024
+    const fallbackPidsMax = this.sliceLimits.execParentPidsMax
+    if (!this.enabled) {
+      return {
+        memCurrentMb: 0,
+        memMaxMb: this.sliceLimits.execParentMemoryMaxMb,
+        memRatio: 0,
+        pidsCurrent: 0,
+        pidsMax: fallbackPidsMax,
+        pidsRatio: 0,
+        cpuPsiSomeAvg10: 0,
+      }
+    }
+
+    const [memCurRaw, memStatRaw, memMaxRaw, pidsCurRaw, pidsMaxRaw, psiRaw] = await Promise.all([
+      fs.readFile(path.join(this.execRootDir, 'memory.current'), 'utf8').catch(() => ''),
+      fs.readFile(path.join(this.execRootDir, 'memory.stat'), 'utf8').catch(() => null),
+      readIntFile(path.join(this.execRootDir, 'memory.max')),
+      readIntFile(path.join(this.execRootDir, 'pids.current')),
+      readIntFile(path.join(this.execRootDir, 'pids.max')),
+      fs.readFile(path.join(this.execRootDir, 'cpu.pressure'), 'utf8').catch(() => ''),
+    ])
+
+    const memMaxBytes = memMaxRaw && memMaxRaw > 0 ? memMaxRaw : fallbackMemMaxBytes
+    const memCurrentBytes = parseCgroupV2WorkingSetBytes(memCurRaw, memStatRaw) ?? 0
+    const pidsMax = pidsMaxRaw && pidsMaxRaw > 0 ? pidsMaxRaw : fallbackPidsMax
+    const pidsCurrent = pidsCurRaw ?? 0
+    const cpuPsiSomeAvg10 = parsePsiSomeAvg10(psiRaw)
+
+    return {
+      memCurrentMb: Math.round((memCurrentBytes / (1024 * 1024)) * 10) / 10,
+      memMaxMb: Math.round((memMaxBytes / (1024 * 1024)) * 10) / 10,
+      memRatio: memMaxBytes > 0 ? Math.min(1.5, Math.round((memCurrentBytes / memMaxBytes) * 1000) / 1000) : 0,
+      pidsCurrent,
+      pidsMax,
+      pidsRatio: pidsMax > 0 ? Math.min(1.5, Math.round((pidsCurrent / pidsMax) * 1000) / 1000) : 0,
+      cpuPsiSomeAvg10,
+    }
+  }
+
+  private async sweepDir(parentDir: string, activeExecIds?: ReadonlySet<string>): Promise<number> {
     let swept = 0
     try {
-      const entries = await fs.readdir(this.execRootDir, { withFileTypes: true })
+      const entries = await fs.readdir(parentDir, { withFileTypes: true })
       for (const ent of entries) {
         if (!ent.isDirectory()) continue
         if (!ent.name.startsWith('sbx_') && !ent.name.startsWith('_probe_')) continue
         if (this.liveAllocations.has(ent.name) || (activeExecIds && activeExecIds.has(ent.name))) continue
-        const full = path.join(this.execRootDir, ent.name)
+        const full = path.join(parentDir, ent.name)
         await writeFileQuiet(path.join(full, 'cgroup.kill'), '1\n')
         try {
           await fs.rmdir(full)
@@ -335,31 +560,30 @@ export class CgroupV2ExecManager {
     return swept
   }
 
+  async sweepStaleExecDirs(activeExecIds?: ReadonlySet<string>): Promise<number> {
+    let swept = await this.sweepDir(this.execRootDir, activeExecIds)
+    if (this.tieredSlices) {
+      for (const slice of ALL_SANDBOX_EXEC_CLASSES) {
+        swept += await this.sweepDir(this.sliceDir(slice), activeExecIds)
+      }
+    }
+    return swept
+  }
+
   async allocate(execId: string, limits: ExecCgroupLimits): Promise<ExecCgroupHandle | null> {
     if (!this.enabled) return null
     if (!SAFE_EXEC_ID_RE.test(execId)) {
       throw new Error(`Invalid execId for cgroup allocation: ${execId}`)
     }
-    const dir = path.join(this.execRootDir, execId)
+
+    const currentSlice: SandboxExecClass | undefined = this.tieredSlices ? (limits.slice ?? 'fast') : undefined
+    const currentDir = currentSlice ? path.join(this.sliceDir(currentSlice), execId) : path.join(this.execRootDir, execId)
+
     // R2-P1-1: Register before mkdir so concurrent stale-dir sweeps can never race allocate() or wasOomKilled()
     this.liveAllocations.add(execId)
     try {
-      await fs.mkdir(dir, { recursive: true })
-
-      if (this.availableControllers.has('cpu')) {
-        await writeFileQuiet(path.join(dir, 'cpu.max'), `${formatCgroupCpuMax(limits.cpuQuotaPct)}\n`)
-        await writeFileQuiet(path.join(dir, 'cpu.weight'), `${clampCgroupCpuWeight(limits.cpuWeight, 100)}\n`)
-      }
-      if (this.availableControllers.has('memory')) {
-        const memBytes = Math.max(32, Math.floor(limits.memoryMaxMb)) * 1024 * 1024
-        await writeFileQuiet(path.join(dir, 'memory.max'), `${memBytes}\n`)
-        await writeFileQuiet(path.join(dir, 'memory.swap.max'), '0\n')
-        await writeFileQuiet(path.join(dir, 'memory.oom.group'), '1\n')
-      }
-      if (this.availableControllers.has('pids')) {
-        const pids = Math.max(8, Math.floor(limits.pidsMax))
-        await writeFileQuiet(path.join(dir, 'pids.max'), `${pids}\n`)
-      }
+      await fs.mkdir(currentDir, { recursive: true })
+      await this.applyLeafLimits(currentDir, limits)
     } catch (err) {
       this.liveAllocations.delete(execId)
       throw err
@@ -369,16 +593,48 @@ export class CgroupV2ExecManager {
     let isDemoted = false
     let oomCounted = false
 
+    const removeCgroupDir = async (dirPath: string): Promise<void> => {
+      await writeFileQuiet(path.join(dirPath, 'cgroup.kill'), '1\n')
+      for (let attempt = 0; attempt < 6; attempt++) {
+        try {
+          await fs.rmdir(dirPath)
+          return
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | null)?.code
+          if (code === 'ENOENT') return
+          if (code === 'ENOTEMPTY' && !this.manageHierarchy) {
+            // Mock filesystem directory in unit tests contains regular files
+            await fs.rm(dirPath, { recursive: true, force: true }).catch(() => {})
+            return
+          }
+          if (attempt < 5) {
+            await writeFileQuiet(path.join(dirPath, 'cgroup.kill'), '1\n')
+            await new Promise((r) => setTimeout(r, 25 * (attempt + 1)))
+          }
+        }
+      }
+    }
+
     const handle: ExecCgroupHandle = {
       execId,
-      dir,
+      dir: currentDir,
+      slice: currentSlice,
       get demoted() {
         return isDemoted
       },
+      readCpuUsageUsec: async (): Promise<number | null> => {
+        if (cleaned) return null
+        try {
+          const raw = await fs.readFile(path.join(currentDir, 'cpu.stat'), 'utf8')
+          return parseCgroupV2CpuStatUsageUsec(raw)
+        } catch {
+          return null
+        }
+      },
       demote: async (cpuQuotaPct: number, cpuWeight: number): Promise<boolean> => {
         if (cleaned || !this.availableControllers.has('cpu')) return false
-        const okW = await writeFileQuiet(path.join(dir, 'cpu.weight'), `${clampCgroupCpuWeight(cpuWeight, 15)}\n`)
-        const okM = await writeFileQuiet(path.join(dir, 'cpu.max'), `${formatCgroupCpuMax(cpuQuotaPct)}\n`)
+        const okW = await writeFileQuiet(path.join(currentDir, 'cpu.weight'), `${clampCgroupCpuWeight(cpuWeight, 10)}\n`)
+        const okM = await writeFileQuiet(path.join(currentDir, 'cpu.max'), `${formatCgroupCpuMax(cpuQuotaPct)}\n`)
         if (okW || okM) {
           if (!isDemoted) {
             isDemoted = true
@@ -391,7 +647,7 @@ export class CgroupV2ExecManager {
       wasOomKilled: async (): Promise<boolean> => {
         if (cleaned || !this.availableControllers.has('memory')) return false
         try {
-          const raw = await fs.readFile(path.join(dir, 'memory.events'), 'utf8')
+          const raw = await fs.readFile(path.join(currentDir, 'memory.events'), 'utf8')
           const kills = parseMemoryEventsOomKill(raw)
           if (kills > 0 && !oomCounted) {
             oomCounted = true
@@ -404,26 +660,13 @@ export class CgroupV2ExecManager {
       },
       killAll: async (): Promise<boolean> => {
         if (cleaned) return false
-        return writeFileQuiet(path.join(dir, 'cgroup.kill'), '1\n')
+        return writeFileQuiet(path.join(currentDir, 'cgroup.kill'), '1\n')
       },
       cleanup: async (): Promise<void> => {
         if (cleaned) return
         cleaned = true
         try {
-          await writeFileQuiet(path.join(dir, 'cgroup.kill'), '1\n')
-          for (let attempt = 0; attempt < 6; attempt++) {
-            try {
-              await fs.rmdir(dir)
-              return
-            } catch (err) {
-              const code = (err as NodeJS.ErrnoException | null)?.code
-              if (code === 'ENOENT') return
-              if (attempt < 5) {
-                await writeFileQuiet(path.join(dir, 'cgroup.kill'), '1\n')
-                await new Promise((r) => setTimeout(r, 25 * (attempt + 1)))
-              }
-            }
-          }
+          await removeCgroupDir(currentDir)
         } finally {
           this.liveAllocations.delete(execId)
         }

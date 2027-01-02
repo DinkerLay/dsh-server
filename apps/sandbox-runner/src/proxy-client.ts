@@ -4,8 +4,11 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   buildServiceAuthHeaders,
+  classifySandboxExecClass,
   classifySandboxProfile,
+  parseSandboxExecClass,
   RedisClusterBus,
+  type SandboxExecClass,
   type SandboxProfile,
 } from '@dsh-server/cluster-core'
 import { encodeFrame, FrameDecoder, FrameType, type SandboxStreamSpec } from './protocol.js'
@@ -31,6 +34,7 @@ function parseArgs(argv: string[]) {
   let sandboxUrl = process.env.DSH_SANDBOX_POOL_URL ?? ''
   let sandboxUrls: string[] = []
   let profile: SandboxProfile | undefined
+  let execClass: SandboxExecClass | undefined
   let cmdIndex = -1
 
   for (let i = 0; i < argv.length; i++) {
@@ -60,7 +64,10 @@ function parseArgs(argv: string[]) {
       i += 1
     } else if (a === '--profile' && i + 1 < argv.length) {
       const p = argv[i + 1]!.trim().toLowerCase()
-      if (p === 'light' || p === 'heavy') profile = p
+      if (p === 'light' || p === 'heavy' || p === 'unified') profile = p
+      i += 1
+    } else if (a === '--exec-class' && i + 1 < argv.length) {
+      execClass = parseSandboxExecClass(argv[i + 1]!)
       i += 1
     } else if (a === '--sandbox-url' && i + 1 < argv.length) {
       sandboxUrl = argv[i + 1]!
@@ -77,7 +84,7 @@ function parseArgs(argv: string[]) {
   }
 
   const cmd = cmdIndex >= 0 ? argv.slice(cmdIndex) : []
-  return { mode, userId, username, sessionId, workspaceRoot, allowNetwork, sandboxUrl, sandboxUrls, profile, cmd }
+  return { mode, userId, username, sessionId, workspaceRoot, allowNetwork, sandboxUrl, sandboxUrls, profile, execClass, cmd }
 }
 
 function inferUserIdFromPath(targetPath: string, usersRoot: string): { userId: string; ws: string } | null {
@@ -94,6 +101,7 @@ async function resolveSandboxEndpoints(
   explicitUrls: readonly string[],
   staticUrl: string,
   profile: SandboxProfile,
+  execClass?: SandboxExecClass,
 ): Promise<string[]> {
   if (explicitUrls.length > 0) return [...explicitUrls]
   if (staticUrl) {
@@ -108,10 +116,10 @@ async function resolveSandboxEndpoints(
     try {
       const allowLightFallbackToHeavy =
         (process.env.DSH_SANDBOX_LIGHT_SPILLOVER_HEAVY ?? 'false').trim().toLowerCase() === 'true'
-      const nodes = await bus.pickSandboxCandidates({ profile, allowLightFallbackToHeavy })
+      const nodes = await bus.pickSandboxCandidates({ profile, execClass, allowLightFallbackToHeavy })
       if (nodes.length > 0) return nodes.map((n) => n.endpointUrl)
-      if (profile === 'heavy') {
-        throw new Error('No online heavy sandbox nodes available in Redis cluster bus')
+      if (profile === 'heavy' || profile === 'unified') {
+        throw new Error(`No online ${profile} sandbox nodes available in Redis cluster bus`)
       }
     } finally {
       await bus.close()
@@ -373,9 +381,16 @@ export async function runSandboxProxy(rawArgv: string[]): Promise<number> {
       forceProfile: process.env.DSH_SANDBOX_FORCE_PROFILE,
     })
 
+  const effectiveExecClass =
+    parsed.execClass ??
+    classifySandboxExecClass(parsed.cmd, {
+      mode: parsed.mode,
+      forceClass: process.env.DSH_SANDBOX_FORCE_EXEC_CLASS,
+    })
+
   let endpoints: string[]
   try {
-    endpoints = await resolveSandboxEndpoints(parsed.sandboxUrls, parsed.sandboxUrl, effectiveProfile)
+    endpoints = await resolveSandboxEndpoints(parsed.sandboxUrls, parsed.sandboxUrl, effectiveProfile, effectiveExecClass)
   } catch (err) {
     process.stderr.write(`dsh-sandbox-proxy: ${err instanceof Error ? err.message : String(err)}\n`)
     return 126
@@ -386,6 +401,7 @@ export async function runSandboxProxy(rawArgv: string[]): Promise<number> {
     username: parsed.username || undefined,
     sessionId: parsed.sessionId || undefined,
     profile: effectiveProfile,
+    execClass: effectiveExecClass,
     mode: parsed.mode,
     workspaceRoot: parsed.workspaceRoot || path.join(path.resolve(usersRoot), parsed.userId, 'workspace'),
     cwd,

@@ -86,8 +86,49 @@ export interface CordisTypertGatewayService {
   openWireStream?: (endpoint: string, payload: unknown, ...rest: unknown[]) => unknown
 }
 
+export interface CordisSessionLike {
+  id: string
+  header?: {
+    id?: string
+    cwd?: string
+    origin?: string | null
+    parentSession?: string | null
+    parentSessionId?: string
+    rootSessionId?: string
+  }
+}
+
+export interface CordisAgentLike {
+  id: string
+  status?: string
+  inbox?: { hasPending?: boolean }
+  phase?: { kind?: string }
+  session?: CordisSessionLike
+  cancel?: (reason: { kind: string }, opts?: { keepInbox?: boolean }) => void
+}
+
+export interface CordisAgentHandleLike {
+  agent: CordisAgentLike
+  dispose: () => Promise<void>
+}
+
+export interface CordisAgentsService {
+  get?: (id: string) => CordisAgentLike | undefined
+  create?: (...args: unknown[]) => Promise<CordisAgentHandleLike>
+  resume?: (...args: unknown[]) => Promise<CordisAgentHandleLike>
+  createFromData?: (...args: unknown[]) => Promise<CordisAgentHandleLike>
+}
+
+export interface CordisSessionsService {
+  get?: (id: string) => CordisSessionLike | undefined
+  list?: () => CordisSessionLike[]
+}
+
 export interface CordisSessionControllerService {
   cancel?: (request: { sessionId: string }) => unknown
+  listState?: {
+    summaryFor?: (session: CordisSessionLike) => Record<string, unknown>
+  }
 }
 
 function readService<T>(ctx: Context, key: string): T | undefined {
@@ -118,6 +159,14 @@ export function getTypertGatewayService(ctx: Context): CordisTypertGatewayServic
 
 export function getSessionControllerService(ctx: Context): CordisSessionControllerService | undefined {
   return readService<CordisSessionControllerService>(ctx, 'sessionController')
+}
+
+export function getAgentsService(ctx: Context): CordisAgentsService | undefined {
+  return readService<CordisAgentsService>(ctx, 'agents')
+}
+
+export function getSessionsService(ctx: Context): CordisSessionsService | undefined {
+  return readService<CordisSessionsService>(ctx, 'sessions')
 }
 
 export function subscribeCordisEvent(

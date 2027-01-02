@@ -545,11 +545,45 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
             const healthyGateways = nodes.filter((n) => n.nodeRole === 'gateway' && n.healthy)
             const totalCordisInstances = healthyWorkers.reduce((sum, n) => sum + n.activeUsers, 0)
             const totalWorkerRssMb = Math.round(healthyWorkers.reduce((sum, n) => sum + n.nodeRssMb, 0) * 10) / 10
-            const sandboxTotalSlots = healthySandboxes.reduce((sum, n) => {
-              const meta = n.metadata as { limits?: { maxConcurrentGlobal?: unknown }; maxConcurrentGlobal?: unknown } | undefined
-              const lim = Number(meta?.limits?.maxConcurrentGlobal ?? meta?.maxConcurrentGlobal ?? 6)
-              return sum + (Number.isFinite(lim) && lim > 0 ? lim : 6)
-            }, 0)
+            const sandboxPools = summarizeSandboxPools(
+              nodes.map((n) => ({
+                nodeId: n.nodeId,
+                nodeRole: n.nodeRole,
+                tenancyMode: n.tenancyMode,
+                tier: n.tier,
+                sandboxProfile: n.sandboxProfile,
+                endpointUrl: n.endpointUrl,
+                hostname: n.hostname,
+                status: n.status,
+                cpuCores: n.cpuCores,
+                cpuPct: n.cpuPct,
+                load1m: n.load1m,
+                memTotalMb: n.memTotalMb,
+                memUsedMb: n.memUsedMb,
+                memPct: n.memPct,
+                nodeRssMb: n.nodeRssMb,
+                eventLoopP99Ms: n.eventLoopP99Ms,
+                activeUsers: n.activeUsers,
+                activeWs: n.activeWs,
+                activeAgents: n.activeAgents,
+                activeSandboxes: n.activeSandboxes,
+                sandboxQueued: n.sandboxQueued,
+                version: n.version,
+                startedAt: n.createdAt,
+                updatedAt: n.lastHeartbeat,
+                metadata: n.metadata,
+              })),
+            )
+            const sandboxTotalSlots =
+              sandboxPools.totalCapacity > 0
+                ? sandboxPools.totalCapacity
+                : healthySandboxes.reduce((sum, n) => {
+                    const meta = n.metadata as
+                      | { limits?: { maxConcurrentGlobal?: unknown }; maxConcurrentGlobal?: unknown }
+                      | undefined
+                    const lim = Number(meta?.limits?.maxConcurrentGlobal ?? meta?.maxConcurrentGlobal ?? 6)
+                    return sum + (Number.isFinite(lim) && lim > 0 ? lim : 6)
+                  }, 0)
             const sandboxTotalQueued = healthySandboxes.reduce((sum, n) => sum + n.sandboxQueued, 0)
             const sandboxMaxWaitP95Ms = healthySandboxes.reduce((mx, n) => {
               const w = Number((n.metadata as { queueWaitP95Ms?: unknown } | undefined)?.queueWaitP95Ms ?? 0)
@@ -585,35 +619,7 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
                 sandboxTotalSlots,
                 sandboxTotalQueued,
                 sandboxMaxWaitP95Ms,
-                sandboxPools: summarizeSandboxPools(
-                  nodes.map((n) => ({
-                    nodeId: n.nodeId,
-                    nodeRole: n.nodeRole,
-                    tenancyMode: n.tenancyMode,
-                    tier: n.tier,
-                    sandboxProfile: n.sandboxProfile,
-                    endpointUrl: n.endpointUrl,
-                    hostname: n.hostname,
-                    status: n.status,
-                    cpuCores: n.cpuCores,
-                    cpuPct: n.cpuPct,
-                    load1m: n.load1m,
-                    memTotalMb: n.memTotalMb,
-                    memUsedMb: n.memUsedMb,
-                    memPct: n.memPct,
-                    nodeRssMb: n.nodeRssMb,
-                    eventLoopP99Ms: n.eventLoopP99Ms,
-                    activeUsers: n.activeUsers,
-                    activeWs: n.activeWs,
-                    activeAgents: n.activeAgents,
-                    activeSandboxes: n.activeSandboxes,
-                    sandboxQueued: n.sandboxQueued,
-                    version: n.version,
-                    startedAt: n.createdAt,
-                    updatedAt: n.lastHeartbeat,
-                    metadata: n.metadata,
-                  })),
-                ),
+                sandboxPools,
                 totalGatewayLoadShed,
                 totalGatewayLoginLimited,
                 hostCpuCores,
@@ -1158,11 +1164,11 @@ export async function startControlPlaneServer(opts: ControlPlaneServerOptions) {
               maxConcurrentPerUser?: number
               reason?: string
             }>(req)
-            let sandboxProfile: 'light' | 'heavy' | undefined
+            let sandboxProfile: 'light' | 'heavy' | 'unified' | undefined
             if (body.sandboxProfile !== undefined) {
               const norm = String(body.sandboxProfile).trim().toLowerCase()
-              if (norm !== 'light' && norm !== 'heavy') {
-                sendJson(res, 400, { error: 'sandboxProfile must be "light" or "heavy"' })
+              if (norm !== 'light' && norm !== 'heavy' && norm !== 'unified') {
+                sendJson(res, 400, { error: 'sandboxProfile must be "light", "heavy", or "unified"' })
                 return
               }
               sandboxProfile = norm

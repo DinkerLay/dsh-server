@@ -1,28 +1,29 @@
-# Dedicated Kernel-Isolated Dual-Tier Sandbox Compute Node Compose (VM-2: `dsh-sandbox-vm`, 8 vCPU / 16 GiB RAM)
+# Dedicated Unified 7-Core Sandbox Compute Node Compose (VM-2: `dsh-sandbox-vm`, 8 vCPU / 16 GiB RAM)
 #
-# Physical Core Partitioning (`INV-S1` — Zero Cross-Tier CPU Contention on 8-vCPU VM-2):
-#   - `Core 0-1` (2 vCPU exclusive, 2 GiB RAM)  -> `sandbox-light-1` (:4103, profile=light)
-#       16 slots, 4/user, 64 queue, 30s queue timeout, per-exec cgroup v2: 0.5C / 512M / 32 pids,
-#       MLFQ auto-demotion after 2s -> 0.25C / cpu.weight=15 so fast commands NEVER stall.
-#   - `Core 2-6` (5 vCPU hard cap, 10 GiB RAM)  -> `sandbox-heavy-1` (:4101, profile=heavy)
-#       Single unified M/M/c queue per host (strictly lower wait time than splitting into two
-#       half-sized queues on the same VM): 6 slots (1.2x cores -> eliminates load 22+ thrashing),
-#       1/user fair concurrency cap, 48 queue, 60s queue timeout, per-exec cgroup v2: 1.0C / 1024M / 64 pids.
-#   - `Core 7`   (1 vCPU reserved)              -> Linux OS + NFSv4.2 kernel I/O + container daemons
+# Unified 7-Core Single-Container Architecture (`INV-U1..U5` — Zero Idle Core Islands, 3-Slice cgroup v2 + Pure Kernel-Weight MLFQ):
+#   - `Core 0-6` (7 vCPU unified, 13 GiB RAM, pids_limit=2048) -> `sandbox-runner-1` (:4101, profile=unified)
+#       Two-level 3-slice cgroup v2 hierarchy (`/exec/{fast,batch,background}`):
+#         • `/exec/fast`       (group weight=1000, 32 slots / 4 per user / Q32 / 15s, leaf weight=1000, cpu.max=200%, 1024M, 64 pids)
+#         • `/exec/batch`      (group weight=150, cpu.max=600% reserving >=1 core for fast, 8 slots / 1 per user / Q48 / 30s, leaf cpu.max=200% burst)
+#         • `/exec/background` (group weight=25, cpu.max=150%, mem.max=2G, pids.max=256, 16 slots / 2 per user / Q16 / 15s)
+#       250ms CPU-time MLFQ patrol performs pure in-place leaf demotion (`cpu.weight=10, cpu.max=100%` — 100:1 vs fresh `fast` leaves,
+#       zero `cgroup.freeze`, zero PID migration) once a `fast` exec burns >500ms real CPU; Linux CFS dynamically prioritizes fresh interactive
+#       tasks in 1-4ms and re-expands demoted tasks to idle cores automatically. Protected by 3-gate pre-upgrade working-set pressure admission
+#       (mem>=85%, pids>=80%, CPU PSI>=60 for batch/bg only) and hard wall-clock TTL (120s fg / 300s bg).
+#   - `Core 7`   (1 vCPU reserved) -> Linux OS + NFSv4.2 kernel I/O + container daemons
 #       (and optional bench-only `mock-llm` pinned to Core 7 / 0.75C so benchmark traffic generator
 #       NEVER steals a single cycle from Cores 0-6 sandbox compute!).
+#   - Legacy Split-Tier Rollback (`--profile legacy-split`): keeps `sandbox-light-1` (Core 0-1, :4103) + `sandbox-heavy-1` (Core 2-6, :4101)
+#       available as an opt-in fallback profile. Because `sandbox-heavy-1` shares port 4101 with `sandbox-runner-1`, ALWAYS stop
+#       `sandbox-runner-1` first and target the legacy services explicitly:
+#         docker compose -p dsh-sandbox -f deploy/docker-compose.sandbox-vm.yml stop sandbox-runner-1 && \
+#         docker compose -p dsh-sandbox -f deploy/docker-compose.sandbox-vm.yml --profile legacy-split --env-file /opt/dsh-server/.env.sandbox up -d sandbox-light-1 sandbox-heavy-1
 #
 # Scale-Out (True Horizontal Spillover):
-#   Add additional offline VM-3..N nodes running this exact compose against VM-1's Redis bus +
+#   Add additional VM-3..N nodes running this exact compose against VM-1's Redis bus +
 #   NFSv4.2 export; `dsh-sandbox-proxy` automatically spills over across hosts in <1ms.
 #
-# Workspace Continuity Guarantee (INV-4):
-#   Both `light` and `heavy` tiers share the unified `dsh-sandbox-heavy:v2` image and bind
-#   `/var/lib/dsh-server/users/<uid>/{workspace,tmp,env}` over VPC NFSv4.2, so sequential
-#   light <-> heavy commands for the same user operate seamlessly while cross-user isolation
-#   remains physically enforced by allowlist `bwrap` + per-exec cgroup v2.
-#
-# Production Usage on VM-2:
+# Production Usage on VM-2 (starts unified 7-core `sandbox-runner-1` only):
 #   docker compose -p dsh-sandbox -f deploy/docker-compose.sandbox-vm.yml --env-file /opt/dsh-server/.env.sandbox up -d --remove-orphans
 #
 # Benchmark Usage on VM-2 (adds VPC-internal mock-llm on Core 7 at http://${DSH_SANDBOX_VPC_IP}:4900):
@@ -48,8 +49,68 @@ x-sandbox-base-security: &sandbox-base-security
       hard: 65535
 
 services:
+  # Default Primary Compute Container: Unified 7-Core 3-Slice cgroup v2 + Pure Kernel-Weight MLFQ Runner (INV-U1..U5)
+  sandbox-runner-1:
+    <<: *sandbox-base-security
+    pids_limit: 2048
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.sandbox-heavy
+    image: dsh-sandbox-heavy:v2
+    cpuset: "${DSH_SANDBOX_UNIFIED_CPUSET:-0-6}"
+    cpu_shares: 2048
+    mem_limit: 13g
+    volumes:
+      - /var/lib/dsh-server:/var/lib/dsh-server
+      - ${DSH_SWE_REPOS_DIR:-/opt/swe-repos}:/opt/swe-repos:ro
+    ports:
+      - "${DSH_SANDBOX_VPC_IP:?Set DSH_SANDBOX_VPC_IP in .env.sandbox}:4101:4101"
+    environment:
+      NODE_ENV: production
+      REDIS_URL: redis://${DSH_APP_VPC_IP:?Set DSH_APP_VPC_IP in .env.sandbox}:6379
+      DSH_INTERNAL_SECRET: ${DSH_INTERNAL_SECRET:?Set DSH_INTERNAL_SECRET in .env.sandbox}
+      DSH_HOME: /var/lib/dsh-server
+      DSH_USERS_ROOT: /var/lib/dsh-server/users
+      DSH_NODE_ID: ${DSH_SANDBOX_UNIFIED_NODE_ID:-sandbox-runner-1}
+      DSH_SANDBOX_PROFILE: unified
+      SANDBOX_RUNNER_HOST: 0.0.0.0
+      SANDBOX_RUNNER_PORT: 4101
+      DSH_NODE_ENDPOINT_URL: http://${DSH_SANDBOX_VPC_IP}:4101
+      DSH_SANDBOX_ALLOW_NETWORK: ${DSH_SANDBOX_ALLOW_NETWORK:-false}
+      DSH_SANDBOX_FAST_MAX_CONCURRENT_EXEC: ${DSH_SANDBOX_FAST_MAX_CONCURRENT_EXEC:-32}
+      DSH_SANDBOX_FAST_MAX_CONCURRENT_PER_USER: ${DSH_SANDBOX_FAST_MAX_CONCURRENT_PER_USER:-4}
+      DSH_SANDBOX_FAST_MAX_QUEUED: ${DSH_SANDBOX_FAST_MAX_QUEUED:-32}
+      DSH_SANDBOX_FAST_QUEUE_TIMEOUT_MS: ${DSH_SANDBOX_FAST_QUEUE_TIMEOUT_MS:-15000}
+      DSH_SANDBOX_BATCH_MAX_CONCURRENT_EXEC: ${DSH_SANDBOX_BATCH_MAX_CONCURRENT_EXEC:-8}
+      DSH_SANDBOX_BATCH_MAX_CONCURRENT_PER_USER: ${DSH_SANDBOX_BATCH_MAX_CONCURRENT_PER_USER:-1}
+      DSH_SANDBOX_BATCH_MAX_QUEUED: ${DSH_SANDBOX_BATCH_MAX_QUEUED:-48}
+      DSH_SANDBOX_BATCH_QUEUE_TIMEOUT_MS: ${DSH_SANDBOX_BATCH_QUEUE_TIMEOUT_MS:-30000}
+      DSH_SANDBOX_BG_MAX_CONCURRENT_EXEC: ${DSH_SANDBOX_BG_MAX_CONCURRENT_EXEC:-16}
+      DSH_SANDBOX_BG_MAX_CONCURRENT_PER_USER: ${DSH_SANDBOX_BG_MAX_CONCURRENT_PER_USER:-2}
+      DSH_SANDBOX_BG_MAX_QUEUED: ${DSH_SANDBOX_BG_MAX_QUEUED:-16}
+      DSH_SANDBOX_BG_QUEUE_TIMEOUT_MS: ${DSH_SANDBOX_BG_QUEUE_TIMEOUT_MS:-15000}
+      DSH_SANDBOX_EXEC_CPU_QUOTA_PCT: ${DSH_SANDBOX_UNIFIED_EXEC_CPU_QUOTA_PCT:-200}
+      DSH_SANDBOX_MAX_MEMORY_MB: ${DSH_SANDBOX_UNIFIED_MAX_MEMORY_MB:-1024}
+      DSH_SANDBOX_MAX_CPU_SEC: ${DSH_SANDBOX_UNIFIED_MAX_CPU_SEC:-120}
+      DSH_SANDBOX_MAX_PROCS: ${DSH_SANDBOX_UNIFIED_MAX_PROCS:-64}
+      DSH_SANDBOX_MLFQ_PATROL_MS: ${DSH_SANDBOX_MLFQ_PATROL_MS:-250}
+      DSH_SANDBOX_MLFQ_DEMOTE_CPU_MS: ${DSH_SANDBOX_MLFQ_DEMOTE_CPU_MS:-500}
+      DSH_SANDBOX_MLFQ_DEMOTE_CPU_QUOTA_PCT: ${DSH_SANDBOX_MLFQ_DEMOTE_CPU_QUOTA_PCT:-100}
+      DSH_SANDBOX_MLFQ_DEMOTE_CPU_WEIGHT: ${DSH_SANDBOX_MLFQ_DEMOTE_CPU_WEIGHT:-10}
+      DSH_SANDBOX_WALL_TIMEOUT_MS: ${DSH_SANDBOX_WALL_TIMEOUT_MS:-120000}
+      DSH_SANDBOX_BG_WALL_TIMEOUT_MS: ${DSH_SANDBOX_BG_WALL_TIMEOUT_MS:-300000}
+      DSH_SANDBOX_NODE_MAX_OLD_SPACE_MB: 512
+      NODE_OPTIONS: "--max-old-space-size=512"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4101/health >/dev/null"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+
+  # Opt-in Legacy Split-Tier Services (`--profile legacy-split` for A/B comparison or instant rollback)
   sandbox-light-1:
     <<: *sandbox-base-security
+    profiles: ["legacy-split"]
     pids_limit: 1024
     build:
       context: ..
@@ -96,6 +157,7 @@ services:
 
   sandbox-heavy-1:
     <<: *sandbox-base-security
+    profiles: ["legacy-split"]
     build:
       context: ..
       dockerfile: deploy/Dockerfile.sandbox-heavy

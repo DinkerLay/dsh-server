@@ -10,10 +10,12 @@ import {
 } from '@deepseek-ai/dsh-sandbox'
 import {
   buildServiceAuthHeaders,
+  classifySandboxExecClass,
   classifySandboxProfile,
   logWarn,
   readNodeSandboxProfile,
   type RedisClusterBus,
+  type SandboxExecClass,
   type SandboxProfile,
 } from '@dsh-server/cluster-core'
 
@@ -81,7 +83,7 @@ export class TenantRemoteSandboxProvider extends SandboxProvider {
     return typeof this.opts.allowNetwork === 'function' ? Boolean(this.opts.allowNetwork()) : Boolean(this.opts.allowNetwork)
   }
 
-  private async resolveSandboxEndpoints(profile: SandboxProfile): Promise<string[]> {
+  private async resolveSandboxEndpoints(profile: SandboxProfile, execClass?: SandboxExecClass): Promise<string[]> {
     const explicitStatic = (this.opts.sandboxPoolUrl ?? process.env.DSH_SANDBOX_POOL_URL ?? '')
       .split(',')
       .map((s) => s.trim())
@@ -93,6 +95,7 @@ export class TenantRemoteSandboxProvider extends SandboxProvider {
           (process.env.DSH_SANDBOX_LIGHT_SPILLOVER_HEAVY ?? 'false').trim().toLowerCase() === 'true'
         const picked = await this.opts.bus.pickSandboxCandidates({
           profile,
+          execClass,
           allowLightFallbackToHeavy,
           maxCandidates: 6,
         })
@@ -104,8 +107,8 @@ export class TenantRemoteSandboxProvider extends SandboxProvider {
           allSandboxes.length > 0
             ? allSandboxes.map((s) => `${s.nodeId}:${readNodeSandboxProfile(s)}(${s.status})`).join(',')
             : 'none'
-        if (profile === 'heavy') {
-          throw new Error(`No online heavy sandbox nodes available (online sandboxes=${desc})`)
+        if (profile === 'heavy' || profile === 'unified') {
+          throw new Error(`No online ${profile} sandbox nodes available (online sandboxes=${desc})`)
         }
         if (explicitStatic.length === 0) {
           throw new Error(`No online sandbox nodes available (online sandboxes=${desc})`)
@@ -115,6 +118,7 @@ export class TenantRemoteSandboxProvider extends SandboxProvider {
         if (
           err instanceof Error &&
           (err.message.startsWith('No online heavy sandbox nodes') ||
+            err.message.startsWith('No online unified sandbox nodes') ||
             err.message.startsWith('No online sandbox nodes'))
         ) {
           throw err
@@ -152,7 +156,11 @@ export class TenantRemoteSandboxProvider extends SandboxProvider {
       mode,
       forceProfile: process.env.DSH_SANDBOX_FORCE_PROFILE,
     })
-    const endpoints = await this.resolveSandboxEndpoints(profile)
+    const execClass = classifySandboxExecClass(argv, {
+      mode,
+      forceClass: process.env.DSH_SANDBOX_FORCE_EXEC_CLASS,
+    })
+    const endpoints = await this.resolveSandboxEndpoints(profile, execClass)
     if (endpoints.length === 0) {
       throw new Error(`dsh-remote-sandbox: no sandbox endpoints resolved for profile=${profile}`)
     }
@@ -175,6 +183,7 @@ export class TenantRemoteSandboxProvider extends SandboxProvider {
         username: this.opts.username || undefined,
         sessionId: policy.sessionId ? String(policy.sessionId) : undefined,
         profile,
+        execClass,
         mode,
         workspaceRoot: this.opts.workspaceRoot,
         cwd: this.opts.workspaceRoot,
@@ -217,6 +226,8 @@ export class TenantRemoteSandboxProvider extends SandboxProvider {
       mode,
       '--profile',
       profile,
+      '--exec-class',
+      execClass,
       '--workspace',
       this.opts.workspaceRoot,
       '--sandbox-urls',

@@ -15,18 +15,27 @@ export type {
   LiveNodeHeartbeat,
   LiveSandboxExecRecord,
   PickSandboxCandidatesOptions,
+  SandboxExecClassSummary,
   SandboxPoolsSummary,
   SandboxPoolTierSummary,
   StickyUserRoute,
 } from './redis-bus.js'
 export {
+  ALL_SANDBOX_EXEC_CLASSES,
   ALL_SANDBOX_PROFILES,
+  classifySandboxExecClass,
   classifySandboxProfile,
   normalizeSandboxProfile,
+  parseSandboxExecClass,
   parseSandboxProfile,
   readNodeSandboxProfile,
 } from './sandbox-profile.js'
-export type { ClassifySandboxProfileOptions, SandboxProfile } from './sandbox-profile.js'
+export type {
+  ClassifySandboxExecClassOptions,
+  ClassifySandboxProfileOptions,
+  SandboxExecClass,
+  SandboxProfile,
+} from './sandbox-profile.js'
 export {
   ClusterNodeReporter,
   countCpusetSpec,

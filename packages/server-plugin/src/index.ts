@@ -28,7 +28,20 @@ export {
   renderUserOverlayScript,
   renderUserStudioPage,
 } from './web-ui.js'
-export { assertPublicFetchUrl, installSsrfGuard, isPrivateOrReservedIp, SsrfBlockedError } from './ssrf-guard.js'
+export {
+  assertPublicFetchUrl,
+  getDefaultWebFetchLimiter,
+  installSsrfGuard,
+  isPrivateOrReservedIp,
+  SsrfBlockedError,
+  WebFetchBusyError,
+  WebFetchConcurrencyLimiter,
+} from './ssrf-guard.js'
+export type {
+  InstallSsrfGuardOptions,
+  SsrfCheckOptions,
+  WebFetchConcurrencyLimiterOptions,
+} from './ssrf-guard.js'
 export {
   ADMIN_ONLY_CLIENT_PLUGINS,
   applyUiRoleGate,

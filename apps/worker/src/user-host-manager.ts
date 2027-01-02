@@ -60,7 +60,18 @@ import {
 } from './seams/session-persistence-pg-plugin.js'
 import { TenantPgAttachmentStore } from './seams/attachments-pg-plugin.js'
 import { TenantRemoteSandboxProvider } from './seams/remote-sandbox-plugin.js'
-import { mountTenantBridge, type CancelExpiredTurnsOptions } from './seams/tenant-bridge-plugin.js'
+import {
+  mountTenantBridge,
+  type CancelExpiredTurnsOptions,
+  type ReapIdleSessionsOptions,
+} from './seams/tenant-bridge-plugin.js'
+
+/** Default offline (0 WS, 0 active turns, 0 in-flight HTTP) UserHost idle TTL: tightened from 10m -> 3m (INV-U6). */
+export const DEFAULT_USER_HOST_IDLE_MS = 3 * 60_000
+/** Default max live root sessions retained in memory per long-lived UserHost before LRU eviction to PG (INV-U6). */
+export const DEFAULT_USER_MAX_LIVE_SESSIONS = 4
+/** Default idle age before an unfollowed excess session is LRU-evicted back to PG (INV-U6). */
+export const DEFAULT_SESSION_IDLE_EVICT_MS = 10 * 60_000
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '../../..')
@@ -389,6 +400,18 @@ export function buildUserHostPatches(opts: {
     disablePlugin('deepseek-chat-import'),
     disablePlugin('action-cards'),
     disablePlugin('plugin-inventory'),
+    // INV-U6: 9 additional audited zero-RPC / browser-only / Windows-only plugins (zero server typert endpoints,
+    // zero provide; disabling `plugin-package-inventory-deepseek` also eliminates per-LLM-turn sync fs reads).
+    // Server-RPC plugins (`ui-session-status`, `file-upload`, `ui-trajectory`, `connection`) remain enabled.
+    disablePlugin('pwsh-sandbox'),
+    disablePlugin('tool-pwsh'),
+    disablePlugin('plugin-package-inventory-deepseek'),
+    disablePlugin('locale'),
+    disablePlugin('shortcuts'),
+    disablePlugin('resources'),
+    disablePlugin('input-trigger'),
+    disablePlugin('client-commands'),
+    disablePlugin('entry-customization'),
     ...((process.env.DSH_DISABLE_AUTO_SESSION_TITLE ?? '').trim().toLowerCase() === 'true'
       ? [disablePlugin('session-title-llm')]
       : []),
@@ -404,6 +427,14 @@ export function buildUserHostPatches(opts: {
     patchPluginConfig('session-query-sqlite', {
       path: ':memory:',
       openAt: 'never',
+    }),
+    // INV-U7: Tighten outbound `web-fetch-http` response & timeout bounds for high-density multi-tenant Workers
+    // (cuts peak concurrent fetch buffer RAM by 60% vs 5MiB default and fails dead upstream sites in 15s).
+    patchPluginConfig('web-fetch-http', {
+      maxResponseBytes: parsePositiveIntEnv(process.env.DSH_WEB_FETCH_MAX_BYTES, 2_097_152, 65_536, 20_971_520),
+      maxBodyChars: parsePositiveIntEnv(process.env.DSH_WEB_FETCH_MAX_BODY_CHARS, 100_000, 4_096, 1_000_000),
+      timeoutMs: parsePositiveIntEnv(process.env.DSH_WEB_FETCH_TIMEOUT_MS, 15_000, 1_000, 120_000),
+      maxRedirects: parsePositiveIntEnv(process.env.DSH_WEB_FETCH_MAX_REDIRECTS, 3, 0, 10),
     }),
     // Public internet / Cloudflare WS heartbeat (20s instead of 2s loopback default)
     patchPluginConfig('typert-gateway', {
@@ -579,6 +610,8 @@ export interface UserHostInstance {
   lastHttpActivityAt?: number
   /** Best-effort cancel & release for offline orphan or max-wall-clock turns (INV-H5). */
   cancelExpiredTurns?: (params: CancelExpiredTurnsOptions) => number
+  /** Safe Session-level idle LRU eviction back to PG while preserving browser sidebar (INV-U6). */
+  reapIdleSessions?: (params: ReapIdleSessionsOptions) => Promise<number>
   dispose: () => Promise<void>
 }
 
@@ -622,6 +655,10 @@ export interface UserHostManagerOptions {
   orphanTurnGraceMs?: number
   /** Hard wall-clock ceiling for any single active turn even with WS open (default 2_700_000ms = 45m; 0 disables). */
   maxTurnWallMs?: number
+  /** Max live root sessions retained in memory per long-lived UserHost before LRU eviction (default 4; 0 disables). */
+  maxLiveSessionsPerUser?: number
+  /** Idle age before an unfollowed excess session is LRU-evicted back to PG (default 10m; tightened to 2m under RAM pressure). */
+  sessionIdleEvictMs?: number
   /** Optional memory probe override for deterministic unit testing. */
   memoryProbeImpl?: () => Promise<{ usedMb: number; limitMb?: number }>
   createUserHostImpl?: (user: UserRecord, quota: UserQuota) => Promise<UserHostInstance>
@@ -634,6 +671,7 @@ export interface UserHostManagerOptions {
  * - Deduplicates concurrent wakeups for the same `userId`
  * - Enforces container working-set RAM fast-reap (60%) + cold-boot anti-OOM admission guard (88%)
  * - Sweeps orphan turns after WS disconnect grace + max-wall ceiling so zombie turns never pin memory
+ * - Safely LRU-evicts excess idle unfollowed sessions inside long-lived UserHosts back to PG (INV-U6)
  * - Tracks live WebSocket connections, in-flight HTTP RPCs, and active prompt turns per user
  * - Automatically evicts idle hosts (`flush → release owner_fence → dispose → delete Redis route`)
  * - Supports instant `evict(userId)` (kick/reroute) and graceful `drainAll(timeoutMs)` (rolling deploy)
@@ -647,6 +685,8 @@ export class UserHostManager {
   private readonly admissionMemPct: number
   private readonly orphanTurnGraceMs: number
   private readonly maxTurnWallMs: number
+  private readonly maxLiveSessionsPerUser: number
+  private readonly sessionIdleEvictMs: number
   private maxConcurrentBoots: number
   private activeBoots = 0
   private readonly bootWaiters: Array<() => void> = []
@@ -659,7 +699,7 @@ export class UserHostManager {
   private drainInFlight: Promise<void> | null = null
 
   constructor(private readonly opts: UserHostManagerOptions) {
-    this.idleTtlMs = opts.idleTtlMs ?? Number(process.env.DSH_USER_HOST_IDLE_MS ?? 10 * 60_000)
+    this.idleTtlMs = opts.idleTtlMs ?? Number(process.env.DSH_USER_HOST_IDLE_MS ?? DEFAULT_USER_HOST_IDLE_MS)
     const envGraceRaw = process.env.DSH_REBALANCE_IDLE_GRACE_MS?.trim()
     const rawGrace =
       opts.rebalanceIdleGraceMs ?? (envGraceRaw && envGraceRaw.length > 0 ? Number(envGraceRaw) : 15_000)
@@ -674,6 +714,22 @@ export class UserHostManager {
     this.orphanTurnGraceMs = Number.isFinite(rawOrphanMs) && rawOrphanMs >= 0 ? Math.floor(rawOrphanMs) : 600_000
     const rawMaxWallMs = opts.maxTurnWallMs ?? Number(process.env.DSH_MAX_TURN_WALL_MS ?? 2_700_000)
     this.maxTurnWallMs = Number.isFinite(rawMaxWallMs) && rawMaxWallMs >= 0 ? Math.floor(rawMaxWallMs) : 2_700_000
+    const envMaxSessionsRaw = process.env.DSH_USER_MAX_LIVE_SESSIONS?.trim()
+    const rawMaxSessions =
+      opts.maxLiveSessionsPerUser ??
+      (envMaxSessionsRaw ? Number(envMaxSessionsRaw) : DEFAULT_USER_MAX_LIVE_SESSIONS)
+    this.maxLiveSessionsPerUser =
+      rawMaxSessions === 0
+        ? 0
+        : Number.isFinite(rawMaxSessions) && rawMaxSessions >= 1
+          ? Math.min(64, Math.floor(rawMaxSessions))
+          : DEFAULT_USER_MAX_LIVE_SESSIONS
+    const rawSessionIdleMs =
+      opts.sessionIdleEvictMs ?? Number(process.env.DSH_SESSION_IDLE_EVICT_MS ?? DEFAULT_SESSION_IDLE_EVICT_MS)
+    this.sessionIdleEvictMs =
+      Number.isFinite(rawSessionIdleMs) && rawSessionIdleMs >= 10_000
+        ? Math.floor(rawSessionIdleMs)
+        : DEFAULT_SESSION_IDLE_EVICT_MS
     const autoBoots = Math.max(1, Math.min(4, Math.floor(os.cpus().length / 2)))
     const rawBoots = Number(process.env.DSH_MAX_CONCURRENT_BOOTS ?? autoBoots)
     this.maxConcurrentBoots = Number.isFinite(rawBoots) && rawBoots >= 1 ? Math.min(8, Math.floor(rawBoots)) : autoBoots
@@ -945,6 +1001,7 @@ export class UserHostManager {
     let getActiveTurnCount: () => number = () => 0
     let releaseAllActiveTurns: () => void = () => {}
     let cancelExpiredTurns: (params: CancelExpiredTurnsOptions) => number = () => 0
+    let reapIdleSessions: (params: ReapIdleSessionsOptions) => Promise<number> = async () => 0
     let liveQuota: UserQuota = quota
     let bridgeUpdateQuota: (nextQuota: UserQuota) => void = () => {}
     let lastActivityAt = Date.now()
@@ -1042,6 +1099,7 @@ export class UserHostManager {
       getActiveTurnCount = bridge.getActiveTurnCount
       releaseAllActiveTurns = bridge.releaseAllActiveTurns
       cancelExpiredTurns = bridge.cancelExpiredTurns
+      reapIdleSessions = bridge.reapIdleSessions
       bridgeUpdateQuota = bridge.updateQuota
     })
 
@@ -1139,6 +1197,7 @@ export class UserHostManager {
         return lastHttpActivityAt
       },
       cancelExpiredTurns,
+      reapIdleSessions,
       dispose: async () => {
         this.hosts.delete(user.id)
         try {
@@ -1289,12 +1348,37 @@ export class UserHostManager {
         if (ok) evicted++
       }
     }
-    if (evicted > 0 && underMemoryPressure) {
+
+    // INV-U6: For long-lived online UserHosts, safely LRU-evict excess idle unfollowed sessions back to PG
+    // (tightening from 4->2 sessions and 10m->2m idle age under Worker RAM pressure) while preserving sidebar history.
+    let evictedSessions = 0
+    if (this.maxLiveSessionsPerUser > 0) {
+      const effectiveMaxSessions = underMemoryPressure
+        ? Math.min(this.maxLiveSessionsPerUser, 2)
+        : this.maxLiveSessionsPerUser
+      const effectiveSessionIdleMs = underMemoryPressure
+        ? Math.min(this.sessionIdleEvictMs, 2 * 60_000)
+        : this.sessionIdleEvictMs
+      for (const inst of [...this.hosts.values()]) {
+        if (!inst.reapIdleSessions) continue
+        try {
+          evictedSessions += await inst.reapIdleSessions({
+            nowMs: now,
+            maxLiveSessions: effectiveMaxSessions,
+            idleMs: effectiveSessionIdleMs,
+          })
+        } catch (err) {
+          logWarn('user-host-manager', `reapIdleSessions failed for user=${inst.userId}`, err)
+        }
+      }
+    }
+
+    if ((evicted > 0 || evictedSessions > 0) && underMemoryPressure) {
       console.log(
-        `[user-host-manager] ${this.opts.nodeId} memory-pressure reap evicted=${evicted} idle host(s) (mem=${Math.round(mem.usedMb)}MB / limit=${Math.round(mem.limitMb ?? 0)}MB [${mem.pct.toFixed(1)}%], remaining=${this.hosts.size})`,
+        `[user-host-manager] ${this.opts.nodeId} memory-pressure reap evictedHosts=${evicted} evictedSessions=${evictedSessions} (mem=${Math.round(mem.usedMb)}MB / limit=${Math.round(mem.limitMb ?? 0)}MB [${mem.pct.toFixed(1)}%], remainingHosts=${this.hosts.size})`,
       )
     }
-    if (evicted > 0 && (this.hosts.size === 0 || highMemoryPressure)) {
+    if ((evicted > 0 && (this.hosts.size === 0 || highMemoryPressure)) || (evictedSessions > 0 && highMemoryPressure)) {
       const gcNow = Date.now()
       if (gcNow - this.lastForcedGcAt >= 60_000) {
         const maybeGc = (

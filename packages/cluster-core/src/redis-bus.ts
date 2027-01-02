@@ -1,7 +1,7 @@
 import { Redis } from 'ioredis'
 import type { ClusterNodeRole, ClusterNodeStatus, NodeTier, TenancyMode } from '@dsh-server/storage-pg'
 import { logWarn } from './logger.js'
-import { readNodeSandboxProfile, type SandboxProfile } from './sandbox-profile.js'
+import { readNodeSandboxProfile, type SandboxExecClass, type SandboxProfile } from './sandbox-profile.js'
 
 export interface LiveNodeHeartbeat {
   nodeId: string
@@ -51,6 +51,7 @@ export interface LiveSandboxExecRecord {
   sandboxNodeId: string
   sandboxEndpoint: string
   sandboxProfile?: SandboxProfile
+  execClass?: 'fast' | 'batch' | 'background'
   userId: string
   username?: string
   sessionId?: string
@@ -68,6 +69,7 @@ export interface LiveSandboxExecRecord {
 
 export interface PickSandboxCandidatesOptions {
   profile?: SandboxProfile
+  execClass?: SandboxExecClass
   excludeNodeId?: string
   allowLightFallbackToHeavy?: boolean
   maxCandidates?: number
@@ -92,9 +94,27 @@ export interface SandboxPoolTierSummary {
   totalExecInfraFailed: number
 }
 
+export interface SandboxExecClassSummary {
+  execClass: 'fast' | 'batch' | 'background'
+  running: number
+  capacity: number
+  queued: number
+  maxQueued: number
+  queueWaitP95Ms: number
+  totalAdmitted: number
+  totalTimedOut: number
+  totalRejectedFull: number
+}
+
 export interface SandboxPoolsSummary {
   light: SandboxPoolTierSummary
   heavy: SandboxPoolTierSummary
+  unified: SandboxPoolTierSummary
+  execClasses: {
+    fast: SandboxExecClassSummary
+    batch: SandboxExecClassSummary
+    background: SandboxExecClassSummary
+  }
   totalNodes: number
   totalRunning: number
   totalCapacity: number
@@ -126,13 +146,32 @@ export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): Sand
     totalInfraFailed: 0,
     totalExecInfraFailed: 0,
   })
+  const emptyExecClass = (execClass: 'fast' | 'batch' | 'background'): SandboxExecClassSummary => ({
+    execClass,
+    running: 0,
+    capacity: 0,
+    queued: 0,
+    maxQueued: 0,
+    queueWaitP95Ms: 0,
+    totalAdmitted: 0,
+    totalTimedOut: 0,
+    totalRejectedFull: 0,
+  })
   const light = emptyTier('light')
   const heavy = emptyTier('heavy')
+  const unified = emptyTier('unified')
+  const execClasses = {
+    fast: emptyExecClass('fast'),
+    batch: emptyExecClass('batch'),
+    background: emptyExecClass('background'),
+  }
+
+  const numOr0 = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0)
 
   for (const n of nodes) {
     if (n.nodeRole !== 'sandbox' || n.status !== 'online') continue
     const prof = readNodeSandboxProfile(n)
-    const bucket = prof === 'light' ? light : heavy
+    const bucket = prof === 'light' ? light : prof === 'unified' ? unified : heavy
     const meta = n.metadata as
       | {
           limits?: { maxConcurrentGlobal?: unknown; maxQueuedGlobal?: unknown }
@@ -147,6 +186,19 @@ export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): Sand
           totalExitedNonZero?: unknown
           totalInfraFailed?: unknown
           totalExecInfraFailed?: unknown
+          execClasses?: Record<
+            string,
+            {
+              running?: unknown
+              capacity?: unknown
+              queued?: unknown
+              maxQueued?: unknown
+              queueWaitP95Ms?: unknown
+              totalAdmitted?: unknown
+              totalTimedOut?: unknown
+              totalRejectedFull?: unknown
+            }
+          >
         }
       | undefined
     const rawCap =
@@ -155,30 +207,49 @@ export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): Sand
         : typeof meta?.maxConcurrentGlobal === 'number'
           ? meta.maxConcurrentGlobal
           : NaN
-    const cap = Number.isFinite(rawCap) && rawCap >= 1 ? rawCap : prof === 'light' ? 16 : 6
+    let cap = Number.isFinite(rawCap) && rawCap >= 1 ? rawCap : prof === 'light' ? 16 : prof === 'unified' ? 8 : 6
     const rawMaxQ =
       typeof meta?.limits?.maxQueuedGlobal === 'number'
         ? meta.limits.maxQueuedGlobal
         : typeof meta?.maxQueuedGlobal === 'number'
           ? meta.maxQueuedGlobal
           : NaN
-    const maxQ = Number.isFinite(rawMaxQ) && rawMaxQ >= 0 ? rawMaxQ : prof === 'light' ? 64 : 48
-    const w95 = typeof meta?.queueWaitP95Ms === 'number' && Number.isFinite(meta.queueWaitP95Ms) ? meta.queueWaitP95Ms : 0
-    const admitted =
-      typeof meta?.totalAdmitted === 'number' && Number.isFinite(meta.totalAdmitted) ? meta.totalAdmitted : 0
-    const queuedTotal =
-      typeof meta?.totalQueued === 'number' && Number.isFinite(meta.totalQueued) ? meta.totalQueued : 0
-    const timedOut = typeof meta?.totalTimedOut === 'number' && Number.isFinite(meta.totalTimedOut) ? meta.totalTimedOut : 0
-    const rejFull =
-      typeof meta?.totalRejectedFull === 'number' && Number.isFinite(meta.totalRejectedFull) ? meta.totalRejectedFull : 0
-    const completed =
-      typeof meta?.totalCompleted === 'number' && Number.isFinite(meta.totalCompleted) ? meta.totalCompleted : 0
-    const exitedNonZero =
-      typeof meta?.totalExitedNonZero === 'number' && Number.isFinite(meta.totalExitedNonZero)
-        ? meta.totalExitedNonZero
-        : 0
-    const infraFailed =
-      typeof meta?.totalInfraFailed === 'number' && Number.isFinite(meta.totalInfraFailed) ? meta.totalInfraFailed : 0
+    let maxQ = Number.isFinite(rawMaxQ) && rawMaxQ >= 0 ? rawMaxQ : prof === 'light' ? 64 : 48
+
+    let hasUnifiedClassBreakdown = false
+    if (meta?.execClasses && typeof meta.execClasses === 'object') {
+      let sumClassCap = 0
+      let sumClassMaxQ = 0
+      for (const cls of ['fast', 'batch', 'background'] as const) {
+        const src = meta.execClasses[cls]
+        if (!src || typeof src !== 'object') continue
+        hasUnifiedClassBreakdown = true
+        const dst = execClasses[cls]
+        dst.running += numOr0(src.running)
+        dst.capacity += numOr0(src.capacity)
+        dst.queued += numOr0(src.queued)
+        dst.maxQueued += numOr0(src.maxQueued)
+        dst.queueWaitP95Ms = Math.max(dst.queueWaitP95Ms, numOr0(src.queueWaitP95Ms))
+        dst.totalAdmitted += numOr0(src.totalAdmitted)
+        dst.totalTimedOut += numOr0(src.totalTimedOut)
+        dst.totalRejectedFull += numOr0(src.totalRejectedFull)
+        sumClassCap += numOr0(src.capacity)
+        sumClassMaxQ += numOr0(src.maxQueued)
+      }
+      if (hasUnifiedClassBreakdown && prof === 'unified') {
+        if (sumClassCap > 0) cap = sumClassCap
+        if (sumClassMaxQ > 0) maxQ = sumClassMaxQ
+      }
+    }
+
+    const w95 = numOr0(meta?.queueWaitP95Ms)
+    const admitted = numOr0(meta?.totalAdmitted)
+    const queuedTotal = numOr0(meta?.totalQueued)
+    const timedOut = numOr0(meta?.totalTimedOut)
+    const rejFull = numOr0(meta?.totalRejectedFull)
+    const completed = numOr0(meta?.totalCompleted)
+    const exitedNonZero = numOr0(meta?.totalExitedNonZero)
+    const infraFailed = numOr0(meta?.totalInfraFailed)
     const execInfraFailed =
       typeof meta?.totalExecInfraFailed === 'number' && Number.isFinite(meta.totalExecInfraFailed)
         ? meta.totalExecInfraFailed
@@ -203,17 +274,19 @@ export function summarizeSandboxPools(nodes: readonly LiveNodeHeartbeat[]): Sand
   return {
     light,
     heavy,
-    totalNodes: light.onlineNodes + heavy.onlineNodes,
-    totalRunning: light.running + heavy.running,
-    totalCapacity: light.capacity + heavy.capacity,
-    totalQueued: light.queued + heavy.queued,
-    totalMaxQueued: light.maxQueued + heavy.maxQueued,
-    totalTimedOut: light.totalTimedOut + heavy.totalTimedOut,
-    totalRejectedFull: light.totalRejectedFull + heavy.totalRejectedFull,
-    totalCompleted: light.totalCompleted + heavy.totalCompleted,
-    totalExitedNonZero: light.totalExitedNonZero + heavy.totalExitedNonZero,
-    totalInfraFailed: light.totalInfraFailed + heavy.totalInfraFailed,
-    totalExecInfraFailed: light.totalExecInfraFailed + heavy.totalExecInfraFailed,
+    unified,
+    execClasses,
+    totalNodes: light.onlineNodes + heavy.onlineNodes + unified.onlineNodes,
+    totalRunning: light.running + heavy.running + unified.running,
+    totalCapacity: light.capacity + heavy.capacity + unified.capacity,
+    totalQueued: light.queued + heavy.queued + unified.queued,
+    totalMaxQueued: light.maxQueued + heavy.maxQueued + unified.maxQueued,
+    totalTimedOut: light.totalTimedOut + heavy.totalTimedOut + unified.totalTimedOut,
+    totalRejectedFull: light.totalRejectedFull + heavy.totalRejectedFull + unified.totalRejectedFull,
+    totalCompleted: light.totalCompleted + heavy.totalCompleted + unified.totalCompleted,
+    totalExitedNonZero: light.totalExitedNonZero + heavy.totalExitedNonZero + unified.totalExitedNonZero,
+    totalInfraFailed: light.totalInfraFailed + heavy.totalInfraFailed + unified.totalInfraFailed,
+    totalExecInfraFailed: light.totalExecInfraFailed + heavy.totalExecInfraFailed + unified.totalExecInfraFailed,
   }
 }
 
@@ -881,9 +954,10 @@ export class RedisClusterBus {
 
   /**
    * Ranks healthy shared sandbox nodes for a requested `SandboxProfile`:
-   *   - `profile === 'heavy'`: STRICTLY only `heavy` nodes (NEVER routes heavy jobs to `light`!).
-   *   - `profile === 'light'`: prefers `light` nodes ranked by least load, then appends
-   *     `heavy` nodes as spillover candidates when `allowLightFallbackToHeavy !== false`.
+   *   - `profile === 'unified'`: prefers `unified` nodes, falling back to `heavy` if zero `unified` are online.
+   *   - `profile === 'heavy'`: routes to `heavy` and `unified` nodes (NEVER routes heavy jobs to `light`!).
+   *   - `profile === 'light'`: prefers `light` nodes ranked by least load; when zero `light` nodes are online
+   *     (e.g. unified 7-core topology) or `allowLightFallbackToHeavy === true`, appends `unified` then `heavy`.
    *   - `profile === undefined`: ranks all online shared sandbox nodes by least load.
    */
   rankSandboxNodes(
@@ -900,24 +974,51 @@ export class RedisClusterBus {
     )
     if (eligible.length === 0) return []
 
+    const requested = opts?.profile
     const now = Date.now()
     const scoreOf = (n: LiveNodeHeartbeat): number => {
       const meta = n.metadata as
-        | { limits?: { maxConcurrentGlobal?: unknown }; maxConcurrentGlobal?: unknown }
+        | {
+            limits?: { maxConcurrentGlobal?: unknown }
+            maxConcurrentGlobal?: unknown
+            execClasses?: Record<string, { running?: unknown; capacity?: unknown; queued?: unknown }>
+          }
         | undefined
-      const rawCap =
-        typeof meta?.limits?.maxConcurrentGlobal === 'number'
-          ? meta.limits.maxConcurrentGlobal
-          : typeof meta?.maxConcurrentGlobal === 'number'
-            ? meta.maxConcurrentGlobal
-            : 0
-      const maxSlots = rawCap >= 1 ? rawCap : Math.max(1, n.activeSandboxes + 4)
+      const prof = readNodeSandboxProfile(n)
+      let running = n.activeSandboxes
+      let queued = n.sandboxQueued
+      let maxSlots = 0
+      if (prof === 'unified' && meta?.execClasses) {
+        const laneKey =
+          opts?.execClass ?? (requested === 'light' ? 'fast' : requested === 'heavy' ? 'batch' : null)
+        const lane = laneKey ? meta.execClasses[laneKey] : undefined
+        if (lane && typeof lane.capacity === 'number' && lane.capacity >= 1) {
+          running = typeof lane.running === 'number' && Number.isFinite(lane.running) ? lane.running : running
+          queued = typeof lane.queued === 'number' && Number.isFinite(lane.queued) ? lane.queued : queued
+          maxSlots = lane.capacity
+        } else {
+          const sumCap = (['fast', 'batch', 'background'] as const).reduce((acc, k) => {
+            const c = meta.execClasses?.[k]?.capacity
+            return acc + (typeof c === 'number' && Number.isFinite(c) && c > 0 ? c : 0)
+          }, 0)
+          if (sumCap > 0) maxSlots = sumCap
+        }
+      }
+      if (maxSlots < 1) {
+        const rawCap =
+          typeof meta?.limits?.maxConcurrentGlobal === 'number'
+            ? meta.limits.maxConcurrentGlobal
+            : typeof meta?.maxConcurrentGlobal === 'number'
+              ? meta.maxConcurrentGlobal
+              : 0
+        maxSlots = rawCap >= 1 ? rawCap : Math.max(1, running + 4)
+      }
       const recent = this.countRecentAssignments(n.nodeId, now)
-      const effectiveRunning = n.activeSandboxes + recent
+      const effectiveRunning = running + recent
       const utilPct = Math.round((effectiveRunning / maxSlots) * 100)
       const effectiveCpu =
         typeof n.containerCpuPct === 'number' && Number.isFinite(n.containerCpuPct) ? n.containerCpuPct : n.cpuPct
-      return n.sandboxQueued * 60 + utilPct + effectiveRunning * 6 + Math.floor(effectiveCpu / 15) * 5
+      return queued * 60 + utilPct + effectiveRunning * 6 + Math.floor(effectiveCpu / 15) * 5
     }
 
     const orderGroup = (group: LiveNodeHeartbeat[]): LiveNodeHeartbeat[] => {
@@ -936,20 +1037,32 @@ export class RedisClusterBus {
       return scored.map((s) => s.node)
     }
 
-    const requested = opts?.profile
     let ordered: LiveNodeHeartbeat[]
-    if (requested === 'heavy') {
-      ordered = orderGroup(eligible.filter((n) => readNodeSandboxProfile(n) === 'heavy'))
+    if (requested === 'unified') {
+      const unifiedNodes = orderGroup(eligible.filter((n) => readNodeSandboxProfile(n) === 'unified'))
+      ordered =
+        unifiedNodes.length > 0
+          ? unifiedNodes
+          : orderGroup(eligible.filter((n) => readNodeSandboxProfile(n) === 'heavy'))
+    } else if (requested === 'heavy') {
+      ordered = orderGroup(
+        eligible.filter((n) => {
+          const p = readNodeSandboxProfile(n)
+          return p === 'heavy' || p === 'unified'
+        }),
+      )
     } else if (requested === 'light') {
       const lightNodes = orderGroup(eligible.filter((n) => readNodeSandboxProfile(n) === 'light'))
-      // INV-S3: When dedicated online `light` nodes exist, keep light traffic strictly isolated on
-      // `light` cores so light bursts never steal scarce Heavy slots; only fall back to Heavy if
-      // zero `light` nodes are online (single-pool backward compatibility) or caller explicitly opts in.
-      const shouldAppendHeavy = lightNodes.length === 0 || opts?.allowLightFallbackToHeavy === true
-      const heavyFallback = shouldAppendHeavy
+      // INV-S3 + INV-U4: Dedicated `light` nodes stay strictly isolated when present;
+      // in unified topology (0 `light` nodes) or explicit spillover, route to `unified` first then `heavy`.
+      const shouldAppendFallback = lightNodes.length === 0 || opts?.allowLightFallbackToHeavy === true
+      const unifiedFallback = shouldAppendFallback
+        ? orderGroup(eligible.filter((n) => readNodeSandboxProfile(n) === 'unified'))
+        : []
+      const heavyFallback = shouldAppendFallback
         ? orderGroup(eligible.filter((n) => readNodeSandboxProfile(n) === 'heavy'))
         : []
-      ordered = [...lightNodes, ...heavyFallback]
+      ordered = [...lightNodes, ...unifiedFallback, ...heavyFallback]
     } else {
       ordered = orderGroup(eligible)
     }
